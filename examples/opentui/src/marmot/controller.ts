@@ -11,6 +11,7 @@ import {
 } from "applesauce-core/helpers/profile";
 import { relaySet } from "applesauce-core/helpers/relays";
 import type { EventStore } from "applesauce-core/event-store";
+import { Subscription } from "rxjs";
 
 import {
   createApplicationMessageIntent,
@@ -590,12 +591,12 @@ export class MarmotController {
   readonly #messageIndex = new Map<string, Map<string, ChatMessage>>();
   /** The rendered, oldest-first timeline projected from {@link #messageIndex}. */
   readonly #messages = new Map<string, ChatMessage[]>();
-  /** Live `history.subscribe()` generators, one per attached group. */
-  readonly #historySubs = new Map<string, AsyncGenerator<Rumor[]>>();
+  /** Live store subscriptions, one per attached group. */
+  readonly #historySubs = new Map<string, Subscription>();
   /** Per-group reaction union (reaction rumor id → record). */
   readonly #reactionIndex = new Map<string, Map<string, ReactionRecord>>();
-  /** Live reaction `history.subscribe()` generators, one per attached group. */
-  readonly #reactionSubs = new Map<string, AsyncGenerator<Rumor[]>>();
+  /** Live reaction store subscriptions, one per attached group. */
+  readonly #reactionSubs = new Map<string, Subscription>();
   /**
    * Per-group attachment-blob fetch state (`ciphertextSha256` → record). Media
    * references arrive on the kind-9 message itself, so no extra subscription is
@@ -785,9 +786,9 @@ export class MarmotController {
     this.#groupsWatchController.abort();
     this.#inviteConnection?.unsubscribe();
     this.#groupsConnection?.unsubscribe();
-    for (const gen of this.#historySubs.values()) void gen.return(undefined);
+    for (const sub of this.#historySubs.values()) sub.unsubscribe();
     this.#historySubs.clear();
-    for (const gen of this.#reactionSubs.values()) void gen.return(undefined);
+    for (const sub of this.#reactionSubs.values()) sub.unsubscribe();
     this.#reactionSubs.clear();
     // Tear down the EventStore before the pool: dispose() drops the attached
     // event loader (its batching timers + in-flight warm relay requests) and
@@ -1200,8 +1201,8 @@ export class MarmotController {
       : undefined;
     const rumor = createChatRumor({ pubkey, content: text, tags });
     const intent = createApplicationMessageIntent(rumor);
-    // `send` saves the rumor to group.history, which the per-group
-    // history.subscribe() loop projects into the timeline — including this
+    // `send` saves the rumor to group.store, which the per-group
+    // timeline subscription projects into the timeline — including this
     // self-sent message — so no manual local echo is needed here.
     await this.#client.groups.send(group.id, intent);
   }
@@ -1276,7 +1277,7 @@ export class MarmotController {
    * targets the message with an `e` tag (`["e", <id>, "", <author>]`), names the
    * author with a `p` tag, records the reacted-to kind with a `k` tag, and
    * carries the emoji as its `content`. Like {@link sendText}, the rumor is saved
-   * to `group.history`, where the reaction subscription projects it back onto the
+   * to `group.store`, where the reaction subscription projects it back onto the
    * message — so the reactor sees their own reaction with no manual echo.
    */
   async sendReaction(target: ChatMessage, emoji: string): Promise<void> {
@@ -1301,14 +1302,14 @@ export class MarmotController {
 
   /**
    * Load the next older page of messages for a group from local history (the
-   * live subscription only holds the newest {@link HISTORY_WINDOW}). Older pages
+   * live subscription starts with the newest {@link HISTORY_WINDOW}). Older pages
    * are merged into the timeline via {@link #upsertMessages}. Guards against
    * concurrent loads and stops once the oldest stored message is reached.
    */
   async loadOlder(groupId: string): Promise<void> {
     const group = this.#groups.get(groupId);
     if (!group) return;
-    const history = group.history;
+    const store = group.store;
     const state = this.#paginationState(groupId);
     if (state.loadingOlder || state.exhausted) return;
 
@@ -1316,16 +1317,22 @@ export class MarmotController {
     state.loadingOlder = true;
     this.#publish();
     try {
-      const loader = history.createPaginatedLoader({
+      // Include the whole boundary second so timestamp ties are never skipped.
+      const boundary =
+        oldest === undefined
+          ? []
+          : await store.getTimeline({
+              kinds: [CHAT_MESSAGE_KIND],
+              since: oldest,
+              until: oldest,
+            });
+      const page = await store.getTimeline({
         kinds: [CHAT_MESSAGE_KIND],
         until: oldest !== undefined ? oldest - 1 : undefined,
         limit: HISTORY_WINDOW,
       });
       const known = this.#messageIndex.get(groupId)?.size ?? 0;
-      const { value } = await loader.next();
-      void loader.return?.(undefined);
-      const page = (value ?? []) as Rumor[];
-      if (page.length) this.#upsertMessages(group, page);
+      this.#upsertMessages(group, [...boundary, ...page]);
       const grew = (this.#messageIndex.get(groupId)?.size ?? 0) > known;
       // Reached the top when the page was short or contributed nothing new.
       if (page.length < HISTORY_WINDOW || !grew) state.exhausted = true;
@@ -1837,7 +1844,7 @@ export class MarmotController {
     void group.retryPendingPublication().catch((error) => this.logError(error));
     if (!this.#messages.has(id)) this.#messages.set(id, []);
     // Project the group's persisted + live rumor history into the timeline: both
-    // self-sent (via `send`) and ingested messages are saved to group.history.
+    // self-sent (via `send`) and ingested messages are saved to group.store.
     // The first yield is the persisted backlog from disk, so reopening a group
     // shows its history instantly.
     this.#startHistory(group);
@@ -1848,12 +1855,12 @@ export class MarmotController {
     const history = this.#historySubs.get(id);
     if (history) {
       this.#historySubs.delete(id);
-      void history.return(undefined);
+      history.unsubscribe();
     }
     const reactions = this.#reactionSubs.get(id);
     if (reactions) {
       this.#reactionSubs.delete(id);
-      void reactions.return(undefined);
+      reactions.unsubscribe();
     }
     this.#reactionIndex.delete(id);
     this.#mediaIndex.delete(id);
@@ -1906,59 +1913,53 @@ export class MarmotController {
    */
   #startHistory(group: MarmotGroup): void {
     const id = group.idStr;
-    const history = group.history;
+    const store = group.store;
     // Messages and reactions are projected from two independent subscriptions so
     // the message window stays a clean count of chat messages — folding reactions
     // into the same `limit` would let a burst of reactions push messages out.
     if (!this.#historySubs.has(id)) {
-      const gen = history.subscribe({
-        kinds: [CHAT_MESSAGE_KIND],
-        limit: HISTORY_WINDOW,
-      });
-      this.#historySubs.set(id, gen);
-      void this.#consumeHistory(group, gen);
+      const sub = new Subscription();
+      this.#historySubs.set(id, sub);
+      sub.add(
+        store
+          .timeline({
+            kinds: [CHAT_MESSAGE_KIND],
+            limit: HISTORY_WINDOW,
+          })
+          .subscribe({
+            next: (rumors) =>
+              this.#upsertMessages(group, rumors, rumors.length === 0),
+            error: (error) => this.logError(error),
+          }),
+      );
+      sub.add(
+        store.remove$.subscribe((rumor) => {
+          if (this.#messageIndex.get(id)?.delete(rumor.id))
+            this.#upsertMessages(group, []);
+        }),
+      );
     }
     if (!this.#reactionSubs.has(id)) {
-      const gen = history.subscribe({
-        kinds: [REACTION_KIND],
-        limit: REACTION_WINDOW,
-      });
-      this.#reactionSubs.set(id, gen);
-      void this.#consumeReactions(group, gen);
-    }
-  }
-
-  async #consumeHistory(
-    group: MarmotGroup,
-    gen: AsyncGenerator<Rumor[]>,
-  ): Promise<void> {
-    const id = group.idStr;
-    try {
-      for await (const rumors of gen) {
-        // Stop if the controller is shutting down or this group was detached
-        // and re-attached with a newer generator.
-        if (this.#watchAbort || this.#historySubs.get(id) !== gen) break;
-        // An empty yield means the history was purged; clear the union too.
-        this.#upsertMessages(group, rumors, rumors.length === 0);
-      }
-    } catch (err) {
-      if (!this.#watchAbort) this.logError(err);
-    }
-  }
-
-  async #consumeReactions(
-    group: MarmotGroup,
-    gen: AsyncGenerator<Rumor[]>,
-  ): Promise<void> {
-    const id = group.idStr;
-    try {
-      for await (const rumors of gen) {
-        if (this.#watchAbort || this.#reactionSubs.get(id) !== gen) break;
-        // An empty yield means the history was purged; clear the union too.
-        this.#upsertReactions(group, rumors, rumors.length === 0);
-      }
-    } catch (err) {
-      if (!this.#watchAbort) this.logError(err);
+      const sub = new Subscription();
+      this.#reactionSubs.set(id, sub);
+      sub.add(
+        store
+          .timeline({
+            kinds: [REACTION_KIND],
+            limit: REACTION_WINDOW,
+          })
+          .subscribe({
+            next: (rumors) =>
+              this.#upsertReactions(group, rumors, rumors.length === 0),
+            error: (error) => this.logError(error),
+          }),
+      );
+      sub.add(
+        store.remove$.subscribe((rumor) => {
+          if (this.#reactionIndex.get(id)?.delete(rumor.id))
+            this.#upsertReactions(group, []);
+        }),
+      );
     }
   }
 

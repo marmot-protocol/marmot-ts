@@ -77,7 +77,9 @@ import {
   type DecryptedMedia,
   type EncryptMediaMetadata,
 } from "./group-media-service.js";
-import { GroupHistory } from "../storage/group-history.js";
+import { MarmotRumorStore } from "../storage/rumor-store.js";
+import type { AsyncRumorStore } from "applesauce-core/event-store";
+import { observableMessages } from "../storage/database/observable-messages.js";
 import { SessionDatabase } from "../session/session-database.js";
 import { MemoryGroupDatabases } from "../storage/database/memory.js";
 import { GroupHistoryTree as HistoryTree } from "../../engine/history-tree.js";
@@ -447,7 +449,7 @@ export class MarmotGroup extends EventEmitter<MarmotGroupEvents> {
   readonly network: NostrNetworkInterface;
 
   /** The group's decrypted application messages (rumors). */
-  readonly history: GroupHistory;
+  readonly store: AsyncRumorStore;
 
   /** Protocol state owner for this group. Prefer this over convenience methods. */
   #session!: GroupSession;
@@ -939,12 +941,12 @@ export class MarmotGroup extends EventEmitter<MarmotGroupEvents> {
       retained: undefined,
       historyTree: undefined,
     };
-    this.database = options.database;
+    this.database = observableMessages(options.database).database;
     this.signer = options.signer;
     this.ciphersuite = options.ciphersuite;
     this.network = options.network;
 
-    this.history = GroupHistory.forDatabase(options.database);
+    this.store = new MarmotRumorStore(this.database);
     this.#sessionDatabase = new SessionDatabase(this.database);
     this.#session = this.#createSession(state, options, this.#sessionDatabase);
     this.idStr = bytesToHex(this.id);
@@ -982,13 +984,6 @@ export class MarmotGroup extends EventEmitter<MarmotGroupEvents> {
       historyTree: options.historyTree,
       convergencePolicy: options.convergencePolicy,
       ingestionPool: options.ingestionPool,
-      history: {
-        saveMessage: (message) =>
-          database.run(() => this.history.saveMessage(message)),
-        removeMessage: (id) =>
-          database.run(() => this.history.removeMessage(id)),
-        purgeMessages: () => database.run(() => this.history.purgeMessages()),
-      },
       now: options.now,
       settlementQuiescenceMs: options.settlementQuiescenceMs,
       scheduler: options.scheduler,
@@ -2060,6 +2055,11 @@ export class MarmotGroup extends EventEmitter<MarmotGroupEvents> {
    * timer/promise does not outlive the cached instance.
    */
   dispose() {
+    this.#dispose();
+  }
+
+  #dispose(keepStore = false) {
+    if (!keepStore) this.store.dispose();
     if (this.#watchController.signal.aborted) return;
     this.#watchController.abort();
     this.#closeController.abort();
@@ -2075,7 +2075,7 @@ export class MarmotGroup extends EventEmitter<MarmotGroupEvents> {
     // replacement before choosing the session/database owner to destroy.
     const adoption = this.#adoptionFinished;
     if (adoption) {
-      this.dispose();
+      this.#dispose(true);
       await adoption;
     }
     this.log("destroying group");
@@ -2083,10 +2083,11 @@ export class MarmotGroup extends EventEmitter<MarmotGroupEvents> {
     this.session.beginDestroy();
 
     // Stop the settle timer and fail queued outbound before tearing down (B5).
-    this.dispose();
+    this.#dispose(true);
 
     this.log("removing group from store");
     await this.session.destroyLocalState();
+    this.store.dispose();
 
     this.emit("destroyed", this);
   }

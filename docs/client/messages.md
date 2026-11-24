@@ -80,7 +80,7 @@ group.on("applicationMessage", (data) => {
 });
 ```
 
-`applicationMessage` fires only for received messages, not your own sends. For a chat timeline, render from [`group.history.subscribe()`](/client/history#live-timeline) instead: it includes both sent and received messages and refreshes automatically when a message is retracted.
+`applicationMessage` fires only for received messages, not your own sends. For a chat timeline, render from [`group.store.timeline()`](/client/history#live-timeline): it includes both sent and received messages and updates automatically when a message is retracted.
 
 ## Observe ingest results
 
@@ -141,7 +141,7 @@ client.groups.on("ingestResult", async (groupId, result) => {
 After you apply a `stateInvalidated` or `stateRevalidated` result, call `group.session.acknowledgeConvergenceEffect(result)`. Unacknowledged effects are reported again on the next ingest (including after restart) so your app can't miss them.
 :::
 
-Retractions can happen without any new relay event, when a convergence timer settles. Listen on the `ingestResult` event rather than only inspecting results from your own `ingest()` calls. If you render from `group.history.subscribe()`, retracted messages disappear from the timeline automatically.
+Retractions can happen without any new relay event, when a convergence timer settles. Listen on the `ingestResult` event rather than only inspecting results from your own `ingest()` calls. If you render from `group.store.timeline()`, retracted messages disappear from the timeline automatically.
 
 ## Ingest events from a custom transport
 

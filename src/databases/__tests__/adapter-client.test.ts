@@ -4,7 +4,8 @@ import { join } from "node:path";
 import { PrivateKeyAccount } from "applesauce-accounts/accounts";
 import { unlockGiftWrap } from "applesauce-common/helpers/gift-wrap";
 import "fake-indexeddb/auto";
-import { afterAll, describe, expect, it } from "vitest";
+import { afterAll, describe, expect, it, vi } from "vitest";
+import { firstValueFrom } from "rxjs";
 import {
   createApplicationMessageIntent,
   createChatRumor,
@@ -112,8 +113,12 @@ describe.each(adapters)("MarmotClient on %s", (_name, storage) => {
       kinds: [GROUP_EVENT_KIND],
       "#h": [getNostrGroupIdHex(group.state)],
     });
+    const inserted = vi.fn();
+    const inserts = group.store.insert$.subscribe(inserted);
     for await (const result of group.ingest(events)) void result;
-    expect((await group.history.queryRumors({})).map((r) => r.id)).toEqual([
+    expect(inserted).toHaveBeenCalledExactlyOnceWith(rumor);
+    inserts.unsubscribe();
+    expect((await group.store.getTimeline({})).map((r) => r.id)).toEqual([
       rumor.id,
     ]);
 
@@ -132,7 +137,7 @@ describe.each(adapters)("MarmotClient on %s", (_name, storage) => {
     );
     expect(reloaded.forkTree.size).toBe(group.forkTree.size);
     expect(
-      (await reloaded.history.queryRumors({ kinds: [9] })).map((r) => r.id),
+      (await reloaded.store.getTimeline({ kinds: [9] })).map((r) => r.id),
     ).toEqual([rumor.id]);
     // Re-delivery is deduplicated by the durable wrapper ledger.
     const replayed = [];
@@ -140,7 +145,23 @@ describe.each(adapters)("MarmotClient on %s", (_name, storage) => {
       if (result.kind === "processed") replayed.push(result);
     expect(replayed).toEqual([]);
 
+    const removed = vi.fn();
+    const removals = reloaded.store.remove$.subscribe(removed);
+    expect(
+      await firstValueFrom(reloaded.store.timeline({ kinds: [9] })),
+    ).toEqual([rumor]);
+    await expect(
+      reloaded.database.transaction(async (tx) => {
+        await tx.messages.delete(rumor.id);
+        await tx.updateGroup({ removed: true });
+        throw new Error("rollback");
+      }),
+    ).rejects.toThrow("rollback");
+    expect(removed).not.toHaveBeenCalled();
+    expect(await reloaded.store.getEvent(rumor.id)).toEqual(rumor);
     await restarted.groups.destroy(group.id);
+    expect(removed).toHaveBeenCalledExactlyOnceWith(rumor);
+    expect(removals.closed).toBe(true);
     const after = open();
     expect(await after.account.groups.all()).toEqual([]);
     const db = await after.groups.open(group.idStr);

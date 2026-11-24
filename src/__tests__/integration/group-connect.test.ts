@@ -4,6 +4,7 @@ import {
 } from "applesauce-common/helpers/gift-wrap";
 import { PrivateKeyAccount } from "applesauce-accounts/accounts";
 import { getEventHash } from "applesauce-core/helpers/event";
+import { firstValueFrom } from "rxjs";
 import {
   CiphersuiteImpl,
   defaultCryptoProvider,
@@ -552,9 +553,10 @@ describe("GroupsManager.connect / connectAll (inbound transport)", () => {
             r.kind === "processed" && r.result.kind === "applicationMessage",
         ),
       ).toBe(true);
-      expect(await receiver.history.queryRumors({})).toEqual([rumor]);
-      const timeline = receiver.history.subscribe({ limit: 1 });
-      expect((await timeline.next()).value).toEqual([rumor]);
+      expect(await receiver.store.getTimeline({})).toEqual([rumor]);
+      expect(
+        await firstValueFrom(receiver.store.timeline({ limit: 1 })),
+      ).toEqual([rumor]);
       const restart = path === "restart" || path === "failure";
       if (restart) inviteeClient.groups.unload(inviteeGroup.id);
       const restarted = restart
@@ -571,9 +573,13 @@ describe("GroupsManager.connect / connectAll (inbound transport)", () => {
         vi.spyOn(restarted.groups, "get").mockResolvedValue(restored);
         restarted.groups.unload(inviteeGroup.id);
       }
-      await timeline.return(undefined);
-      const subscribedTimeline = restored.history.subscribe({ limit: 1 });
-      expect((await subscribedTimeline.next()).value).toEqual([rumor]);
+      const snapshots: Rumor[][] = [];
+      const subscribedTimeline = restored.store
+        .timeline({ limit: 1 }, { batchWindow: false })
+        .subscribe((rumors) => snapshots.push(rumors));
+      expect(
+        await firstValueFrom(restored.store.timeline({ limit: 1 })),
+      ).toEqual([rumor]);
       const errors: Error[] = [];
       restored.on("historyError", (error) => errors.push(error));
       const failure = new Error("removal offline");
@@ -703,19 +709,19 @@ describe("GroupsManager.connect / connectAll (inbound transport)", () => {
           if (r.kind === "invalidated") retriedResults.push(r);
         expect(retriedResults).toHaveLength(onWinning ? 0 : 1);
         await retryGroup.reconverge();
-        expect(await retryGroup.history.queryRumors({})).toEqual([]);
+        expect(await retryGroup.store.getTimeline({})).toEqual([]);
         const retriedRows = await deliveredEvidence(restored.id);
         expect(retriedRows.messages).toEqual([]);
         expect(await retriedRows.support(rumor.id)).toBe(0);
       } else {
-        expect((await subscribedTimeline.next()).value).toEqual([]);
+        await vi.waitFor(() => expect(snapshots.at(-1)).toEqual([]));
         expect(
           await (
             await openGroup(memberStorage, restored.id)
           ).messages.query({}),
         ).toEqual([]);
       }
-      await subscribedTimeline.return(undefined);
+      subscribedTimeline.unsubscribe();
       await current.reconverge();
       if (path !== "failure") expect(results).toHaveLength(1);
     },
@@ -861,7 +867,7 @@ describe("GroupsManager.connect / connectAll (inbound transport)", () => {
       const restored = await restart();
       for await (const result of restored.ingest([winningEvent])) void result;
       await restored.reconverge();
-      expect(await restored.history.queryRumors({})).toEqual([]);
+      expect(await restored.store.getTimeline({})).toEqual([]);
       const cleaned = await snapshot();
       expect(cleaned.evidence).toEqual([]);
       expect(cleaned.messages).toEqual([]);
@@ -882,19 +888,8 @@ describe("GroupsManager.connect / connectAll (inbound transport)", () => {
         ["same inner rumor"],
         path !== "restored winning",
       );
-      const removal = path.startsWith("restored")
-        ? vi
-            .spyOn(receiver.history, "removeMessage")
-            .mockRejectedValue(new Error("offline"))
-        : undefined;
-      const restoration =
-        path === "restored shared"
-          ? vi
-              .spyOn(receiver.history, "saveMessage")
-              .mockRejectedValue(new Error("offline"))
-          : undefined;
       const removed = vi.fn();
-      receiver.history.on("removed", removed);
+      const subscription = receiver.store.remove$.subscribe(removed);
       const invalidated: DispositionedIngestResult[] = [];
       for await (const result of receiver.ingest([winningEvent]))
         if (result.kind === "invalidated") invalidated.push(result);
@@ -904,18 +899,18 @@ describe("GroupsManager.connect / connectAll (inbound transport)", () => {
         transportId: expect.any(String),
       });
       if (path === "restored winning") await winningDelivery(rumors[0]);
-      // Canonical support keeps the rumor's row; a failed live notification
-      // leaves nothing pending in storage.
+      // Canonical support keeps the rumor's row across restart.
       expect(await (await snapshot()).support(rumors[0].id)).toBeGreaterThan(0);
       expect((await snapshot()).messages).toEqual([rumors[0].id]);
-      removal?.mockRestore();
-      restoration?.mockRestore();
       const restored = await restart();
       await restored.reconverge();
-      expect(await restored.history.queryRumors({})).toEqual([rumors[0]]);
+      expect(await restored.store.getTimeline({})).toEqual([rumors[0]]);
       expect((await snapshot()).messages).toEqual([rumors[0].id]);
-      expect(await receiver.history.queryRumors({})).toEqual([rumors[0]]);
-      expect(removed).not.toHaveBeenCalled();
+      expect(await receiver.store.getTimeline({})).toEqual([rumors[0]]);
+      expect(removed).toHaveBeenCalledTimes(
+        path === "restored winning" ? 1 : 0,
+      );
+      subscription.unsubscribe();
     },
   );
 
@@ -945,7 +940,7 @@ describe("GroupsManager.connect / connectAll (inbound transport)", () => {
       await receiver.save(true); // Stale references must not recreate the group.
       expect(await groupIsGone(receiver.id)).toBe(true);
       expect(await unrelated.deliveries.withEvidence()).toEqual([foreign]);
-      expect(await receiver.history.queryRumors({})).toEqual([]);
+      expect(await receiver.store.getTimeline({})).toEqual([]);
       const restarted = new MarmotClient({
         database: memberStorage,
         signer: inviteeAccount.signer,
@@ -998,7 +993,7 @@ describe("GroupsManager.connect / connectAll (inbound transport)", () => {
       await work;
       await destruction;
       expect(await groupIsGone(receiver.id)).toBe(true);
-      expect(await receiver.history.queryRumors({})).toEqual([]);
+      expect(await receiver.store.getTimeline({})).toEqual([]);
       for await (const result of receiver.ingest([])) void result;
       await receiver.reconverge();
       expect(await groupIsGone(receiver.id)).toBe(true);

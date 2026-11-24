@@ -53,6 +53,9 @@ importers:
       idb:
         specifier: ^8.0.4
         version: 8.0.4
+      rxjs:
+        specifier: ^7.8.2
+        version: 7.8.2
     devDependencies:
       '@types/debug':
         specifier: ^4.1.13

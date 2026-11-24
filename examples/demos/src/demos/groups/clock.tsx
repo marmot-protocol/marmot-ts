@@ -73,14 +73,15 @@ function Host({ signal, adopt }: GroupActions) {
     (signal) => (group ? group.watch({ signal }) : emptySnapshot()),
     [group],
   );
-  const sent = useAsyncLatest(
-    (signal) =>
+  const sent = use$(
+    () =>
       group
-        ? group.history.subscribe(
-            { kinds: [9], authors: [account.pubkey], limit: 30 },
-            { signal },
-          )
-        : emptyMessages(),
+        ? group.store.timeline({
+            kinds: [9],
+            authors: [account.pubkey],
+            limit: 30,
+          })
+        : of([] as Rumor[]),
     [group, account.pubkey],
   );
   const [running, setRunning] = useState(true);
@@ -321,11 +322,11 @@ function Receiver({ signal, adopt }: GroupActions) {
   const [error, setError] = useState<string>();
   const [needsUpdate, setNeedsUpdate] = useState(false);
   const removed = snapshot?.status === "removed";
-  const messages = useAsyncLatest(
-    (signal) =>
+  const messages = use$(
+    () =>
       group
-        ? group.history.subscribe({ kinds: [9], limit: 60 }, { signal })
-        : emptyMessages(),
+        ? group.store.timeline({ kinds: [9], limit: 60 })
+        : of([] as Rumor[]),
     [group],
   );
 
@@ -433,10 +434,6 @@ function Identity({ pubkey }: { pubkey: string }) {
 
 async function* emptySnapshot(): AsyncGenerator<undefined> {
   yield undefined;
-}
-
-async function* emptyMessages(): AsyncGenerator<Rumor[]> {
-  yield [];
 }
 
 function Clock({

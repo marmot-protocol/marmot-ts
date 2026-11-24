@@ -15,7 +15,8 @@ export {
   type MessageFilterPlan,
 } from "./query.js";
 export {
-  GroupMessageDatabase,
+  RumorDatabase,
+  type ObservableRumorDatabase,
   messageRow,
   rumorOfRow,
 } from "./message-database.js";

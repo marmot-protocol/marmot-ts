@@ -3,11 +3,7 @@ import { AsyncRumorStore } from "applesauce-core/event-store";
 import { getEventHash } from "applesauce-core/helpers/event";
 import { describe, expect, it } from "vitest";
 import { memoryDatabase } from "../memory.js";
-import {
-  GroupMessageDatabase,
-  messageRow,
-  rumorOfRow,
-} from "../message-database.js";
+import { RumorDatabase, messageRow, rumorOfRow } from "../message-database.js";
 
 const ALICE = "a".repeat(64);
 const BOB = "b".repeat(64);
@@ -33,7 +29,7 @@ async function setup(...rumors: Rumor[]) {
   await db.transaction(async (tx) => {
     for (const r of rumors) await tx.messages.put(messageRow(r));
   });
-  return { db, messages: new GroupMessageDatabase(db) };
+  return { db, messages: new RumorDatabase(db) };
 }
 
 describe("messageRow", () => {
@@ -54,7 +50,7 @@ describe("messageRow", () => {
   });
 });
 
-describe("GroupMessageDatabase", () => {
+describe("RumorDatabase", () => {
   it("answers timelines through the index, newest first", async () => {
     const a = rumor(1);
     const b = rumor(3, { pubkey: BOB, tags: [["e", "x"]] });

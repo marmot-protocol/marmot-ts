@@ -6,7 +6,9 @@ import {
   isAddressableKind,
 } from "applesauce-core/helpers/event";
 import type { Filter } from "applesauce-core/helpers/filter";
+import type { Observable } from "rxjs";
 import type { MarmotGroupDatabase, MessageRow } from "./types.js";
+import { observableMessages } from "./observable-messages.js";
 
 /** The message row of a rumor. */
 export function messageRow(rumor: Rumor): MessageRow {
@@ -32,6 +34,12 @@ export function rumorOfRow(row: MessageRow): Rumor {
   } as Rumor;
 }
 
+/** An applesauce database with connection-local, post-commit rumor notifications. */
+export interface ObservableRumorDatabase extends IAsyncEventDatabase<Rumor> {
+  readonly inserted$: Observable<Rumor>;
+  readonly removed$: Observable<Rumor>;
+}
+
 /**
  * Exposes a group database's `messages` table as an applesauce
  * `IAsyncEventDatabase<Rumor>`, for `AsyncRumorStore` and applesauce models.
@@ -40,8 +48,18 @@ export function rumorOfRow(row: MessageRow): Rumor {
  * here only inserts rumors the table does not already hold, and `remove`
  * reports success once the rumor is absent.
  */
-export class GroupMessageDatabase implements IAsyncEventDatabase<Rumor> {
-  constructor(readonly database: MarmotGroupDatabase) {}
+export class RumorDatabase implements ObservableRumorDatabase {
+  readonly database: MarmotGroupDatabase;
+  readonly #notifications;
+  readonly inserted$;
+  readonly removed$;
+
+  constructor(database: MarmotGroupDatabase) {
+    this.#notifications = observableMessages(database);
+    this.database = this.#notifications.database;
+    this.inserted$ = this.#notifications.inserted.asObservable();
+    this.removed$ = this.#notifications.removed.asObservable();
+  }
 
   async #query(filters: Filter | Filter[]): Promise<Rumor[]> {
     const list = Array.isArray(filters) ? filters : [filters];
@@ -116,7 +134,7 @@ export class GroupMessageDatabase implements IAsyncEventDatabase<Rumor> {
   }
 
   async add(rumor: Rumor): Promise<Rumor> {
-    await this.database.transaction(async (tx) => {
+    await this.#notifications.transaction(async (tx) => {
       if (!(await tx.messages.get(rumor.id)))
         await tx.messages.put(messageRow(rumor));
     });
@@ -125,14 +143,14 @@ export class GroupMessageDatabase implements IAsyncEventDatabase<Rumor> {
 
   async remove(rumor: string | Rumor): Promise<boolean> {
     const id = typeof rumor === "string" ? rumor : rumor.id;
-    await this.database.transaction((tx) => tx.messages.delete(id));
+    await this.#notifications.transaction((tx) => tx.messages.delete(id));
     return true;
   }
 
   async removeByFilters(filters: Filter | Filter[]): Promise<number> {
     const rumors = await this.#query(filters);
     if (!rumors.length) return 0;
-    await this.database.transaction(async (tx) => {
+    await this.#notifications.transaction(async (tx) => {
       for (const rumor of rumors) await tx.messages.delete(rumor.id);
     });
     return rumors.length;

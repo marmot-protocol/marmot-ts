@@ -5,7 +5,6 @@ import { memoryDatabase } from "../../__tests__/helpers/database.js";
 import { MarmotClient } from "../marmot-client.js";
 import type { StoredKeyPackage } from "../key-package-manager.js";
 import type { UnreadInvite } from "../invite-manager.js";
-import { GroupHistory } from "../storage/group-history.js";
 
 function fixture() {
   const database = memoryDatabase();
@@ -14,7 +13,6 @@ function fixture() {
     signer: PrivateKeyAccount.generateNew().signer,
     network: new MockNetwork(),
   });
-  const history = new GroupHistory();
   return [
     {
       name: "key packages",
@@ -44,13 +42,6 @@ function fixture() {
       count: () => client.invites.listenerCount("read"),
       changed: () => client.invites.emit("read", "id"),
       block: () => vi.spyOn(client.invites, "getUnread"),
-    },
-    {
-      name: "history",
-      watch: (signal?: AbortSignal) => history.subscribe(undefined, { signal }),
-      count: () => history.listenerCount("cleared"),
-      changed: () => history.emit("cleared"),
-      block: () => vi.spyOn(history, "queryRumors"),
     },
   ];
 }

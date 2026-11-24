@@ -55,7 +55,7 @@ export class SessionDatabase {
       throw new Error("Group session replacement in progress or completed");
   }
 
-  /** Include history-store writes that use the facade's shared rumor cache. */
+  /** Track an additional asynchronous operation under this session's admission fence. */
   async run<T>(operation: () => Promise<T>): Promise<T> {
     this.assertOpen();
     const write = operation();

@@ -18,7 +18,7 @@ import { GroupSession } from "../group-session.js";
 import { GroupHistoryTree } from "../../../engine/history-tree.js";
 import { getEventHash } from "applesauce-core/helpers/event";
 import { serializeApplicationRumor } from "../../../core/group-message.js";
-import { GroupHistory } from "../../storage/group-history.js";
+import { MarmotRumorStore } from "../../storage/rumor-store.js";
 
 async function fixture() {
   const account = testAccount(6);
@@ -123,81 +123,54 @@ describe("terminal persistence interruption", () => {
 });
 
 describe("terminal work ownership", () => {
-  it.each([false, true])(
-    "a live history notification paused across terminal purge cannot resurrect plaintext (notification fails: %s)",
-    async (notificationFails) => {
-      const { group, options, evidence } = await fixture();
-      let enter!: () => void;
-      let release!: () => void;
-      const entered = new Promise<void>((resolve) => {
-        enter = resolve;
-      });
-      const paused = new Promise<void>((resolve) => {
-        release = resolve;
-      });
-      // The real history: notifications go through its rumor store.
-      const history = GroupHistory.forDatabase(options.database);
-      const notify = history.saveMessage.bind(history);
-      const saveMessage = vi
-        .spyOn(history, "saveMessage")
-        .mockImplementation(async (payload) => {
-          enter();
-          await paused;
-          await notify(payload);
-          if (notificationFails) throw new Error("notification failed");
-        });
-      const historyError = vi.fn();
-      const session = new GroupSession({
-        state: group.state,
-        ciphersuite: options.ciphersuite,
-        database: options.database,
-        history,
-        onHistoryError: historyError,
-      });
-      const rumor = {
-        id: "",
-        pubkey: evidence.actorPubkey,
-        created_at: 1000,
-        kind: 9,
-        tags: [],
-        content: "admitted plaintext",
-      };
-      rumor.id = getEventHash(rumor);
-      // The message row commits with the send's save; only the live
-      // notification afterwards is paused.
-      const sending = session.send({
+  it("a committed rumor notification cannot resurrect plaintext after terminal purge", async () => {
+    const { group, options, evidence } = await fixture();
+    const store = new MarmotRumorStore(options.database);
+    const inserted = vi.fn();
+    const removed = vi.fn();
+    store.insert$.subscribe(inserted);
+    store.remove$.subscribe(removed);
+    const session = new GroupSession({
+      state: group.state,
+      ciphersuite: options.ciphersuite,
+      database: options.database,
+    });
+    const rumor = {
+      id: "",
+      pubkey: evidence.actorPubkey,
+      created_at: 1000,
+      kind: 9,
+      tags: [],
+      content: "admitted plaintext",
+    };
+    rumor.id = getEventHash(rumor);
+    await session.send({
+      kind: "applicationMessage",
+      payload: serializeApplicationRumor(rumor),
+    });
+    expect((await options.database.messages.get(rumor.id))?.id).toBe(rumor.id);
+    const terminal = session.persistSelectedDisband(evidence);
+    await new Promise<void>((resolve) => setTimeout(resolve, 0));
+    // Terminal selection fences synchronously, before its cleanup runs.
+    expect(session.terminalTombstone).toBeDefined();
+    const late = expect(
+      session.send({
         kind: "applicationMessage",
         payload: serializeApplicationRumor(rumor),
-      });
-      // Terminal selection lands before the send hands off its publication.
-      const rejected = expect(sending).rejects.toThrow("Group disbanded");
-      await entered;
-      expect((await options.database.messages.get(rumor.id))?.id).toBe(
-        rumor.id,
-      );
-      const terminal = session.persistSelectedDisband(evidence);
-      await new Promise<void>((resolve) => setTimeout(resolve, 0));
-      // Terminal selection fences synchronously, before its cleanup runs.
-      expect(session.terminalTombstone).toBeDefined();
-      const late = expect(
-        session.send({
-          kind: "applicationMessage",
-          payload: serializeApplicationRumor(rumor),
-        }),
-      ).rejects.toThrow("Group disbanded");
-      release();
-      await terminal;
-      await late;
-      await rejected;
-      // The late notification must not write the purged rumor back.
-      expect(await options.database.messages.query({})).toEqual([]);
-      expect(await options.database.deliveries.withEvidence()).toEqual([]);
-      expect(saveMessage).toHaveBeenCalledOnce();
-      expect(historyError).toHaveBeenCalledTimes(notificationFails ? 1 : 0);
-      session.dispose();
-      group.dispose();
-    },
-  );
+      }),
+    ).rejects.toThrow("Group disbanded");
+    await terminal;
+    await late;
+    // The late notification must not write the purged rumor back.
+    expect(await options.database.messages.query({})).toEqual([]);
+    expect(await options.database.deliveries.withEvidence()).toEqual([]);
+    expect(inserted).toHaveBeenCalledOnce();
+    expect(removed).toHaveBeenCalledOnce();
+    expect(await store.getEvent(rumor.id)).toBeUndefined();
+    store.dispose();
+    session.dispose();
+    group.dispose();
+  });
 
   it.each(["before", "after"] as const)(
     "purges plaintext evidence, messages and the tree after a terminal cleanup crash %s forwarding",
@@ -238,7 +211,6 @@ describe("terminal work ownership", () => {
           ciphersuite: options.ciphersuite,
           database: shared,
           historyTree: tree,
-          history: GroupHistory.forDatabase(shared),
         });
       }
       let armed = true;

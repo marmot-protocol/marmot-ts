@@ -36,18 +36,14 @@ import type {
   GroupTransaction,
   MarmotGroupDatabase,
 } from "../../storage/database/types.js";
-import {
-  GroupSession,
-  type GroupSessionHistory,
-  type GroupSessionOptions,
-} from "../group-session.js";
+import { GroupSession, type GroupSessionOptions } from "../group-session.js";
 
 async function fixture(
   horizon = 1,
   hooks: Pick<
     GroupSessionOptions,
     "scheduler" | "onSettleCheck" | "onHistoryError" | "audit" | "auditContext"
-  > & { history?: GroupSessionHistory } = {},
+  > = {},
 ) {
   const account = testAccount(6);
   const ciphersuite = await getCiphersuiteImpl(
@@ -641,23 +637,7 @@ describe("settled session retention", () => {
   );
 
   it("drops completed delivery evidence without wiping caller payloads or expiring application history", async () => {
-    const opaqueHistory = Uint8Array.of(255, 0, 128, 195, 40);
-    const rows = new Map<string, Uint8Array>([
-      ["app-owned-without-epoch", opaqueHistory],
-    ]);
-    let saved = 0;
-    const history = {
-      saveMessage: vi.fn(async (bytes: Uint8Array) => {
-        rows.set(`sent-${saved++}`, bytes);
-      }),
-      removeMessage: vi.fn(async (id: string) => {
-        rows.delete(id);
-      }),
-      purgeMessages: vi.fn(async () => {
-        rows.clear();
-      }),
-    };
-    const f = await fixture(1, { history });
+    const f = await fixture(1);
     const payload = Uint8Array.of(0, 255, 128, 195, 40, 240, 159, 152, 128);
     const original = payload.slice();
     const work = (await f.session.send({ kind: "applicationMessage", payload }))
@@ -690,7 +670,6 @@ describe("settled session retention", () => {
     expect((await f.db.messages.query({})).map((row) => row.id)).toEqual([
       rumor.id,
     ]);
-    expect(rows.get("sent-0")).toBe(rumorPayload);
     await f.runtime.publishApplication(work.envelope);
     await f.runtime.publishApplication(rumorWork.envelope);
     for (let epoch = 0; epoch < 8; epoch++) await f.advance();
@@ -704,11 +683,6 @@ describe("settled session retention", () => {
     ]);
     expect(payload).toEqual(original);
     expect(rumorPayload).toEqual(originalRumor);
-    expect(opaqueHistory).toEqual(Uint8Array.of(255, 0, 128, 195, 40));
-    expect(history.saveMessage).toHaveBeenCalledTimes(1);
-    expect(history.removeMessage).not.toHaveBeenCalled();
-    expect(history.purgeMessages).not.toHaveBeenCalled();
-    expect(rows.size).toBe(2);
     f.session.dispose();
     const restarted = new GroupSession({
       ...f.options,
@@ -716,15 +690,12 @@ describe("settled session retention", () => {
       historyTree: (await GroupHistoryTree.load(groupTreeStore(f.db), id))!,
     });
     await restarted.save(true);
-    expect(rows.get("sent-0")).toBe(rumorPayload);
     expect(payload).toEqual(original);
     expect(rumorPayload).toEqual(originalRumor);
     expect(await f.db.deliveries.countByRumor(rumor.id)).toBe(1);
     expect((await f.db.messages.query({})).map((row) => row.id)).toEqual([
       rumor.id,
     ]);
-    expect(history.removeMessage).not.toHaveBeenCalled();
-    expect(history.purgeMessages).not.toHaveBeenCalled();
     restarted.dispose();
   });
   for (const mode of ["success", "failure", "concurrent"] as const)
@@ -1130,19 +1101,9 @@ describe("settled session retention", () => {
       expect(await f.db.deliveries.withEvidence()).toHaveLength(2);
       expect(await f.db.deliveries.countByRumor(rumor.id)).toBe(2);
       f.session.dispose();
-      const history = {
-        async saveMessage() {},
-        async removeMessage() {
-          throw new Error("application history must survive");
-        },
-        async purgeMessages() {
-          throw new Error("application history must survive");
-        },
-      };
       const restore = async () =>
         new GroupSession({
           ...f.options,
-          history,
           state: deserializeClientState((await f.db.meta.get("state"))!),
           historyTree: (await GroupHistoryTree.load(groupTreeStore(f.db), id))!,
         });

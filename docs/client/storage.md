@@ -59,7 +59,7 @@ All groups share the connection; each group's rows carry its id, and indexes cov
 
 ## Querying messages
 
-Messages are rows in the group's `messages` table, indexed by `kind`, `pubkey`, `createdAt` and single-letter tags. `group.history` reads them through applesauce (see [History](/client/history)), and you can query the table directly with any Nostr filter: NIP-01 fields and `#` tags, NIP-91 `&` tags (every value required) and NIP-50 `search` (a case-insensitive substring of the content). Results are newest first and truncated to `limit`:
+Messages are rows in the group's `messages` table, indexed by `kind`, `pubkey`, `createdAt` and single-letter tags. `group.store` reads them through applesauce (see [Message store](/client/history)), and you can query the table directly with any Nostr filter: NIP-01 fields and `#` tags, NIP-91 `&` tags (every value required) and NIP-50 `search` (a case-insensitive substring of the content). Results are newest first and truncated to `limit`:
 
 ```typescript
 const db = group.database;

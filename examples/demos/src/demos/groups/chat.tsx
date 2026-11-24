@@ -115,8 +115,8 @@ function Chat({ group, inviteId }: { group: MarmotGroup; inviteId?: string }) {
   const account = use$(account$)!;
   const contacts = use$(contacts$) ?? [];
   const snapshot = useAsyncLatest((signal) => group.watch({ signal }), [group]);
-  const messages = useAsyncLatest(
-    (signal) => group.history.subscribe({ kinds: [9], limit: 100 }, { signal }),
+  const messages = use$(
+    () => group.store.timeline({ kinds: [9], limit: 100 }),
     [group],
   );
   const [recipient, setRecipient] = useState("");

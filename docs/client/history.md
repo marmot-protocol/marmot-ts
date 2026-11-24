@@ -1,66 +1,81 @@
-# History
+# Message store
 
-MLS does not store messages: once a message is decrypted, it is gone unless you keep it. Every group has a `group.history` that records sent and received messages, so you can query them, render a live timeline, and page through older messages.
+Every group exposes `group.store`, an applesauce `AsyncRumorStore` backed by its database's `messages` table. Use applesauce directly for queries, models, and RxJS subscriptions.
 
-History is local to this device. Relays only hold encrypted kind 445 events, and MLS forward secrecy means old events can't be decrypted again once the group has moved past their epoch. History lives in each group's database (see [Storage](/client/storage)), so it survives restarts whenever the client's `database` is durable. With `memoryDatabase()` it is lost when the process exits.
+Group sync and local sends persist accepted rumors atomically with MLS state, delivery evidence, and processed wrappers. The store receives insertion and removal notifications after the transaction commits. A failed transaction does not change the live timeline.
 
-You never save messages yourself: the group writes every sent message and every received application message to the group database in the same transaction as the state that produced it. A message delivered on a fork branch that later loses is removed the same way.
+History is local to this device and survives restarts with a durable [database](/client/storage). Relay backfill fetches encrypted messages through group sync; the rumor store loads already-decrypted messages from local storage. Fetching a wrapper again cannot guarantee recovery after its message ratchet keys have been consumed.
 
 ## Query messages
 
-`queryRumors` takes Nostr filters (including `ids` and tag filters) and returns rumors newest first:
-
 ```typescript
-const recent = await group.history.queryRumors({ kinds: [9], limit: 50 });
+const recent = await group.store.getTimeline({ kinds: [9], limit: 50 });
+const message = await group.store.getEvent(rumorId);
 ```
 
-`group.history.store` is the underlying applesauce `AsyncRumorStore`, so applesauce models, `timeline()` and the `insert$` / `remove$` streams work too. For queries the applesauce filter language can't express, read the group database's `messages` and `deliveries` tables directly (see [Storage](/client/storage#querying-messages)).
+Queries support Nostr filters, including IDs, authors, kinds, tag filters, and search. Database timelines are newest first, with IDs ascending for equal timestamps. Read `group.database.deliveries` for transport, epoch, and branch attribution.
 
 ## Live timeline
 
-`subscribe(filters?, { signal }?)` is an async generator that yields the current matching rumors, then yields a fresh list whenever a matching message is saved, a message is removed, or history is cleared. It is the natural source for a chat view:
-
 ```typescript
-const controller = new AbortController();
-
-for await (const rumors of group.history.subscribe(
-  { kinds: [9], limit: 100 },
-  { signal: controller.signal },
-)) {
-  renderTimeline(rumors); // newest first
-}
+const subscription = group.store
+  .timeline({ kinds: [9], limit: 100 })
+  .subscribe({
+    next: (rumors) => renderTimeline(rumors),
+    error: (error) => reportError(error),
+  });
 
 // On unmount:
-controller.abort();
+subscription.unsubscribe();
 ```
 
-Each update is a complete re-query, so replace your rendered list rather than appending to it. Several changes may arrive as one update. See [UI frameworks](/client/ui-frameworks) for wiring generators into React and other frameworks.
+Applesauce loads the initial timeline from the database and then applies live changes. Replace the rendered snapshot on each emission. `limit` bounds the initial query, not a fixed-size live window: new rumors can grow the timeline, and removals do not fetch older rows to fill it. Live timestamp ties follow applesauce's encounter ordering.
+
+In React, use applesauce's `use$`:
+
+```tsx
+const messages = use$(
+  () => group.store.timeline({ kinds: [9], limit: 100 }),
+  [group],
+);
+```
+
+`insert$`, `remove$`, `update$`, `event()`, and applesauce models are also available. Unloading the group disposes its store; accepting a re-invitation on the existing group preserves the store instance.
 
 ## Load older messages
 
-`createPaginatedLoader(filter?)` yields one page per call, walking backwards in time (50 per page unless the filter sets `limit`). Messages that share a timestamp are never skipped:
+Use `getTimeline()` with `until` for local pagination. Time bounds are inclusive. Before moving below a boundary timestamp, query that entire second without a limit, then deduplicate by rumor ID:
 
 ```typescript
-const loader = group.history.createPaginatedLoader({ kinds: [9], limit: 30 });
-
-async function loadOlder() {
-  const { value: page, done } = await loader.next();
-  if (!done && page) prependToTimeline(page);
-}
+const boundary = await group.store.getTimeline({
+  kinds: [9],
+  since: oldestTimestamp,
+  until: oldestTimestamp,
+});
+const older = await group.store.getTimeline({
+  kinds: [9],
+  until: oldestTimestamp - 1,
+  limit: 50,
+});
+mergeById([...boundary, ...older]);
 ```
 
-Pages are snapshots. If a message is later retracted, a page you already rendered will still contain it; refresh from `subscribe` or re-query.
+This avoids skipping messages sharing the boundary second. Separate historical queries return snapshots; subscribe to `remove$` to retract messages from an application-owned paginated collection.
 
-## Deletions and expiry
+## Retractions and retention
 
-The rumor store applies NIP-09 deletions (a member's kind 5 rumor removes that member's own messages) and NIP-40 expiration. `GroupHistory` emits `rumor`, `removed` and `cleared` events after each change. If a history write fails, the group emits `historyError`:
+The persisted table records protocol-accepted rumors. The store is configured to preserve expired, deleted, and older replaceable rumors; ingestion does not run NIP-09 deletion or NIP-40 expiry as extra database mutations. Applications can choose their presentation policy. Timeline models select the current replaceable version by default; use `{ includeOldVersion: true }` when needed.
 
-```typescript
-group.on("historyError", (error) => reportError(error));
-```
+Fork resolution removes a rumor only when no remaining accepted delivery supports it. Database notifications invalidate the store's cache and update live timelines. See [fork retractions](/client/messages#handle-fork-retractions).
 
-Destroying a group (`group.destroy()`, `client.groups.destroy()`, or a successful `client.groups.leave()`) deletes its database, including its history; a disbanded group purges its history too. If you want to keep messages from such groups, copy them out first.
+Destroying or disbanding a group purges its messages. `group.store` is a local data API: calling `add()` does not send an MLS message. Use the group's send APIs for authenticated messages.
 
-## Retracted messages
+## Migration from group history
 
-When fork resolution withdraws a message, the library removes it from history and open `subscribe` timelines refresh automatically. See [fork retractions](/client/messages#handle-fork-retractions) for what else your app should update.
+- Replace `group.history` and `group.history.store` with `group.store`.
+- Replace `queryRumors(filters)` with `getTimeline(filters)`.
+- Replace `subscribe()` async generators with `timeline()` Observables and unsubscribe on cleanup.
+- Replace `createPaginatedLoader()` with application-owned database queries.
+- Replace history's `rumor` / `removed` / `cleared` events with store streams. `remove$` carries a rumor, including during purge.
+
+`GroupHistory`, `GroupRumorStore`, `GroupSessionHistory`, and `GroupMessageDatabase` are removed. `RumorDatabase` implements the applesauce database interface and exposes `inserted$` / `removed$`. Custom writes that need live notifications must use its wrapped `database.transaction()` (or `group.database.transaction()`), not the original unwrapped connection. Notifications are local to that connection, not a cross-tab change feed.

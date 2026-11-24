@@ -22,6 +22,7 @@ import { instrumentedDatabase } from "./instrumented-database.js";
 import { GroupSession } from "../group-session.js";
 import type { UnreadableIngestResult } from "../group-session.js";
 import type { IngestResult as EngineIngestResult } from "../../../engine/types.js";
+import { MarmotRumorStore } from "../../storage/rumor-store.js";
 import { encodeDisbandTombstone } from "../../../engine/disband-tombstone.js";
 import { encodeDisbandRequest } from "../../../engine/disband-request.js";
 import { testAccount } from "../../../__tests__/helpers/test-accounts.js";
@@ -717,50 +718,38 @@ describe("GroupSession self-echo ingest", () => {
   });
 });
 
-describe("GroupSession history persistence", () => {
-  it("persists outbound application messages and reports history errors", async () => {
+describe("GroupSession rumor persistence", () => {
+  it("persists outbound application messages and notifies the store", async () => {
     const impl = await getImpl();
-    const error = new Error("disk full");
-    const history = {
-      saveMessage: vi.fn(async () => {
-        throw error;
-      }),
-      purgeMessages: vi.fn(async () => {}),
-      removeMessage: vi.fn(async (_rumorId: string) => {}),
-    };
-    const onHistoryError = vi.fn();
     const database = memoryGroupDatabase();
+    const store = new MarmotRumorStore(database);
+    const inserted = vi.fn();
+    store.insert$.subscribe(inserted);
     const session = makeSession(await createAdminState(impl), impl, {
       database,
-      history,
-      onHistoryError,
     });
 
     const rumor = rumorFrom(ADMIN, "stored");
     const payload = serializeApplicationRumor(rumor);
-    // The message row commits with the send's save; the live history
-    // notification afterwards is best-effort.
+    // Notification follows the atomic save.
     await session.send({ kind: "applicationMessage", payload });
 
     expect((await database.messages.get(rumor.id))?.id).toBe(rumor.id);
-    expect(history.saveMessage).toHaveBeenCalledWith(payload);
-    expect(onHistoryError).toHaveBeenCalledWith(error);
+    expect(inserted).toHaveBeenCalledExactlyOnceWith(rumor);
+    store.dispose();
   });
 
   it("persists and emits inbound application messages from other members", async () => {
     const impl = await getImpl();
     const { adminEpoch1, memberEpoch1 } = await createTwoMemberStates(impl);
 
-    const history = {
-      saveMessage: vi.fn(async () => {}),
-      purgeMessages: vi.fn(async () => {}),
-      removeMessage: vi.fn(async (_rumorId: string) => {}),
-    };
     const onApplicationMessage = vi.fn();
     const adminSession = makeSession(adminEpoch1, impl, {
-      history,
       onApplicationMessage,
     });
+    const store = new MarmotRumorStore(adminSession.database);
+    const inserted = vi.fn();
+    store.insert$.subscribe(inserted);
     const memberSession = makeSession(memberEpoch1, impl);
 
     // The inner app event must be authored by the MLS sender (MEMBER); a bare
@@ -778,7 +767,8 @@ describe("GroupSession history persistence", () => {
 
     const processed = results.find((r) => r.kind === "processed");
     expect(processed).toBeDefined();
-    expect(history.saveMessage).toHaveBeenCalledOnce();
+    expect(inserted).toHaveBeenCalledOnce();
+    store.dispose();
     expect(onApplicationMessage).toHaveBeenCalledOnce();
     expect(onApplicationMessage.mock.calls[0][0]).toEqual(payload);
   });
@@ -789,14 +779,8 @@ describe("GroupSession application-message authorship (M3)", () => {
     const impl = await getImpl();
     const { adminEpoch1, memberEpoch1 } = await createTwoMemberStates(impl);
 
-    const history = {
-      saveMessage: vi.fn(async () => {}),
-      purgeMessages: vi.fn(async () => {}),
-      removeMessage: vi.fn(async (_rumorId: string) => {}),
-    };
     const onApplicationMessage = vi.fn();
     const adminSession = makeSession(adminEpoch1, impl, {
-      history,
       onApplicationMessage,
     });
     const memberSession = makeSession(memberEpoch1, impl);
@@ -825,7 +809,7 @@ describe("GroupSession application-message authorship (M3)", () => {
       category: "invalid_encoding",
     });
     expect(onApplicationMessage).not.toHaveBeenCalled();
-    expect(history.saveMessage).not.toHaveBeenCalled();
+    expect(await adminSession.database.messages.query({})).toEqual([]);
   });
 
   it("rejects an app message whose inner id is not canonical", async () => {

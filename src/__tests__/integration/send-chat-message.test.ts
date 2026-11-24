@@ -316,9 +316,9 @@ describe("chat messages via session/runtime", () => {
       "History Test Group",
     );
 
-    const history = inviteeGroup.history;
+    const store = inviteeGroup.store;
     const contents = async () =>
-      (await history.queryRumors({})).map((rumor) => rumor.content).sort();
+      (await store.getTimeline({})).map((rumor) => rumor.content).sort();
     expect(await contents()).toEqual([]);
 
     await sendChat(inviteeGroup, inviteeAccount.signer, "Saved immediately");

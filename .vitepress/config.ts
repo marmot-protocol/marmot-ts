@@ -37,7 +37,7 @@ export default defineConfig({
           { text: "Groups", link: "/client/groups" },
           { text: "Invites", link: "/client/invites" },
           { text: "Messages", link: "/client/messages" },
-          { text: "History", link: "/client/history" },
+          { text: "Message store", link: "/client/history" },
           { text: "Encrypted Media", link: "/client/media" },
           { text: "Group Images", link: "/client/group-images" },
           { text: "UI Frameworks", link: "/client/ui-frameworks" },

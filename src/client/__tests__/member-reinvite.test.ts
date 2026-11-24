@@ -100,13 +100,13 @@ describe("member removal and re-invitation end to end", () => {
           results.push(result);
         expect(results.map((result) => result.kind)).toEqual(["processed"]);
         const group = await receiver.groups.get(groupA.id);
-        expect(await group.history.queryRumors({ ids: [rumor.id] })).toEqual([
+        expect(await group.store.getTimeline({ ids: [rumor.id] })).toEqual([
           rumor,
         ]);
       }
 
       const groupB = await inviteAndAccept();
-      const historyB = groupB.history;
+      const historyB = groupB.store;
       const disposed = vi.fn();
       groupB.on("disposed", disposed);
       const snapshots = groupB.watch({ signal: watching.signal });
@@ -114,7 +114,7 @@ describe("member removal and re-invitation end to end", () => {
       await sendAndReceive(a, b, "A: welcome B");
       await sendAndReceive(b, a, "B: hello A");
       await sendAndReceive(a, b, "A: before removal");
-      const earlierHistory = await groupB.history.queryRumors({});
+      const earlierHistory = await groupB.store.getTimeline({});
       expect(earlierHistory.length).toBeGreaterThanOrEqual(2);
       const joinedEpoch = groupB.state.groupContext.epoch;
 
@@ -171,7 +171,7 @@ describe("member removal and re-invitation end to end", () => {
       // a new Welcome should restore membership without manually deleting it.
       const rejoined = await inviteAndAccept();
       expect(rejoined).toBe(groupB);
-      expect(rejoined.history).toBe(historyB);
+      expect(rejoined.store).toBe(historyB);
       expect(disposed).not.toHaveBeenCalled();
       const resumed = await snapshots.next();
       expect(resumed.done).toBe(false);
@@ -184,7 +184,7 @@ describe("member removal and re-invitation end to end", () => {
       );
       expect(rejoined.state.groupContext.epoch).toBe(joinedEpoch + 5n);
       expect(
-        await rejoined.history.queryRumors({
+        await rejoined.store.getTimeline({
           ids: earlierHistory.map((rumor) => rumor.id),
         }),
       ).toEqual(earlierHistory);
@@ -193,7 +193,7 @@ describe("member removal and re-invitation end to end", () => {
       // A new Welcome must not grant B access to these intervening epochs.
       for await (const _ of b.groups.ingest(groupA.id, banEvents)) void _;
       expect(
-        await rejoined.history.queryRumors({
+        await rejoined.store.getTimeline({
           ids: bannedRumors.map((rumor) => rumor.id),
         }),
       ).toEqual([]);

@@ -11,6 +11,7 @@ import {
   toDeliveryRow,
 } from "../storage/delivered-payload-store.js";
 import { messageRow } from "../storage/database/message-database.js";
+import { observableMessages } from "../storage/database/observable-messages.js";
 import type { DeliveredAppPayload } from "../../engine/delivered-payloads.js";
 import type { NostrEvent } from "applesauce-core/helpers/event";
 import {
@@ -175,14 +176,6 @@ export type DispositionedIngestResult = IngestResult & {
   disposition: Disposition;
 };
 
-/** The history writes a {@link GroupSession} performs (implemented by `GroupHistory`). */
-export interface GroupSessionHistory {
-  saveMessage(message: Uint8Array): Promise<void>;
-  purgeMessages(): Promise<void>;
-  /** Idempotent durable retraction by canonical inner rumor ID. */
-  removeMessage(rumorId: string): Promise<void>;
-}
-
 export type GroupSessionOptions = {
   state: ClientState;
   ciphersuite: CiphersuiteImpl;
@@ -220,8 +213,6 @@ export type GroupSessionOptions = {
    * to retain everything can raise both.
    */
   ingestionPool?: IngestionPoolOptions;
-  /** Rumor history the session writes decoded application messages into. */
-  history?: GroupSessionHistory;
   onStateChanged?: (state: ClientState) => void;
   /** Lifecycle, convergence or membership authority changed. */
   onChanged?: () => void;
@@ -285,7 +276,6 @@ export class GroupSession {
    * @internal
    */
   readonly records: GroupRecordStore;
-  readonly history?: GroupSessionHistory;
   readonly #dropDatabase?: () => Promise<void>;
 
   readonly #engine: MarmotGroupEngine<NostrEvent>;
@@ -355,10 +345,9 @@ export class GroupSession {
 
   constructor(options: GroupSessionOptions) {
     this.ciphersuite = options.ciphersuite;
-    this.database = options.database;
-    this.records = groupRecordStore(options.database);
+    this.database = observableMessages(options.database).database;
+    this.records = groupRecordStore(this.database);
     this.#dropDatabase = options.dropDatabase;
-    this.history = options.history;
     this.#onStateChanged = options.onStateChanged;
     this.#onChanged = options.onChanged;
     this.#onStateSaved = options.onStateSaved;
@@ -841,8 +830,7 @@ export class GroupSession {
     const now = Math.floor(Date.now() / 1000);
     const changed = new Map<string, PersistedDelivery>();
     const deleted = new Set<string>();
-    const saved: Uint8Array[] = [];
-    const removed: string[] = [];
+    let messagesChanged = false;
 
     const stageMessage = (payload: Uint8Array) => {
       let row: ReturnType<typeof messageRow>;
@@ -854,7 +842,7 @@ export class GroupSession {
       batch.then(async (tx) => {
         if (await tx.messages.get(row.id)) return;
         await tx.messages.put(row);
-        saved.push(payload);
+        messagesChanged = true;
       });
     };
 
@@ -910,20 +898,12 @@ export class GroupSession {
         if ((await tx.deliveries.countByRumor(rumorId)) > 0) return;
         if (!(await tx.messages.get(rumorId))) return;
         await tx.messages.delete(rumorId);
-        removed.push(rumorId);
+        messagesChanged = true;
       });
     }
 
     const notify = async () => {
-      if (!this.history || (!saved.length && !removed.length)) return;
-      // The rows are durable; announce them to live history readers.
-      try {
-        for (const payload of saved) await this.history.saveMessage(payload);
-        for (const rumorId of removed)
-          await this.history.removeMessage(rumorId);
-      } catch (error) {
-        this.#onHistoryError?.(error as Error);
-      }
+      if (!messagesChanged) return;
       this.#onHistoryChanged?.();
     };
 
@@ -1271,9 +1251,8 @@ export class GroupSession {
     await Promise.allSettled([this.#retentionInFlight, this.#saveInFlight]);
     await Promise.allSettled([...this.#localWrites]);
     this.#engine.destroyDeliveredPayloads();
-    // Purge through the history so its in-memory rumor cache and live
-    // subscribers see the removal, then delete the database itself.
-    await this.history?.purgeMessages();
+    // Publish committed removals to the rumor store before dropping the database.
+    await this.#purgeMessages();
     if (this.#dropDatabase) {
       // Every group record lives in this database: nothing can be left behind.
       await this.#dropDatabase();
@@ -1533,7 +1512,7 @@ export class GroupSession {
   }
 
   async #cleanupTerminalHistory(): Promise<void> {
-    await this.history?.purgeMessages();
+    await this.#purgeMessages();
     // Plaintext delivery evidence goes before the tree it is attributed to.
     const evidence = await this.database.deliveries.withEvidence();
     const treeStore = groupTreeStore(this.database);
@@ -2267,6 +2246,14 @@ export class GroupSession {
         evidence: true,
       }),
     );
+  }
+
+  /** Purges persisted rumors through the observable transaction boundary. */
+  async #purgeMessages(): Promise<void> {
+    await this.database.transaction(async (tx) => {
+      for (const row of await tx.messages.query({}))
+        await tx.messages.delete(row.id);
+    });
   }
 
   /** Commits delivery bookkeeping that changed without a state save. */

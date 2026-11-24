@@ -149,7 +149,7 @@ describe("rejoin transport incarnation ownership", () => {
         .slice(start)
         .filter((event) => event.kind === GROUP_EVENT_KIND);
       await vi.waitFor(async () =>
-        expect(await group.history.queryRumors({ ids: [rumor.id] })).toEqual([
+        expect(await group.store.getTimeline({ ids: [rumor.id] })).toEqual([
           rumor,
         ]),
       );
@@ -177,7 +177,7 @@ describe("rejoin transport incarnation ownership", () => {
       });
       await a.groups.send(group.id, createApplicationMessageIntent(next));
       await vi.waitFor(async () => {
-        expect(await group.history.queryRumors({ ids: [next.id] })).toEqual([
+        expect(await group.store.getTimeline({ ids: [next.id] })).toEqual([
           next,
         ]);
         expect(forwarded).toHaveBeenCalled();

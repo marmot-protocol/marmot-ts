@@ -33,10 +33,7 @@ import {
   serializeApplicationRumor,
 } from "../../core/group-message.js";
 import { deriveMediaEncryptionKey } from "../../core/media/crypto.js";
-import {
-  GroupSession,
-  type GroupSessionHistory,
-} from "../../client/session/group-session.js";
+import { GroupSession } from "../../client/session/group-session.js";
 import { deserializeApplicationData } from "../../core/application-rumor.js";
 import { GroupRuntime } from "../../client/runtime/group-runtime.js";
 import { linkPublicationRetention } from "../../client/runtime/publication-retention.js";
@@ -58,6 +55,7 @@ function tableSize(database: MarmotGroupDatabase, table: string): number {
 }
 import { DEFAULT_CONVERGENCE_POLICY } from "../../core/convergence.js";
 import { GroupHistoryTree } from "../history-tree.js";
+import { RumorDatabase } from "../../client/storage/database/message-database.js";
 import { contentDedupId } from "../message-dedup.js";
 import type { RetainedAppliedLink } from "../retained-store.js";
 import type { StateNotification } from "../state-notifications.js";
@@ -94,11 +92,7 @@ function rumor(author: string, ordinal: number) {
   return serializeApplicationRumor(value);
 }
 
-async function fixture(
-  horizon: number,
-  appWindow = 2,
-  history?: GroupSessionHistory,
-) {
+async function fixture(horizon: number, appWindow = 2) {
   const impl = await getCiphersuiteImpl(
     "MLS_128_DHKEMX25519_AES128GCM_SHA256_Ed25519",
     defaultCryptoProvider,
@@ -150,7 +144,6 @@ async function fixture(
   const options = {
     ciphersuite: impl,
     database,
-    history,
     convergencePolicy: {
       ...DEFAULT_CONVERGENCE_POLICY,
       maxRewindCommits: horizon,
@@ -696,16 +689,9 @@ describe("sustained recovery-safe retention", () => {
 
   it("retracts an actual fork-invalidated delivery atomically so retention can prune its source across restarts", async () => {
     const removed: string[] = [];
-    const history = {
-      saveMessage: async () => {},
-      removeMessage: async (id: string) => {
-        removed.push(id);
-      },
-      purgeMessages: async () => {
-        throw new Error("no application purge");
-      },
-    };
-    const f = await fixture(1, 0, history);
+    const f = await fixture(1, 0);
+    const rumors = new RumorDatabase(f.session.database);
+    rumors.removed$.subscribe((rumor) => removed.push(rumor.id));
     let session = f.session;
     try {
       const update = (await session.send({ kind: "selfUpdate" })).publish[0];

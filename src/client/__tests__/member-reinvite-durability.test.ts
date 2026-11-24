@@ -96,7 +96,7 @@ async function setup(database: MarmotDatabase = memoryDatabase()) {
     expect(
       await (
         await receiver.groups.get(groupA.id)
-      ).history.queryRumors({
+      ).store.getTimeline({
         ids: [rumor.id],
       }),
     ).toEqual([rumor]);
@@ -320,7 +320,7 @@ describe("durable in-place rejoin", { timeout: 15_000 }, () => {
     const { group } = await f.b.joinGroupFromWelcome(invite);
     expect(group).toBe(removed);
     expect(group.status).toBe("active");
-    expect(await group.history.queryRumors({ ids: [earlier.id] })).toEqual([
+    expect(await group.store.getTimeline({ ids: [earlier.id] })).toEqual([
       earlier,
     ]);
     expect(
@@ -433,7 +433,7 @@ describe("durable in-place rejoin", { timeout: 15_000 }, () => {
     database = indexedDBDatabase({ prefix });
     const reopened = await f.restart(database);
     expect(reopened.status).toBe("active");
-    expect(await reopened.history.queryRumors({ ids: [earlier.id] })).toEqual([
+    expect(await reopened.store.getTimeline({ ids: [earlier.id] })).toEqual([
       earlier,
     ]);
     expect(reopened.state.confirmationTag).toEqual(
@@ -441,9 +441,7 @@ describe("durable in-place rejoin", { timeout: 15_000 }, () => {
     );
     for await (const result of f.b.groups.ingest(reopened.id, banEvents))
       void result;
-    expect(await reopened.history.queryRumors({ ids: [hidden.id] })).toEqual(
-      [],
-    );
+    expect(await reopened.store.getTimeline({ ids: [hidden.id] })).toEqual([]);
     await f.message(false, "after second IndexedDB restart");
     await f.message(true, "still active");
   });

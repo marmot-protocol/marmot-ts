@@ -11,7 +11,7 @@ import { createEventLoaderForStore } from "applesauce-loaders/loaders";
 import { RelayPool as AsRelayPool } from "applesauce-relay/pool";
 
 import { MarmotClient, memoryDatabase } from "@internet-privacy/marmot-ts";
-import { sqliteDatabase } from "@internet-privacy/marmot-ts/extra";
+import { sqliteDatabase } from "@internet-privacy/marmot-ts/databases/sqlite";
 import {
   AuditEmitter,
   deriveAccountRef,

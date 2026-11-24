@@ -26,7 +26,8 @@ import * as coreExports from "../core/index.js";
 import * as engineExports from "../engine/index.js";
 import * as utilsExports from "../utils/index.js";
 import * as auditExports from "../audit/index.js";
-import * as extraExports from "../extra/index.js";
+import * as indexedDBExports from "../databases/indexeddb/index.js";
+import * as sqliteExports from "../databases/sqlite/index.js";
 import * as extraAuditNodeExports from "../extra/audit/node.js";
 import * as extraAuditBrowserExports from "../extra/audit/browser.js";
 
@@ -289,7 +290,8 @@ const PUBLIC_NAMESPACES: Record<string, Record<string, unknown>> = {
   "./core": coreExports,
   "./engine": engineExports,
   "./audit": auditExports,
-  "./extra": extraExports,
+  "./databases/indexeddb": indexedDBExports,
+  "./databases/sqlite": sqliteExports,
   "./extra/audit/node": extraAuditNodeExports,
   "./extra/audit/browser": extraAuditBrowserExports,
   "./utils": utilsExports,
@@ -302,7 +304,8 @@ const REPRESENTATIVE_EXPORTS: Record<string, string> = {
   "./core": "createSimpleGroup",
   "./engine": "MarmotGroupEngine",
   "./audit": "noopAuditSink",
-  "./extra": "sqliteDatabase",
+  "./databases/indexeddb": "indexedDBDatabase",
+  "./databases/sqlite": "sqliteDatabase",
   "./extra/audit/node": "NodeJsonlAuditRecorder",
   "./extra/audit/browser": "AutoBrowserAuditWriter",
   "./utils": "normalizeRelayUrl",
@@ -364,7 +367,8 @@ describe("exports", () => {
       "./core",
       "./engine",
       "./audit",
-      "./extra",
+      "./databases/indexeddb",
+      "./databases/sqlite",
       "./extra/audit/node",
       "./extra/audit/browser",
       "./utils",
@@ -1400,11 +1404,20 @@ describe("./engine exports", () => {
   });
 });
 
-describe("./extra exports", () => {
+describe("./databases/indexeddb exports", () => {
   it("should export the expected members", () => {
-    expect(Object.keys(extraExports).sort()).toMatchInlineSnapshot(`
+    expect(Object.keys(indexedDBExports).sort()).toMatchInlineSnapshot(`
       [
         "indexedDBDatabase",
+      ]
+    `);
+  });
+});
+
+describe("./databases/sqlite exports", () => {
+  it("should export the expected members", () => {
+    expect(Object.keys(sqliteExports).sort()).toMatchInlineSnapshot(`
+      [
         "sqliteDatabase",
       ]
     `);

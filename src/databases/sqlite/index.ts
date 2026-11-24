@@ -18,7 +18,7 @@ import {
   compileMessageFilter,
   indexTags,
   matchesMessage,
-} from "../client/storage/database/query.js";
+} from "../../client/storage/database/query.js";
 import type {
   AccountReader,
   AccountTransaction,
@@ -40,7 +40,7 @@ import type {
   MessageRow,
   TreeNodeRow,
   WrapperRow,
-} from "../client/storage/database/types.js";
+} from "../../client/storage/database/types.js";
 
 /**
  * A SQLite connection. `execute` runs one statement with positional `?`

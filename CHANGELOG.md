@@ -5,12 +5,13 @@
 ### Breaking changes
 
 - **A typed database per group.** `MarmotClient` now takes a single `database: MarmotDatabase` instead of `groupStateStore`, `keyPackageStore`, `inviteStore`, `ingestStateStore`, `rewindStore`, `removedMarkerStore`, `lifecycleStore` and `historyFactory`. A `MarmotDatabase` is an account database (key packages, invites, the group list) plus one database per group (state, fork history, processed events, messages and how each message was delivered). Each is a small set of typed tables with named, index-backed queries and all-or-nothing transactions, so your database does the indexing instead of the library scanning keys in memory. Fork history, replay protection, backfill cursors and removal state are always persisted.
-  - Migration: use `memoryDatabase()` for tests, `indexedDBDatabase()` in browsers or `sqliteDatabase(connection)` with any SQLite driver (both from `@internet-privacy/marmot-ts/extra`), or implement `MarmotDatabase` yourself (see the [Storage](docs/client/storage.md) guide). Existing data is not migrated: start from a fresh database, and re-join groups or re-publish key packages as needed.
+  - Migration: use `memoryDatabase()` for tests, `indexedDBDatabase()` in browsers (from `@internet-privacy/marmot-ts/databases/indexeddb`) or `sqliteDatabase(connection)` with any SQLite driver (from `@internet-privacy/marmot-ts/databases/sqlite`), or implement `MarmotDatabase` yourself (see the [Storage](docs/client/storage.md) guide). Existing data is not migrated: start from a fresh database, and re-join groups or re-publish key packages as needed.
 - **Message history lives in the group database.** `historyFactory`, `GroupRumorHistory`, `GroupRumorHistoryBackend`, `KeyValueRumorHistoryBackend`, `makeKeyValueRumorHistoryFactory` and `BaseGroupHistory` are removed. Every group has `group.history` (a `GroupHistory`) over an applesauce `AsyncRumorStore` backed by the group's `messages` table. Queries support full Nostr filters, and NIP-09 deletions and NIP-40 expiration are applied. `group.database.messages` and `group.database.deliveries` can be queried directly, including the epoch and fork-history state each message was delivered on.
   - Migration: drop `historyFactory`; history persists with the client's `database`. `queryRumors`, `subscribe` and `createPaginatedLoader` are unchanged; `group.history.store` exposes the applesauce store.
 - **The media cache is removed.** `mediaFactory`, `group.media`, `GroupMediaStore`, `BaseGroupMedia` and `StoredMedia` are gone. `decryptMedia` returns a `DecryptedMedia` and caches nothing; keep plaintext in your own cache if needed.
 - `MarmotClient`, `MarmotGroup`, `GroupsManager` and `GroupSession` no longer take `THistory`/`TMedia` type parameters.
 - `GenericKeyValueStore`, `InMemoryKeyValueStore`, `EncryptedKeyValueStore` and `client.ingestPersistence` are removed. Encryption at rest is now the storage layer's job (SQLCipher, an encrypted file system, or an encrypting IndexedDB wrapper).
+- The `@internet-privacy/marmot-ts/extra` entry point is removed; everything it exported is gone (see above). Storage adapters live under `@internet-privacy/marmot-ts/databases/*`, and audit writers stay at `@internet-privacy/marmot-ts/extra/audit/node` and `/extra/audit/browser`.
 - `KeyPackageManager` and `InviteManager` take the account `database` instead of `store`; `MarmotGroup` and `GroupSession` take their group `database`. `StoredInviteEntry` is replaced by `ReceivedInviteRecord`.
 
 ### Added
@@ -23,7 +24,7 @@
 
 - Optional `NostrNetworkInterface.backfill()` lets adapters retrieve group history using negentropy or their own pagination, with per-relay completeness and safe cursor advancement; existing adapters keep the paginated fallback, and the OpenTUI example uses Applesauce's sync loader.
 
-- `indexedDBDatabase()` and `sqliteDatabase()` storage adapters in `@internet-privacy/marmot-ts/extra`, and `memoryDatabase()` for tests.
+- `indexedDBDatabase()` and `sqliteDatabase()` storage adapters, each its own entry point (`@internet-privacy/marmot-ts/databases/indexeddb` and `/databases/sqlite`) so apps bundle only the one they import, and `memoryDatabase()` for tests.
 
 - `watchKeyPackages()`, `invites.watchUnread()`, `invites.watchReceived()`, `watchInvites()`, and `history.subscribe()` accept an optional `{ signal }` to stop watching, matching `groups.watch()`.
 

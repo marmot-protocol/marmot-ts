@@ -25,7 +25,7 @@ import {
   compileMessageFilter,
   matchesMessage,
   type MessageFilterPlan,
-} from "../client/storage/database/query.js";
+} from "../../client/storage/database/query.js";
 import type {
   AccountReader,
   AccountTransaction,
@@ -47,7 +47,7 @@ import type {
   MessageRow,
   TreeNodeRow,
   WrapperRow,
-} from "../client/storage/database/types.js";
+} from "../../client/storage/database/types.js";
 
 /** Options for {@link indexedDBDatabase}. */
 export interface IndexedDBDatabaseOptions {

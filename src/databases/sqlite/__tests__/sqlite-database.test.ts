@@ -2,8 +2,8 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, expect, it } from "vitest";
-import { runDatabaseConformance } from "../../client/storage/database/__tests__/conformance.js";
-import { sqliteDatabase, type SQLiteConnection } from "../sqlite-database.js";
+import { runDatabaseConformance } from "../../../client/storage/database/__tests__/conformance.js";
+import { sqliteDatabase, type SQLiteConnection } from "../index.js";
 
 type NodeSqlite = typeof import("node:sqlite");
 

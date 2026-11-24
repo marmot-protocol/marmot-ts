@@ -18,8 +18,8 @@ import {
 } from "../../core/protocol.js";
 import { memoryDatabase } from "../../__tests__/helpers/database.js";
 import { MockNetwork } from "../../__tests__/helpers/mock-network.js";
-import { indexedDBDatabase } from "../indexeddb-database.js";
-import { sqliteDatabase } from "../sqlite-database.js";
+import { indexedDBDatabase } from "../indexeddb/index.js";
+import { sqliteDatabase } from "../sqlite/index.js";
 
 const RELAY = "wss://mock-relay.test";
 const dir = mkdtempSync(join(tmpdir(), "marmot-adapter-client-"));

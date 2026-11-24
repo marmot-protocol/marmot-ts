@@ -9,7 +9,7 @@ import {
   GROUP_EVENT_KIND,
 } from "../../core/protocol.js";
 import { getWelcome } from "../../core/welcome.js";
-import { indexedDBDatabase } from "../../extra/indexeddb-database.js";
+import { indexedDBDatabase } from "../../databases/indexeddb/index.js";
 import {
   createApplicationMessageIntent,
   createChatRumor,

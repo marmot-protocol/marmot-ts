@@ -90,10 +90,15 @@
       "import": "./dist/audit/index.js",
       "default": "./dist/audit/index.js"
     },
-    "./extra": {
-      "types": "./dist/extra/index.d.ts",
-      "import": "./dist/extra/index.js",
-      "default": "./dist/extra/index.js"
+    "./databases/indexeddb": {
+      "types": "./dist/databases/indexeddb/index.d.ts",
+      "import": "./dist/databases/indexeddb/index.js",
+      "default": "./dist/databases/indexeddb/index.js"
+    },
+    "./databases/sqlite": {
+      "types": "./dist/databases/sqlite/index.d.ts",
+      "import": "./dist/databases/sqlite/index.js",
+      "default": "./dist/databases/sqlite/index.js"
     },
     "./extra/audit/node": {
       "types": "./dist/extra/audit/node.d.ts",

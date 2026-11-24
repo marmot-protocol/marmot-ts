@@ -4,7 +4,7 @@
 
 ```typescript
 import { MarmotClient } from "@internet-privacy/marmot-ts";
-import { indexedDBDatabase } from "@internet-privacy/marmot-ts/extra";
+import { indexedDBDatabase } from "@internet-privacy/marmot-ts/databases/indexeddb";
 
 const client = new MarmotClient({
   signer,
@@ -24,11 +24,13 @@ Destroying or leaving a group drops its whole database. Values contain MLS secre
 
 ## Built-in adapters
 
-| Adapter                       | Import                              | Use for                                                          |
-| ----------------------------- | ----------------------------------- | ---------------------------------------------------------------- |
-| `memoryDatabase()`            | `@internet-privacy/marmot-ts`       | Tests, demos and throwaway sessions. Everything is lost on exit. |
-| `indexedDBDatabase(options?)` | `@internet-privacy/marmot-ts/extra` | Browsers and workers: one IndexedDB database per group           |
-| `sqliteDatabase(connection)`  | `@internet-privacy/marmot-ts/extra` | Node, Bun, Deno, React Native: any SQLite driver                 |
+| Adapter                       | Import                                            | Use for                                                          |
+| ----------------------------- | ------------------------------------------------- | ---------------------------------------------------------------- |
+| `memoryDatabase()`            | `@internet-privacy/marmot-ts`                     | Tests, demos and throwaway sessions. Everything is lost on exit. |
+| `indexedDBDatabase(options?)` | `@internet-privacy/marmot-ts/databases/indexeddb` | Browsers and workers: one IndexedDB database per group           |
+| `sqliteDatabase(connection)`  | `@internet-privacy/marmot-ts/databases/sqlite`    | Node, Bun, Deno, React Native: any SQLite driver                 |
+
+Each adapter is its own entry point, so an app bundles only the one it imports.
 
 ### IndexedDB
 
@@ -44,7 +46,7 @@ The account lives in `<prefix>:account` and each group in `<prefix>:group:<group
 
 ```typescript
 import { Database } from "bun:sqlite";
-import { sqliteDatabase } from "@internet-privacy/marmot-ts/extra";
+import { sqliteDatabase } from "@internet-privacy/marmot-ts/databases/sqlite";
 
 const db = new Database("marmot.sqlite");
 db.exec("PRAGMA journal_mode = WAL");
@@ -139,7 +141,7 @@ Requirements:
 - Store `value` and `evidence` byte for byte.
 - One `MarmotDatabase` holds one account. Run only one `MarmotClient` at a time over it.
 
-The IndexedDB and SQLite adapters in `src/extra` are complete reference implementations, and both pass the same conformance suite as the in-memory database.
+The IndexedDB and SQLite adapters in `src/databases` are complete reference implementations, and both pass the same conformance suite as the in-memory database.
 
 ## Next steps
 

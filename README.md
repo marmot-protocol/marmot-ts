@@ -54,10 +54,8 @@ The client exposes three managers — `client.groups`, `client.keyPackages`, and
 
 ```ts
 import { memoryDatabase } from "@internet-privacy/marmot-ts";
-import {
-  indexedDBDatabase,
-  sqliteDatabase,
-} from "@internet-privacy/marmot-ts/extra";
+import { indexedDBDatabase } from "@internet-privacy/marmot-ts/databases/indexeddb";
+import { sqliteDatabase } from "@internet-privacy/marmot-ts/databases/sqlite";
 
 const database = memoryDatabase(); // tests and short-lived processes
 // const database = indexedDBDatabase({ prefix: `marmot:${pubkey}` });
@@ -209,15 +207,17 @@ subscription.subscribe({
 
 The `exports` map exposes the library as focused subpaths:
 
-| Import path                          | Contents                                                                                        |
-| ------------------------------------ | ----------------------------------------------------------------------------------------------- |
-| `@internet-privacy/marmot-ts`        | The common surface — re-exports `./client`, `./core`, and `./utils`                             |
-| `@internet-privacy/marmot-ts/client` | `MarmotClient`, `MarmotGroup`, managers, intents, history, network                              |
-| `@internet-privacy/marmot-ts/core`   | Protocol/crypto/state primitives with no app I/O                                                |
-| `@internet-privacy/marmot-ts/engine` | `MarmotGroupEngine` and the convergence/ingest state machine                                    |
-| `@internet-privacy/marmot-ts/extra`  | Storage adapters — `indexedDBDatabase` and `sqliteDatabase` — and audit writers                 |
-| `@internet-privacy/marmot-ts/utils`  | Encoding, Nostr, relay-url, and timestamp helpers                                               |
-| `@internet-privacy/marmot-ts/mls`    | The forked [`ts-mls`](https://github.com/hzrd149/ts-mls) MLS engine, bundled inside the package |
+| Import path                                                            | Contents                                                                                        |
+| ---------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------- |
+| `@internet-privacy/marmot-ts`                                          | The common surface — re-exports `./client`, `./core`, and `./utils`                             |
+| `@internet-privacy/marmot-ts/client`                                   | `MarmotClient`, `MarmotGroup`, managers, intents, history, network                              |
+| `@internet-privacy/marmot-ts/core`                                     | Protocol/crypto/state primitives with no app I/O                                                |
+| `@internet-privacy/marmot-ts/engine`                                   | `MarmotGroupEngine` and the convergence/ingest state machine                                    |
+| `@internet-privacy/marmot-ts/databases/indexeddb`                      | `indexedDBDatabase` storage adapter for browsers and workers                                    |
+| `@internet-privacy/marmot-ts/databases/sqlite`                         | `sqliteDatabase` storage adapter for any SQLite driver                                          |
+| `@internet-privacy/marmot-ts/extra/audit/node`, `/extra/audit/browser` | Audit log writers for Node.js and browsers                                                      |
+| `@internet-privacy/marmot-ts/utils`                                    | Encoding, Nostr, relay-url, and timestamp helpers                                               |
+| `@internet-privacy/marmot-ts/mls`                                      | The forked [`ts-mls`](https://github.com/hzrd149/ts-mls) MLS engine, bundled inside the package |
 
 Import MLS primitives (ciphersuites, `ClientState`, `processMessage`, and so on) from
 `@internet-privacy/marmot-ts/mls`, not from a separately installed `ts-mls`. npm `ts-mls`

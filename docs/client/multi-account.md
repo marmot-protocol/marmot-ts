@@ -11,7 +11,7 @@ The client's `database` holds MLS secrets and key package private keys. If two a
 Give each account its own IndexedDB prefix or SQLite file:
 
 ```typescript
-import { indexedDBDatabase } from "@internet-privacy/marmot-ts/extra";
+import { indexedDBDatabase } from "@internet-privacy/marmot-ts/databases/indexeddb";
 
 export function storageForAccount(pubkey: string) {
   return { database: indexedDBDatabase({ prefix: `marmot:${pubkey}` }) };

@@ -7,11 +7,12 @@ marmot-ts is an ESM TypeScript library for Marmot (MLS over Nostr).
 - `src/core/`: protocol and crypto; no I/O.
 - `src/engine/`: transport-independent group state machine.
 - `src/client/`: Nostr networking, storage, and client APIs.
-- `src/audit/`, `src/extra/`, `src/utils/`: audit logging, optional stores, and utilities.
+- `src/databases/<type>/`: storage adapters (`indexeddb`, `sqlite`), each its own package entry point.
+- `src/audit/`, `src/extra/`, `src/utils/`: audit logging, audit writers, and utilities.
 - `ts-mls/`: MLS fork, vendored into `dist/` during builds.
 - `docs/`, `examples/`: VitePress documentation and sample apps.
 
-Public entrypoints are defined in `package.json` exports. Keep dependencies flowing `utils → core → engine → client`; fully drain `ingest()` generators before another batch.
+Public entrypoints are defined in `package.json` exports. Keep dependencies flowing `utils → core → engine → client → databases`; fully drain `ingest()` generators before another batch.
 
 ## Development Commands
 

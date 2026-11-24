@@ -1,6 +1,6 @@
 import "fake-indexeddb/auto";
-import { runDatabaseConformance } from "../../client/storage/database/__tests__/conformance.js";
-import { indexedDBDatabase } from "../indexeddb-database.js";
+import { runDatabaseConformance } from "../../../client/storage/database/__tests__/conformance.js";
+import { indexedDBDatabase } from "../index.js";
 
 let counter = 0;
 

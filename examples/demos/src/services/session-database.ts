@@ -1,5 +1,5 @@
 import type { MarmotDatabase } from "@internet-privacy/marmot-ts/client";
-import { indexedDBDatabase } from "@internet-privacy/marmot-ts/extra";
+import { indexedDBDatabase } from "@internet-privacy/marmot-ts/databases/indexeddb";
 import { Observable, of, shareReplay, switchMap } from "rxjs";
 import { account$ } from "./accounts.js";
 

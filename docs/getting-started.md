@@ -32,7 +32,7 @@ import { memoryDatabase } from "@internet-privacy/marmot-ts";
 const database = memoryDatabase();
 ```
 
-Production apps use a durable adapter such as `indexedDBDatabase()` or `sqliteDatabase()` from `@internet-privacy/marmot-ts/extra`. See [Storage](/client/storage).
+Production apps use a durable adapter such as `indexedDBDatabase()` from `@internet-privacy/marmot-ts/databases/indexeddb` or `sqliteDatabase()` from `@internet-privacy/marmot-ts/databases/sqlite`. See [Storage](/client/storage).
 
 ## Connect to relays
 

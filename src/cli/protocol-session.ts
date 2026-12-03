@@ -1,0 +1,190 @@
+import {
+  MarmotClient,
+  createApplicationMessageIntent,
+  createChatRumor,
+  createInviteIntent,
+  type MarmotGroup,
+} from "@internet-privacy/marmot-ts/client";
+import { bytesToHex } from "@noble/hashes/utils.js";
+import type { CliNetwork } from "./network.js";
+
+export interface LiveSession {
+  client: MarmotClient;
+  network: CliNetwork;
+  pubkey: string;
+  relays: string[];
+}
+
+function groupDto(group: MarmotGroup) {
+  const snapshot = group.snapshot;
+  return {
+    groupId: group.idStr,
+    name: snapshot.groupData?.name,
+    description: snapshot.groupData?.description,
+    status: snapshot.status,
+    members: snapshot.members,
+    adminPubkeys: snapshot.groupData?.adminPubkeys,
+    relays: snapshot.groupData?.relays,
+    epoch: String(snapshot.epoch),
+    convergence: snapshot.convergenceStatus,
+  };
+}
+
+function requirePubkey(value: string) {
+  if (!/^[0-9a-f]{64}$/.test(value))
+    throw new Error("Expected a full lowercase hexadecimal public key");
+  return value;
+}
+
+export function protocolMethods(getLive: () => Promise<LiveSession>) {
+  async function unread(client: MarmotClient, id: string) {
+    const invite = (await client.invites.getUnread()).find(
+      (entry) => entry.id === id,
+    );
+    if (!invite) throw new Error("Unread invite not found");
+    return invite;
+  }
+  return {
+    "key-package.ensure": async () => {
+      const { client, network, relays } = await getLive();
+      await network.advertiseInbox();
+      const pkg = await client.keyPackages.ensurePublished({ relays });
+      return {
+        ref: bytesToHex(pkg.keyPackageRef),
+        identifier: pkg.identifier,
+        relays: pkg.publicationRelays,
+      };
+    },
+    "group.create": async ({ name }: { name: string }) => {
+      if (typeof name !== "string" || !name.trim())
+        throw new Error("Expected a group name");
+      const { client, relays } = await getLive();
+      return groupDto(await client.groups.create(name, { relays }));
+    },
+    "group.info": async ({ groupId }: { groupId: string }) => {
+      const { client } = await getLive();
+      return groupDto(await client.groups.get(groupId));
+    },
+    "invite.send": async ({
+      groupId,
+      pubkey,
+    }: {
+      groupId: string;
+      pubkey: string;
+    }) => {
+      const { client, network, pubkey: actorPubkey } = await getLive();
+      const candidates = await network.getKeyPackages(requirePubkey(pubkey));
+      if (!candidates.length)
+        throw new Error("No published key package found for recipient");
+      const group = await client.groups.get(groupId);
+      candidates.sort(
+        (a, b) => b.created_at - a.created_at || a.id.localeCompare(b.id),
+      );
+      let intent: ReturnType<typeof createInviteIntent> | undefined;
+      let keyPackageEventId: string | undefined;
+      for (const keyPackageEvent of candidates) {
+        if (!group.evaluateKeyPackage(keyPackageEvent).eligible) continue;
+        try {
+          intent = createInviteIntent({ keyPackageEvent, actorPubkey });
+          keyPackageEventId = keyPackageEvent.id;
+          break;
+        } catch {
+          // A malformed publication in one device slot does not invalidate the others.
+        }
+      }
+      if (!intent)
+        throw new Error(
+          "No eligible key package found for recipient in this group",
+        );
+      const [result] = await client.groups.send(groupId, intent);
+      // An acknowledged Add commit and delivery of its Welcome have separate outcomes.
+      const delivery = result?.welcomeDelivery;
+      const recipient =
+        delivery?.kind === "attempted"
+          ? delivery.outcomes.find((o) => o.recipient.pubkey === pubkey)
+          : undefined;
+      if (recipient?.kind !== "succeeded") {
+        throw new Error(
+          recipient?.kind === "failed"
+            ? "Welcome delivery failed: " + recipient.error
+            : "Welcome delivery was not confirmed",
+        );
+      }
+      return {
+        groupId,
+        pubkey,
+        keyPackageEventId,
+        relays: Object.values(recipient.response)
+          .filter((r) => r.ok)
+          .map((r) => r.from),
+      };
+    },
+    "invite.preview": async ({ inviteId }: { inviteId: string }) => {
+      const { client } = await getLive();
+      const preview = await client.previewWelcome(
+        await unread(client, inviteId),
+      );
+      return { ...preview, inviteId, epoch: preview.epoch?.toString() };
+    },
+    "invite.accept": async ({ inviteId }: { inviteId: string }) => {
+      const { client } = await getLive();
+      const welcomeRumor = await unread(client, inviteId);
+      const { group } = await client.joinGroupFromWelcome({ welcomeRumor });
+      await client.invites.markAsRead(inviteId);
+      return groupDto(group);
+    },
+    "profile.set": async ({ name }: { name: string }) => {
+      if (typeof name !== "string" || !name.trim())
+        throw new Error("Expected a profile name");
+      return (await getLive()).network.setProfile({ name });
+    },
+    "profile.get": async ({ pubkey }: { pubkey?: string } = {}) => {
+      const live = await getLive();
+      return live.network.getProfile(requirePubkey(pubkey ?? live.pubkey));
+    },
+    "message.send": async ({
+      groupId,
+      content,
+    }: {
+      groupId: string;
+      content: string;
+    }) => {
+      if (typeof content !== "string" || !content.length)
+        throw new Error("Expected a message");
+      const { client, pubkey } = await getLive();
+      const rumor = createChatRumor({ pubkey, content });
+      const results = await client.groups.send(
+        groupId,
+        createApplicationMessageIntent(rumor),
+      );
+      const acknowledged = results
+        .flatMap((r) => Object.values(r.response))
+        .filter((r) => r.ok)
+        .map((r) => r.from);
+      if (!acknowledged.length)
+        throw new Error("No relay acknowledged the message");
+      return { groupId, messageId: rumor.id, relays: acknowledged };
+    },
+    "message.list": async ({
+      groupId,
+      limit = 50,
+    }: {
+      groupId: string;
+      limit?: number;
+    }) => {
+      if (!Number.isSafeInteger(limit) || limit < 1 || limit > 1000)
+        throw new Error("Expected a limit between 1 and 1000");
+      const { client } = await getLive();
+      const group = await client.groups.get(groupId);
+      return (await group.database.messages.query({ kinds: [9], limit })).map(
+        (row) => ({
+          groupId,
+          messageId: row.id,
+          author: row.pubkey,
+          createdAt: row.createdAt,
+          content: row.content,
+        }),
+      );
+    },
+  };
+}

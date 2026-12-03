@@ -44,6 +44,12 @@ importers:
       applesauce-core:
         specifier: ^7.1.3
         version: 7.1.3(nostr-wasm@0.1.0)(typescript@6.0.3)
+      applesauce-relay:
+        specifier: ^7.2.0
+        version: 7.2.0(nostr-wasm@0.1.0)(typescript@6.0.3)
+      applesauce-signers:
+        specifier: ^7.3.0
+        version: 7.3.0(@capacitor/core@8.6.2)(nostr-wasm@0.1.0)(typescript@6.0.3)
       debug:
         specifier: ^4.4.3
         version: 4.4.3(supports-color@8.1.1)

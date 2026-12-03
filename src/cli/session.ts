@@ -6,10 +6,19 @@ import {
   writeFileSync,
 } from "node:fs";
 import { join } from "node:path";
-import { randomUUID } from "node:crypto";
+import { randomBytes, randomUUID } from "node:crypto";
 import { schnorr } from "@noble/curves/secp256k1.js";
 import { bytesToHex, hexToBytes } from "@noble/hashes/utils.js";
 import { sqliteDatabase } from "@internet-privacy/marmot-ts/databases/sqlite";
+
+import {
+  MarmotClient,
+  type Unsubscribable,
+} from "@internet-privacy/marmot-ts/client";
+import { PrivateKeySigner } from "applesauce-signers/signers/private-key-signer";
+import { CliNetwork } from "./network.js";
+import { protocolMethods, type LiveSession } from "./protocol-session.js";
+import { watchMessages, type WatchOptions, type WatchRecord } from "./watch.js";
 
 interface Connection {
   exec(sql: string): unknown;
@@ -66,7 +75,99 @@ export function openSession(dir: string, db: Connection) {
     return pubkey;
   }
   identity();
+  let live: Promise<LiveSession> | undefined;
+  let disposeLive: (() => void) | undefined;
+  let closed = false;
+
+  const { relays } = JSON.parse(readFileSync(config, "utf8"));
+  if (
+    !Array.isArray(relays) ||
+    relays.some((r) => typeof r !== "string" || !/^wss?:\/\//.test(r))
+  )
+    throw new Error(
+      "Expected a relays array with ws or wss URLs in config.json",
+    );
+
+  async function connect(): Promise<LiveSession> {
+    const pubkey = identity();
+    if (!pubkey) throw new Error("Generate a signer first");
+    if (!relays.length)
+      throw new Error("Configure at least one relay with config set-relays");
+    const { secretKey } = JSON.parse(readFileSync(signer, "utf8"));
+    const account = PrivateKeySigner.fromKey(secretKey);
+    db.exec(
+      "CREATE TABLE IF NOT EXISTS cli_key_package_slot (singleton INTEGER PRIMARY KEY CHECK(singleton=1), identifier TEXT NOT NULL)",
+    );
+    const existing = db
+      .prepare("SELECT identifier FROM cli_key_package_slot")
+      .all()[0];
+    const clientId = existing
+      ? String(existing.identifier)
+      : randomBytes(32).toString("hex");
+    if (!existing)
+      db.prepare("INSERT INTO cli_key_package_slot VALUES (1, ?)").all(
+        clientId,
+      );
+    const network = new CliNetwork(relays, account);
+    const client = new MarmotClient({
+      database,
+      network,
+      signer: account,
+      clientId,
+    });
+    const subscriptions: Unsubscribable[] = [];
+    const dispose = () => {
+      for (const sub of subscriptions.splice(0)) sub.unsubscribe();
+      client.dispose();
+      network.close();
+    };
+    try {
+      subscriptions.push(client.groups.connectAll({ fallbackRelays: relays }));
+      subscriptions.push(await client.invites.listen(relays));
+      await client.groups.loadAll();
+      if (closed) throw new Error("Session closed");
+      disposeLive = dispose;
+      return { client, network, relays, pubkey };
+    } catch (error) {
+      dispose();
+      throw error;
+    }
+  }
+  function getLive() {
+    if (closed) throw new Error("Session closed");
+    return (live ??= connect().catch((error) => {
+      live = undefined;
+      throw error;
+    }));
+  }
+
   return {
+    ...protocolMethods(getLive),
+    async start() {
+      if (identity() && relays.length) await getLive();
+    },
+    async close() {
+      closed = true;
+      await live?.catch(() => undefined);
+      disposeLive?.();
+    },
+    async watch(
+      groupId: string,
+      options: WatchOptions,
+      signal: AbortSignal,
+      deliver: (record: WatchRecord) => Promise<void>,
+    ) {
+      const { client, pubkey } = await getLive();
+      const group = await client.groups.get(groupId);
+      return watchMessages(
+        database.messageFeed,
+        group,
+        pubkey,
+        options,
+        signal,
+        deliver,
+      );
+    },
     "signer.status": () => ({ pubkey: identity() }),
     "signer.generate": () => {
       if (identity()) throw new Error("Signer already exists");
@@ -74,16 +175,26 @@ export function openSession(dir: string, db: Connection) {
         type: "private-key",
         secretKey: bytesToHex(schnorr.utils.randomSecretKey()),
       });
+      if (relays.length)
+        void getLive().catch((error) =>
+          console.error("Marmot session startup failed:", error.message),
+        );
       return { pubkey: identity() };
     },
     "group.list": async () =>
       (await database.account.groups.all()).map(({ id, status }) => ({
         id,
+        groupId: id,
         status,
       })),
     "invite.list": async () =>
       (await database.account.invites.byState("unread")).map(
-        ({ id, receivedAt }) => ({ id, receivedAt }),
+        ({ id, receivedAt, rumor }) => ({
+          id,
+          inviteId: id,
+          receivedAt,
+          inviter: rumor?.pubkey,
+        }),
       ),
     "key-package.list": async () =>
       (await database.account.keyPackages.all()).map(

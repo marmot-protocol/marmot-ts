@@ -1,0 +1,129 @@
+import { execFile, spawn } from "node:child_process";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { createInterface } from "node:readline";
+import { setTimeout as delay } from "node:timers/promises";
+import { fileURLToPath } from "node:url";
+import { promisify } from "node:util";
+import { expect, it } from "vitest";
+import type { WatchRecord } from "../watch.js";
+
+const relay = process.env.MARMOTS_TEST_RELAY;
+const entry = fileURLToPath(
+  new URL("../../../dist/cli/main.js", import.meta.url),
+);
+const exec = promisify(execFile);
+
+it.skipIf(!relay)(
+  "joins two independent daemon profiles and replays an offline message through the packaged CLI",
+  async () => {
+    const dir = await mkdtemp(join(tmpdir(), "ms-cli-"));
+    function participant(name: string) {
+      const prefix = [entry, "-d", join(dir, name), "--json"];
+      return {
+        async call(...args: string[]) {
+          const { stdout } = await exec(
+            process.execPath,
+            [...prefix, ...args],
+            { timeout: 30000 },
+          );
+          return JSON.parse(stdout);
+        },
+        async watch(groupId: string, ready: () => Promise<void>) {
+          const child = spawn(
+            process.execPath,
+            [
+              ...prefix,
+              "watch",
+              groupId,
+              "--cursor",
+              "acceptance",
+              "--once",
+              "--timeout",
+              "20s",
+            ],
+            { stdio: ["ignore", "pipe", "pipe"] },
+          );
+          let error = "";
+          child.stderr
+            .setEncoding("utf8")
+            .on("data", (chunk) => (error += chunk));
+          const closed = new Promise<number | null>((resolve, reject) => {
+            child.once("error", reject);
+            child.once("close", resolve);
+          });
+          const records: WatchRecord[] = [];
+          try {
+            for await (const line of createInterface({ input: child.stdout })) {
+              const record = JSON.parse(line) as WatchRecord;
+              records.push(record);
+              if (record.type === "ready") await ready();
+            }
+            expect(await closed, error).toBe(0);
+            expect(records.map((r) => r.type)).toEqual(["ready", "message"]);
+            return records[1];
+          } finally {
+            child.kill();
+            await closed;
+          }
+        },
+      };
+    }
+    const alice = participant("alice");
+    const bob = participant("bob");
+    try {
+      for (const peer of [alice, bob]) {
+        await peer.call("config", "set-relays", relay!);
+        await peer.call("signer", "generate");
+      }
+      const { pubkey } = await bob.call("signer", "status");
+      await bob.call("key-package", "ensure");
+      const { groupId } = await alice.call(
+        "group",
+        "create",
+        "agent conversation",
+      );
+      await alice.call("invite", "send", groupId, pubkey);
+      let invite;
+      for (let attempt = 0; attempt < 40; attempt++) {
+        [invite] = await bob.call("invite", "list");
+        if (invite) break;
+        await delay(100);
+      }
+      expect(invite).toBeDefined();
+      expect(await bob.call("invite", "accept", invite.inviteId)).toMatchObject(
+        { groupId },
+      );
+      let firstId: string | undefined;
+      const first = await bob.watch(groupId, async () => {
+        firstId = (await alice.call("message", "send", groupId, "hello"))
+          .messageId;
+      });
+      expect(first).toMatchObject({
+        messageId: firstId,
+        content: "hello",
+        groupId,
+      });
+      await bob.call("daemon", "stop");
+      const offline = await alice.call(
+        "message",
+        "send",
+        groupId,
+        "while you were away",
+      );
+      expect(await bob.watch(groupId, async () => {})).toMatchObject({
+        messageId: offline.messageId,
+        content: "while you were away",
+        groupId,
+      });
+    } finally {
+      await Promise.all([
+        alice.call("daemon", "stop"),
+        bob.call("daemon", "stop"),
+      ]);
+      await rm(dir, { recursive: true, force: true });
+    }
+  },
+  120000,
+);

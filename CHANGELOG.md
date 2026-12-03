@@ -27,9 +27,12 @@
 - Removed members can accept a fresh invitation after missing multiple epochs, preserving the existing group object, watchers, and earlier message history without gaining access to messages sent during their absence.
 - `MarmotClient.dispose()` releases loaded groups and their connections without deleting persisted state or closing caller-owned storage and transport.
 - `watchKeyPackages()`, `invites.watchUnread()`, `invites.watchReceived()`, and `watchInvites()` accept an optional `{ signal }` to stop watching, matching `groups.watch()`.
-- Start a private Node or Bun daemon with the new `marmots` CLI, generate a local identity, and inspect stored groups, unread invites, and key packages.
+- Agents can use the new `marmots` CLI to manage profiles and key packages, create groups, exchange invites, and send and receive messages through a private Node or Bun daemon. A named `watch` cursor resumes across disconnects and restarts.
+- SQLite clients can read retained group messages in local commit order and save consumer positions through `sqliteDatabase().messageFeed`. Existing v4 databases acquire the feed on first open.
 
 ### Fixed
+
+- `ensurePublished()` retries a failed advertisement with the existing private key package and republishes the signed event when relay destinations change. Concurrent startup calls can share the same published package.
 
 - `ensurePublished()` now replaces expired or not-yet-valid KeyPackages instead of treating them as current. Signed lifetimes must be within the protocol range cap; existing private bundles are preserved for separate retirement maintenance.
 - `ensurePublished()` now selects only the explicit slot or manager `clientId`, rather than returning another device's package. Configure one of these identifiers even when local packages already exist.

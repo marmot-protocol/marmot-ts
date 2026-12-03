@@ -36,6 +36,8 @@ npm install @internet-privacy/marmot-ts
 pnpm add @internet-privacy/marmot-ts
 ```
 
+The package includes the `marmots` CLI for creating groups, exchanging invites, and watching incoming messages from a development agent. See the [CLI walkthrough](docs/guide/cli.md).
+
 ## Concepts
 
 A `MarmotClient` needs four things to operate:

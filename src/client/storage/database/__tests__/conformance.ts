@@ -891,9 +891,22 @@ export function runDatabaseConformance(
           ["w4", 1],
           ["w5", 5],
         ] as const)
-          await tx.wrappers.put({ id, epoch, outcome: "accepted" });
+          await tx.wrappers.put({
+            id,
+            epoch,
+            created_at: epoch * 100,
+            outcome: "accepted",
+          });
         await tx.wrappers.put({ id: "w6", epoch: 0, outcome: "stale" });
       });
+      expect(
+        (await db.wrappers.getSyncPairs!(200, 300)).sort(
+          (a, b) => a.created_at - b.created_at,
+        ),
+      ).toEqual([
+        { id: "w2", created_at: 200 },
+        { id: "w3", created_at: 300 },
+      ]);
       expect(await db.wrappers.get("w6")).toEqual({
         id: "w6",
         epoch: 0,

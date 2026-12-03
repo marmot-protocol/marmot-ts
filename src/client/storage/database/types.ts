@@ -229,6 +229,8 @@ export type WrapperOutcome = "accepted" | "stale" | "invalidated";
 
 /** A processed transport wrapper (kind-445 event). */
 export interface WrapperRow {
+  /** Signed outer event timestamp, when recorded. */
+  created_at?: number;
   /** Wrapper event id. Primary key. */
   id: string;
   /** Epoch the wrapper was processed at. Indexed for retention. */
@@ -359,6 +361,10 @@ export interface GroupReader {
   wrappers: {
     /** All rows, ordered by id. */
     all?(): Promise<WrapperRow[]>;
+    getSyncPairs?(
+      since: number,
+      until: number,
+    ): Promise<{ id: string; created_at: number }[]>;
     get(id: string): Promise<WrapperRow | undefined>;
   };
   effects: {

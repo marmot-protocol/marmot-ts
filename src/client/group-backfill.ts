@@ -4,7 +4,7 @@ import type { Filter } from "applesauce-core/helpers/filter";
 import { matchFilter } from "applesauce-core/helpers/filter";
 
 import { logger } from "../utils/debug.js";
-import type { NostrNetworkInterface } from "./nostr-interface.js";
+import type { NostrNetworkInterface, SyncPair } from "./nostr-interface.js";
 
 import {
   BACKFILL_FUTURE_SKEW_SECONDS,
@@ -37,6 +37,7 @@ export const BACKFILL_ASSUMED_MIN_RELAY_CAP = 100;
 
 /** Options for {@link fetchPagedBackfill}. */
 export interface PagedBackfillOptions {
+  getSyncPairs?: (since: number, until: number) => Promise<SyncPair[]>;
   /**
    * Per-relay lower bound passed as `since`; a relay without one is paged
    * through its full history.
@@ -67,7 +68,7 @@ export interface PagedBackfillOptions {
 
 /** How one relay's paged walk ended. */
 export type RelayBackfillOutcome =
-  | { relay: string; status: "complete" }
+  | { relay: string; status: "complete"; confirmedPair?: SyncPair }
   /** Hit `maxPages`; `until` is where the walk stopped (inclusive). */
   | { relay: string; status: "capped"; until: number }
   /**
@@ -123,11 +124,23 @@ export async function fetchGroupBackfill(
     relays.map(async (relay) => {
       const since = options.since?.get(relay);
       const range = { ...filter, ...(since !== undefined ? { since } : {}) };
+      let inventory: Promise<SyncPair[]> | undefined;
+      const read = options.getSyncPairs;
       const result = await network.backfill!([relay], range, {
         signal: options.signal,
+        ...(read && {
+          getSyncPairs: () =>
+            (inventory ??= read(range.since ?? 0, range.until ?? 0xffffffff)),
+        }),
       });
       const outcomes = result.relays.filter((entry) => entry.relay === relay);
       const outcome = outcomes.length === 1 ? outcomes[0] : undefined;
+      const confirmed = outcome?.confirmedPair;
+      const durable =
+        confirmed &&
+        (await inventory)?.find(
+          (p) => p.id === confirmed.id && p.created_at === confirmed.created_at,
+        );
       const events = result.events.filter((event) => matchFilter(range, event));
       const ids = new Set(events.map((event) => event.id));
       // Missing provenance or out-of-range answers cannot justify a cursor.
@@ -140,6 +153,7 @@ export async function fetchGroupBackfill(
         outcome: {
           relay,
           status: valid ? outcome.status : ("failed" as const),
+          ...(durable && { confirmedPair: durable }),
         },
         ids: new Set(outcome?.eventIds ?? []),
       };
@@ -413,7 +427,7 @@ export async function fetchPagedBackfill(
  * Returns `undefined` when there is nothing to store.
  */
 export function nextBackfillCursor(options: {
-  ingested: NostrEvent[];
+  ingested: Pick<NostrEvent, "created_at">[];
   held: readonly NostrEvent[];
   retained?: readonly NostrEvent[];
   previous: number | undefined;

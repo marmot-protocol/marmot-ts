@@ -96,7 +96,7 @@ it.skipIf(!sqlite)(
     ).toEqual([]);
     expect(
       await connection.execute("SELECT version FROM marmot_schema"),
-    ).toEqual([{ version: 3 }]);
+    ).toEqual([{ version: 4 }]);
   },
 );
 
@@ -105,9 +105,9 @@ it.skipIf(!sqlite)("refuses a newer schema version", async () => {
   await connection.execute(
     "CREATE TABLE marmot_schema (version INTEGER NOT NULL)",
   );
-  await connection.execute("INSERT INTO marmot_schema VALUES (4)");
+  await connection.execute("INSERT INTO marmot_schema VALUES (5)");
   const group = await sqliteDatabase(connection).groups.open("group");
-  await expect(group.group()).rejects.toThrow(/schema version 4/);
+  await expect(group.group()).rejects.toThrow(/schema version 5/);
 });
 
 it.skipIf(!sqlite)("rejects binary values nested in JSON columns", async () => {

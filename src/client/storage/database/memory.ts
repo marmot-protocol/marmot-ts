@@ -129,6 +129,12 @@ function groupReader(tables: () => Tables): GroupReader {
         ),
     },
     wrappers: {
+      getSyncPairs: async (since, until) =>
+        rows<WrapperRow>(tables(), "wrappers").flatMap(({ id, created_at }) =>
+          created_at !== undefined && created_at >= since && created_at <= until
+            ? [{ id, created_at }]
+            : [],
+        ),
       all: async () =>
         rows<WrapperRow>(tables(), "wrappers").sort(byKey((row) => row.id)),
       get: async (id) => get<WrapperRow>(tables(), "wrappers", id),

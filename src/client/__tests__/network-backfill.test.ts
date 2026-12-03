@@ -215,6 +215,42 @@ describe("transport backfill", () => {
     );
   });
 
+  it("establishes a cursor without downloads only for a confirmed durable pair", async () => {
+    const network: NostrNetworkInterface = new MockNetwork([A, B]);
+    const manager = new GroupsManager({
+      network,
+      database: memoryDatabase(),
+      signer: testAccount(0).signer,
+      verifyEvent: fakeVerifyEvent,
+    });
+    const group = await manager.create("Warm inventory", { relays: [A, B] });
+    const pair = { id: "ab".repeat(32), created_at: 1000 };
+    await group.session.database.transaction((tx) =>
+      tx.wrappers.put({ ...pair, epoch: 0, outcome: "accepted" }),
+    );
+    network.backfill = async ([relay], _filter, options) => {
+      expect(await options?.getSyncPairs?.()).toEqual([pair]);
+      return {
+        events: [],
+        relays: [
+          {
+            relay: relay!,
+            status: "complete",
+            eventIds: [],
+            confirmedPair: relay === A ? pair : { ...pair, created_at: 1001 },
+          },
+        ],
+      };
+    };
+    (await manager.connect(group.id)).unsubscribe();
+    expect(await readBackfillCursor(group.session.database, A, 1100)).toBe(
+      1000,
+    );
+    expect(
+      await readBackfillCursor(group.session.database, B, 1100),
+    ).toBeUndefined();
+  });
+
   it("does not advance a complete relay when ingestion fails", async () => {
     const network: NostrNetworkInterface = new MockNetwork([A]);
     const manager = new GroupsManager({

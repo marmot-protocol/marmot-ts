@@ -24,6 +24,8 @@
 
 ### Added
 
+- Group catch-up can reconcile durable wrapper IDs and timestamps without loading stored events. A complete relay reconciliation can now establish a reconnect cursor even when no downloads were needed.
+
 - Removed members can accept a fresh invitation after missing multiple epochs, preserving the existing group object, watchers, and earlier message history without gaining access to messages sent during their absence.
 
 - Optional table `all()` methods and `database.groups.list()` enable adapter-independent inspection, including unregistered groups; all built-in adapters support them, and existing custom adapters need no changes.

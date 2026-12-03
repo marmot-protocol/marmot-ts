@@ -140,6 +140,9 @@ export class RelayPool implements NostrNetworkInterface {
       filter,
       {
         signal,
+        getSyncPairs: options.getSyncPairs,
+        negotiate: (url, store, range) =>
+          this.#pool.relay(url).negentropy(store, range, { signal }),
         onAuthRequired: this.#onAuthRequired
           ? (context) =>
               this.#onAuthRequired!({

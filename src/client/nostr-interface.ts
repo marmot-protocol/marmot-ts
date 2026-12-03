@@ -28,7 +28,11 @@ export interface Subscribable<T> {
 }
 
 /** Options for a historical backfill. Retrieval policy belongs to the adapter. */
+export type SyncPair = Pick<NostrEvent, "id" | "created_at">;
+
 export interface BackfillOptions {
+  /** Durable wrapper inventory for the exact requested range. */
+  getSyncPairs?: () => Promise<SyncPair[]>;
   /** Abort must stop underlying requests and reject the operation. */
   signal?: AbortSignal;
 }
@@ -38,6 +42,8 @@ export type RelayBackfillResult = {
   relay: string;
   /** IDs in `events` retrieved from, or confirmed present on, this relay. */
   eventIds: string[];
+  /** Newest durable inventory pair confirmed present by this relay. */
+  confirmedPair?: SyncPair;
 } & (
   | { status: "complete" }
   | { status: "incomplete"; reason?: string }

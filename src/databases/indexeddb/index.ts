@@ -63,7 +63,7 @@ export interface IndexedDBDatabaseOptions {
  * every store; the first post-release schema change must migrate from
  * `oldVersion` instead of resetting.
  */
-const SCHEMA_VERSION = 3;
+const SCHEMA_VERSION = 4;
 /** Key of the singleton group record in the `group` store. */
 const GROUP_KEY = "group";
 /** Key of the singleton pending publication in the `publication` store. */
@@ -121,10 +121,9 @@ function upgradeGroup(db: IDBPDatabase): void {
   db.createObjectStore("historyNodes", { keyPath: "tag" });
   db.createObjectStore("historyStates", { keyPath: "tag" });
   db.createObjectStore("disbandCandidates", { keyPath: "commitDigest" });
-  db.createObjectStore("wrappers", { keyPath: "id" }).createIndex(
-    "epoch",
-    "epoch",
-  );
+  const wrappers = db.createObjectStore("wrappers", { keyPath: "id" });
+  wrappers.createIndex("sync", "created_at");
+  wrappers.createIndex("epoch", "epoch");
   db.createObjectStore("effects", { keyPath: "digest" }).createIndex(
     "state",
     "state",
@@ -166,7 +165,12 @@ class Connection {
   #open(): Promise<IDBPDatabase> {
     if (this.#closed) return Promise.reject(new Error("Database is closed"));
     return (this.#db ??= openDB(this.name, SCHEMA_VERSION, {
-      upgrade: this.upgrade,
+      upgrade: (db, oldVersion, _newVersion, tx) => {
+        if (oldVersion === 3) {
+          if (db.objectStoreNames.contains("wrappers"))
+            tx.objectStore("wrappers").createIndex("sync", "created_at");
+        } else this.upgrade(db);
+      },
       // Another context deleting or upgrading the database closes this one.
       blocking: () => void this.close(),
     }));
@@ -462,6 +466,19 @@ function groupReader(store: StoreSource): GroupReader {
       all: () => all<DisbandCandidateRow>("disbandCandidates"),
     },
     wrappers: {
+      getSyncPairs: async (since, until) => {
+        const index = (await store("wrappers")).index("sync");
+        const pairs = [];
+        let cursor = await index.openKeyCursor(IDBKeyRange.bound(since, until));
+        while (cursor) {
+          pairs.push({
+            id: String(cursor.primaryKey),
+            created_at: Number(cursor.key),
+          });
+          cursor = await cursor.continue();
+        }
+        return pairs;
+      },
       all: () => all<WrapperRow>("wrappers"),
       get: (id) => get<WrapperRow>("wrappers", id),
     },

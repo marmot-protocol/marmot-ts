@@ -1269,6 +1269,9 @@ export class GroupsManager extends EventEmitter<GroupsManagerEvents> {
         maxPages,
         resume,
         signal: paging.signal,
+        getSyncPairs: session.database.wrappers.getSyncPairs?.bind(
+          session.database.wrappers,
+        ),
         // The admission trust gates, applied before copies are collapsed by
         // id so a forged copy cannot displace the genuine event.
         accept: (event) =>
@@ -1387,9 +1390,12 @@ export class GroupsManager extends EventEmitter<GroupsManagerEvents> {
       if (outcome.status !== "complete") continue;
       const previous = cursors.get(outcome.relay);
       const next = nextBackfillCursor({
-        ingested: (backfill.relayEvents.get(outcome.relay) ?? []).filter(
-          (event) => trustedIds.has(event.id),
-        ),
+        ingested: [
+          ...(outcome.confirmedPair ? [outcome.confirmedPair] : []),
+          ...(backfill.relayEvents.get(outcome.relay) ?? []).filter((event) =>
+            trustedIds.has(event.id),
+          ),
+        ],
         held,
         retained,
         previous,

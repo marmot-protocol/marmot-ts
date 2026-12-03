@@ -66,7 +66,7 @@ export interface SQLiteDatabaseOptions {
   tablePrefix?: string;
 }
 
-const SCHEMA_VERSION = 3;
+const SCHEMA_VERSION = 4;
 
 type Execute = (
   sql: string,
@@ -271,8 +271,10 @@ function schema(p: string): string[] {
       id TEXT NOT NULL,
       epoch INTEGER NOT NULL,
       outcome TEXT NOT NULL,
+      created_at INTEGER,
       PRIMARY KEY (gid, id)
     ) WITHOUT ROWID`,
+    `CREATE INDEX IF NOT EXISTS ${p}wrappers_sync ON ${p}wrappers (gid, created_at, id)`,
     `CREATE INDEX IF NOT EXISTS ${p}wrappers_epoch ON ${p}wrappers (gid, epoch)`,
     `CREATE TABLE IF NOT EXISTS ${p}effects (
       gid TEXT NOT NULL,
@@ -363,7 +365,11 @@ class Lane {
         // Older schemas predate a released format: start over.
         await this.execute("BEGIN IMMEDIATE");
         try {
-          if (version !== undefined)
+          if (version === 3)
+            await this.execute(
+              `ALTER TABLE ${p}wrappers ADD COLUMN created_at INTEGER`,
+            );
+          else if (version !== undefined)
             for (const table of ALL_TABLES)
               await this.execute(`DROP TABLE IF EXISTS ${p}${table}`);
           for (const statement of schema(p)) await this.execute(statement);
@@ -627,6 +633,16 @@ function groupReader(p: string, gid: string, execute: Execute): GroupReader {
         ).map(disbandCandidateFromRow),
     },
     wrappers: {
+      getSyncPairs: async (since, until) =>
+        (
+          await execute(
+            `SELECT id, created_at FROM ${p}wrappers WHERE gid = ? AND created_at BETWEEN ? AND ?`,
+            [gid, since, until],
+          )
+        ).map((row) => ({
+          id: String(row.id),
+          created_at: Number(row.created_at),
+        })),
       all: async () =>
         (
           await execute(
@@ -636,17 +652,21 @@ function groupReader(p: string, gid: string, execute: Execute): GroupReader {
         ).map((row): WrapperRow => ({
           id: String(row.id),
           epoch: Number(row.epoch),
+          ...(row.created_at != null && { created_at: Number(row.created_at) }),
           outcome: String(row.outcome) as WrapperRow["outcome"],
         })),
       get: async (id) => {
         const row = await one(
-          `SELECT epoch, outcome FROM ${p}wrappers WHERE gid = ? AND id = ?`,
+          `SELECT epoch, outcome, created_at FROM ${p}wrappers WHERE gid = ? AND id = ?`,
           [gid, id],
         );
         return row
           ? {
               id,
               epoch: Number(row.epoch),
+              ...(row.created_at != null && {
+                created_at: Number(row.created_at),
+              }),
               outcome: String(row.outcome) as WrapperRow["outcome"],
             }
           : undefined;
@@ -905,8 +925,8 @@ function groupTransaction(
       ...reader.wrappers,
       put: async (row) => {
         await execute(
-          `INSERT OR REPLACE INTO ${p}wrappers (gid, id, epoch, outcome) VALUES (?, ?, ?, ?)`,
-          [gid, row.id, row.epoch, row.outcome],
+          `INSERT OR REPLACE INTO ${p}wrappers (gid, id, epoch, outcome, created_at) VALUES (?, ?, ?, ?, ?)`,
+          [gid, row.id, row.epoch, row.outcome, row.created_at ?? null],
         );
       },
       deleteBelow: async (floor, except = []) => {

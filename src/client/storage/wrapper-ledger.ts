@@ -39,10 +39,16 @@ export class TerminalWrapperLedger {
     eventId: string,
     outcome: TerminalWrapperOutcome,
     epoch: number,
+    created_at?: number,
   ): WrapperRow {
     if (!outcomeValid(outcome) || !safeEpoch(epoch))
       throw new Error("Invalid wrapper record");
-    return { id: eventId, epoch, outcome };
+    return {
+      id: eventId,
+      epoch,
+      outcome,
+      ...(created_at !== undefined && { created_at }),
+    };
   }
 
   /** Stages a terminal record into a caller-owned atomic batch. */
@@ -51,8 +57,9 @@ export class TerminalWrapperLedger {
     eventId: string,
     outcome: TerminalWrapperOutcome,
     epoch: number,
+    created_at?: number,
   ): void {
-    batch.putWrapper(this.#row(eventId, outcome, epoch));
+    batch.putWrapper(this.#row(eventId, outcome, epoch, created_at));
   }
 
   /** Records a terminal outcome that changes no other state (e.g. self-echo). */
@@ -60,8 +67,9 @@ export class TerminalWrapperLedger {
     eventId: string,
     outcome: TerminalWrapperOutcome,
     epoch: number,
+    created_at?: number,
   ): Promise<void> {
-    const row = this.#row(eventId, outcome, epoch);
+    const row = this.#row(eventId, outcome, epoch, created_at);
     await this.db.transaction((tx) => tx.wrappers.put(row));
   }
 

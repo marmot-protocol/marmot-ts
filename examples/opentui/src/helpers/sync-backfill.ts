@@ -2,7 +2,15 @@ import { EventStore } from "applesauce-core";
 import type { NostrEvent } from "applesauce-core/helpers/event";
 import type { Filter } from "applesauce-core/helpers/filter";
 import { matchFilter } from "applesauce-core/helpers/filter";
-import { defer, tap } from "rxjs";
+import {
+  concatWith,
+  defer,
+  from,
+  ignoreElements,
+  switchMap,
+  tap,
+  type Observable,
+} from "rxjs";
 import {
   createSyncLoader,
   type SyncAuthHandler,
@@ -11,6 +19,7 @@ import {
 } from "applesauce-loaders/loaders";
 import type {
   BackfillOptions,
+  SyncPair,
   BackfillResult,
   RelayBackfillResult,
   Unsubscribable,
@@ -26,7 +35,14 @@ export async function syncBackfill(
   pool: SyncLoaderPool,
   relays: string[],
   filter: Filter,
-  options: BackfillOptions & { onAuthRequired?: SyncAuthHandler } = {},
+  options: BackfillOptions & {
+    onAuthRequired?: SyncAuthHandler;
+    negotiate?: (
+      url: string,
+      store: EventStore,
+      filter: Filter,
+    ) => Observable<{ have: string[]; need: string[] }>;
+  } = {},
 ): Promise<BackfillResult> {
   options.signal?.throwIfAborted();
   // A limit is a page-size hint, never a bound on the historical event set.
@@ -36,6 +52,8 @@ export async function syncBackfill(
       const eventStore = new EventStore();
       let maxLimit: number | undefined;
       let uncertainPage = false;
+      let confirmedPair: SyncPair | undefined;
+      let missingBodies = false;
       const load = createSyncLoader({
         eventStore,
         filterRelays: pool.filterRelays?.bind(pool),
@@ -48,8 +66,49 @@ export async function syncBackfill(
               : undefined;
           return maxLimit;
         },
-        sync: (url, filter, opts) =>
-          pool.relay(url).sync(eventStore, filter, undefined, opts),
+        sync: (url, filter, opts) => {
+          const { getSyncPairs, negotiate } = options;
+          const download = () =>
+            pool.relay(url).sync(eventStore, filter, undefined, opts);
+          if (!getSyncPairs || !negotiate) return download();
+          return defer(() => from(getSyncPairs())).pipe(
+            switchMap((pairs) => {
+              // Keep the loader's writable event store separate from the vector.
+              const receivedPairs = eventStore.getSyncPairs.bind(eventStore);
+              eventStore.getSyncPairs = (filters) => [
+                ...pairs,
+                ...receivedPairs(filters),
+              ];
+              return download().pipe(
+                concatWith(
+                  defer(() => {
+                    // sync() emits downloaded bodies only. A final comparison both
+                    // identifies local-only pairs and detects unserved remote IDs.
+                    const localOnly = new Set<string>();
+                    return negotiate(url, eventStore, filter).pipe(
+                      tap({
+                        next: ({ have, need }) => {
+                          for (const id of have) localOnly.add(id);
+                          if (need.length) missingBodies = true;
+                        },
+                        complete: () => {
+                          for (const pair of pairs)
+                            if (
+                              !localOnly.has(pair.id) &&
+                              (!confirmedPair ||
+                                pair.created_at > confirmedPair.created_at)
+                            )
+                              confirmedPair = pair;
+                        },
+                      }),
+                      ignoreElements(),
+                    );
+                  }),
+                ),
+              );
+            }),
+          );
+        },
         request: (url, filters, opts) =>
           defer(() => {
             let count = 0;
@@ -123,15 +182,24 @@ export async function syncBackfill(
       // the caller's URL. A single-relay run has exactly one status entry.
       const statuses = Object.values(latest?.relays ?? {});
       const status = statuses.length === 1 ? statuses[0] : undefined;
-      const base = { relay, eventIds: events.map((event) => event.id) };
+      const reconciled = status?.method === "negentropy";
+      const base = {
+        ...(reconciled && confirmedPair && { confirmedPair }),
+        relay,
+        eventIds: events.map((event) => event.id),
+      };
       const outcome: RelayBackfillResult =
         error !== undefined
           ? { ...base, status: "failed", error }
-          : status?.state === "complete" && uncertainPage
+          : status?.state === "complete" &&
+              (uncertainPage || (reconciled && missingBodies))
             ? {
                 ...base,
                 status: "incomplete",
-                reason: "Paginated timestamp boundaries may be truncated",
+                reason:
+                  reconciled && missingBodies
+                    ? "Relay has undelivered events"
+                    : "Paginated timestamp boundaries may be truncated",
               }
             : status?.state === "complete"
               ? { ...base, status: "complete" }

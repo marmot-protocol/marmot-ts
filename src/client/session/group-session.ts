@@ -170,7 +170,11 @@ export interface RemovalEvidence extends RemovalAttribution {
   recoveryPending?: RemovalRecovery;
 }
 
-type StagedWrapper = { outcome: TerminalWrapperOutcome; epoch: number };
+type StagedWrapper = {
+  created_at: number;
+  outcome: TerminalWrapperOutcome;
+  epoch: number;
+};
 
 export type DispositionedIngestResult = IngestResult & {
   disposition: Disposition;
@@ -939,7 +943,13 @@ export class GroupSession {
   #stageWrappers(batch: GroupBatch): Map<string, StagedWrapper> {
     const staged = new Map(this.#stagedWrappers);
     for (const [eventId, record] of staged)
-      this.#wrapperLedger.stage(batch, eventId, record.outcome, record.epoch);
+      this.#wrapperLedger.stage(
+        batch,
+        eventId,
+        record.outcome,
+        record.epoch,
+        record.created_at,
+      );
     return staged;
   }
 
@@ -2069,6 +2079,7 @@ export class GroupSession {
             event.id,
             "stale",
             this.#wrapperEpoch(message),
+            event.created_at,
           ),
         );
         if (this.#destroyed) return;
@@ -2113,6 +2124,7 @@ export class GroupSession {
         // The terminal record commits in the same batch as the state and
         // fork material it describes.
         this.#stagedWrappers.set(mapped.event.id, {
+          created_at: mapped.event.created_at,
           outcome,
           epoch: this.#wrapperEpoch(
             "message" in mapped ? mapped.message : undefined,

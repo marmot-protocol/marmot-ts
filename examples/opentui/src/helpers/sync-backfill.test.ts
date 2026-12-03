@@ -50,6 +50,37 @@ describe("Applesauce backfill adapter", () => {
     expect(requests).toBe(0);
   });
 
+  test("confirms only shared durable pairs and detects undelivered IDs", async () => {
+    const shared = { id: "aa".repeat(32), created_at: 100 };
+    const local = { id: "bb".repeat(32), created_at: 200 };
+    const pool: SyncLoaderPool = {
+      relay: () => ({
+        getSupported: async () => [77],
+        request: () => EMPTY,
+        sync: () => EMPTY,
+      }),
+    };
+    for (const need of [[], ["cc".repeat(32)]]) {
+      const result = await syncBackfill(
+        pool,
+        [A],
+        { kinds: [445] },
+        {
+          getSyncPairs: async () => [shared, local],
+          negotiate: (_url, store, filter) => {
+            expect(store.getSyncPairs(filter)).toEqual([shared, local]);
+            return from([{ have: [local.id], need }]);
+          },
+        },
+      );
+      expect(result.events).toEqual([]);
+      expect(result.relays[0]).toMatchObject({
+        status: need.length ? "incomplete" : "complete",
+        confirmedPair: shared,
+      });
+    }
+  });
+
   test("pages without NIP-77, retaining events despite a failed peer", async () => {
     const events = await Promise.all([
       signedEvent(100),

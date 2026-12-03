@@ -123,14 +123,9 @@ export async function syncBackfill(
                     if (!matchFilter(page, event)) uncertainPage = true;
                   },
                   complete: () => {
-                    // Applesauce currently steps to oldest - 1 without exhausting
-                    // the boundary second. A full page (or an unknown relay cap)
-                    // cannot prove that it did not skip an event at that boundary.
-                    if (
-                      count > 0 &&
-                      (maxLimit === undefined ||
-                        count >= Math.min(page.limit ?? 500, maxLimit))
-                    )
+                    // The loader detects a stalled boundary at the advertised
+                    // page size. An undisclosed smaller cap remains ambiguous.
+                    if (count > 0 && maxLimit === undefined)
                       uncertainPage = true;
                   },
                 }),

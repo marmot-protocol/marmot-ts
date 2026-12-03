@@ -111,7 +111,7 @@ describe("Applesauce backfill adapter", () => {
     const result = await syncBackfill(pool, [A, B], { kinds: [445], limit: 2 });
     expect(result.events).toHaveLength(3);
     expect(requests).toBeGreaterThan(1);
-    expect(result.relays[0]!.status).toBe("incomplete");
+    expect(result.relays[0]!.status).toBe("complete");
     expect(result.relays[1]!.status).toBe("failed");
   });
 
@@ -139,7 +139,11 @@ describe("Applesauce backfill adapter", () => {
         sync: () => EMPTY,
         request: (filters) => {
           const filter = Array.isArray(filters) ? filters[0]! : filters;
-          return from(filter.until === undefined ? events : []);
+          return from(
+            events.filter(
+              (event) => event.created_at <= (filter.until ?? Infinity),
+            ),
+          );
         },
       }),
     };
@@ -156,7 +160,7 @@ describe("Applesauce backfill adapter", () => {
         getSupported: async () => [],
         getLimitations: async () => ({ max_limit: 500 }),
         sync: () => EMPTY,
-        request: (_filters, opts) => {
+        request: (filters, opts) => {
           expect(opts?.onAuthRequired).toBeTypeOf("function");
           void opts?.onAuthRequired?.({
             relay: {
@@ -170,7 +174,10 @@ describe("Applesauce backfill adapter", () => {
             missingPubkeys: null,
             reason: "auth-required",
           });
-          return from([event]);
+          const page = Array.isArray(filters) ? filters[0]! : filters;
+          return from(
+            event.created_at <= (page.until ?? Infinity) ? [event] : [],
+          );
         },
       }),
     };

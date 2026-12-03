@@ -4,62 +4,46 @@
 
 ### Breaking changes
 
-- Generate reusable KeyPackages with `isLastResort: true` and inspect them with `isReusableKeyPackage`. The legacy extension helpers `ensureLastResortExtension` and `isLastResortExtension` are removed. Pass relay destinations to the publisher and omit `relays` from `createKeyPackageEvent`.
-- Replace `getGroupMembers`, `deserializeApplicationRumor`, and `createThreeMonthLifetime` with `getGroupMemberPubkeys`, `deserializeApplicationData`, and `createDefaultKeyPackageLifetime`, respectively.
-- Replace `encodeContent` and `decodeContent` with `encodeBase64Content(bytes)` and `decodeBase64Content(content)` for Marmot events. For historical hex records, select a hex codec explicitly. The format type `EncodingFormat` and helpers `detectEncoding` and `getEncodingTag` are removed.
-
-- Removed the legacy `NostrPool`, `NostrPoolRead`, and `NostrPoolWrite` types. Use `NostrNetworkInterface` for client adapters or `Pick<NostrNetworkInterface, "publish">` for publish-only code. Emit individual events from adapter subscriptions and flatten batches if your pool delivers arrays.
-
-- **Use `group.store` for messages.** `GroupHistory`, `GroupRumorStore`, `GroupSessionHistory`, and `GroupMessageDatabase` are replaced by a directly accessible applesauce `AsyncRumorStore` and observable `RumorDatabase`. Replace `group.history.queryRumors()` with `group.store.getTimeline()`, async-generator `subscribe()` with RxJS `timeline()`, and history pagination with database queries. Rumors still commit atomically with MLS state; notifications follow successful commits. The store preserves protocol-accepted expired, deleted, and older replaceable rumors, and timeline limits apply to the initial query rather than a refilled live window. See the [migration guide](docs/client/history.md#migration-from-group-history).
-
 - **A typed database per group.** `MarmotClient` now takes a single `database: MarmotDatabase` instead of `groupStateStore`, `keyPackageStore`, `inviteStore`, `ingestStateStore`, `rewindStore`, `removedMarkerStore`, `lifecycleStore` and `historyFactory`. A `MarmotDatabase` is an account database (key packages, invites, the group list) plus one database per group (state, fork history, processed events, messages and how each message was delivered). Each is a small set of typed tables with named, index-backed queries and all-or-nothing transactions, so your database does the indexing instead of the library scanning keys in memory. Fork history, replay protection, backfill cursors and removal state are always persisted.
   - Migration: use `memoryDatabase()` for tests, `indexedDBDatabase()` in browsers (from `@internet-privacy/marmot-ts/databases/indexeddb`) or `sqliteDatabase(connection)` with any SQLite driver (from `@internet-privacy/marmot-ts/databases/sqlite`), or implement `MarmotDatabase` yourself (see the [Storage](docs/client/storage.md) guide). Existing data is not migrated: start from a fresh database, and re-join groups or re-publish key packages as needed.
-- **Message history lives in the group database.** `historyFactory`, `GroupRumorHistory`, `GroupRumorHistoryBackend`, `KeyValueRumorHistoryBackend`, `makeKeyValueRumorHistoryFactory` and `BaseGroupHistory` are removed. `group.store` reads the group's `messages` table through applesauce. `group.database.messages` and `group.database.deliveries` can also be queried directly, including the epoch and fork-history state each message was delivered on.
-  - Migration: drop `historyFactory`; history persists with the client's `database`. Use `group.store` as described above.
+- **Use `group.store` for messages.** `GroupHistory`, `GroupRumorStore`, `GroupSessionHistory`, `GroupMessageDatabase`, `GroupRumorHistory`, `GroupRumorHistoryBackend`, `KeyValueRumorHistoryBackend`, `makeKeyValueRumorHistoryFactory` and `BaseGroupHistory` are removed. Message history now lives in the group database and is exposed as an applesauce `AsyncRumorStore` (`group.store`) over an observable `RumorDatabase`; `group.database.messages` and `group.database.deliveries` can also be queried directly, including the epoch and fork-history state each message was delivered on. Rumors still commit atomically with MLS state, and notifications follow successful commits. The store preserves protocol-accepted expired, deleted, and older replaceable rumors, and timeline limits apply to the initial query rather than a refilled live window.
+  - Migration: drop `historyFactory`; history persists with the client's `database`. Replace `group.history.queryRumors()` with `group.store.getTimeline()`, async-generator `subscribe()` with RxJS `timeline()`, and history pagination with database queries. See the [migration guide](docs/client/history.md#migration-from-group-history).
 - **The media cache is removed.** `mediaFactory`, `group.media`, `GroupMediaStore`, `BaseGroupMedia` and `StoredMedia` are gone. `decryptMedia` returns a `DecryptedMedia` and caches nothing; keep plaintext in your own cache if needed.
-- `MarmotClient`, `MarmotGroup`, `GroupsManager` and `GroupSession` no longer take `THistory`/`TMedia` type parameters.
-- `GenericKeyValueStore`, `InMemoryKeyValueStore`, `EncryptedKeyValueStore` and `client.ingestPersistence` are removed. Encryption at rest is now the storage layer's job (SQLCipher, an encrypted file system, or an encrypting IndexedDB wrapper).
-- The `@internet-privacy/marmot-ts/extra` entry point is removed; everything it exported is gone (see above). Storage adapters live under `@internet-privacy/marmot-ts/databases/*`, and audit writers stay at `@internet-privacy/marmot-ts/extra/audit/node` and `/extra/audit/browser`.
-- `KeyPackageManager` and `InviteManager` take the account `database` instead of `store`; `MarmotGroup` and `GroupSession` take their group `database`. `StoredInviteEntry` is replaced by `ReceivedInviteRecord`.
+- **Key-value stores and the `extra` entry point are removed.** `GenericKeyValueStore`, `InMemoryKeyValueStore`, `EncryptedKeyValueStore` and `client.ingestPersistence` are gone; encryption at rest is now the storage layer's job (SQLCipher, an encrypted file system, or an encrypting IndexedDB wrapper). The `@internet-privacy/marmot-ts/extra` entry point is removed; storage adapters live under `@internet-privacy/marmot-ts/databases/*`, and audit writers stay at `@internet-privacy/marmot-ts/extra/audit/node` and `/extra/audit/browser`.
+- **Managers and groups take databases.** `KeyPackageManager` and `InviteManager` take the account `database` instead of `store`; `MarmotGroup` and `GroupSession` take their group `database`. `StoredInviteEntry` is replaced by `ReceivedInviteRecord`. `MarmotClient`, `MarmotGroup`, `GroupsManager` and `GroupSession` no longer take `THistory`/`TMedia` type parameters.
+- **`NostrPool` types are removed.** Use `NostrNetworkInterface` for client adapters or `Pick<NostrNetworkInterface, "publish">` for publish-only code. Emit individual events from adapter subscriptions and flatten batches if your pool delivers arrays.
+- **Reusable KeyPackages use `isLastResort`.** Generate them with `isLastResort: true` and inspect them with `isReusableKeyPackage`. The legacy extension helpers `ensureLastResortExtension` and `isLastResortExtension` are removed. Pass relay destinations to the publisher and omit `relays` from `createKeyPackageEvent`.
+- **Renamed helpers.** Replace `getGroupMembers`, `deserializeApplicationRumor`, and `createThreeMonthLifetime` with `getGroupMemberPubkeys`, `deserializeApplicationData`, and `createDefaultKeyPackageLifetime`, respectively.
+- **Explicit base64 content encoding.** Replace `encodeContent` and `decodeContent` with `encodeBase64Content(bytes)` and `decodeBase64Content(content)` for Marmot events. For historical hex records, select a hex codec explicitly. The format type `EncodingFormat` and helpers `detectEncoding` and `getEncodingTag` are removed.
 
 ### Added
 
-- Start a private Node or Bun daemon with the new `marmots` CLI, generate a local identity, and inspect stored groups, unread invites, and key packages.
-
-- Group catch-up can reconcile durable wrapper IDs and timestamps without loading stored events. A complete relay reconciliation can now establish a reconnect cursor even when no downloads were needed.
-
-- Removed members can accept a fresh invitation after missing multiple epochs, preserving the existing group object, watchers, and earlier message history without gaining access to messages sent during their absence.
-
-- Optional table `all()` methods and `database.groups.list()` enable adapter-independent inspection, including unregistered groups; all built-in adapters support them, and existing custom adapters need no changes.
-
-- `MarmotClient.dispose()` releases loaded groups and their connections without deleting persisted state or closing caller-owned storage and transport.
-
-- Optional `NostrNetworkInterface.backfill()` lets adapters retrieve group history using negentropy or their own pagination, with per-relay completeness and safe cursor advancement; existing adapters keep the paginated fallback, and the OpenTUI example uses Applesauce's sync loader.
-
-- `indexedDBDatabase()` and `sqliteDatabase()` storage adapters, each its own entry point (`@internet-privacy/marmot-ts/databases/indexeddb` and `/databases/sqlite`) so apps bundle only the one they import, and `memoryDatabase()` for tests.
-
-- `watchKeyPackages()`, `invites.watchUnread()`, `invites.watchReceived()`, and `watchInvites()` accept an optional `{ signal }` to stop watching, matching `groups.watch()`.
-
+- `indexedDBDatabase()` and `sqliteDatabase()` storage adapters, each its own entry point (`@internet-privacy/marmot-ts/databases/indexeddb` and `/databases/sqlite`) so apps bundle only the one they import, and `memoryDatabase()` for tests. Every built-in adapter can list all rows of its tables and every stored group, including unregistered ones, for debugging and inspection; these listing methods are optional for custom adapters.
 - `group.database.messages.query()` takes any Nostr filter, including NIP-91 `&` tags and NIP-50 `search`, and every adapter answers it in the database, so `group.store` queries preserve tag matching and per-filter limits. The IndexedDB adapter intersects small index clauses and walks tag, kind and author indexes newest first, so limited queries read only the rows they return. Custom adapters can reuse `compileMessageFilter`, `matchesMessage`, `selectMessages` and `indexTags` to match the built-in semantics.
+- Optional `NostrNetworkInterface.backfill()` lets adapters retrieve group history using negentropy or their own pagination, with per-relay completeness and safe cursor advancement; existing adapters keep the paginated fallback, and the OpenTUI example uses Applesauce's sync loader.
+- Group catch-up can reconcile durable wrapper IDs and timestamps without loading stored events. A complete relay reconciliation can now establish a reconnect cursor even when no downloads were needed.
+- Removed members can accept a fresh invitation after missing multiple epochs, preserving the existing group object, watchers, and earlier message history without gaining access to messages sent during their absence.
+- `MarmotClient.dispose()` releases loaded groups and their connections without deleting persisted state or closing caller-owned storage and transport.
+- `watchKeyPackages()`, `invites.watchUnread()`, `invites.watchReceived()`, and `watchInvites()` accept an optional `{ signal }` to stop watching, matching `groups.watch()`.
+- Start a private Node or Bun daemon with the new `marmots` CLI, generate a local identity, and inspect stored groups, unread invites, and key packages.
 
 ### Fixed
 
 - `ensurePublished()` now replaces expired or not-yet-valid KeyPackages instead of treating them as current. Signed lifetimes must be within the protocol range cap; existing private bundles are preserved for separate retirement maintenance.
-- Received Welcomes now survive temporary signer and storage failures. Explicit decryption retries resume safely after restart; automatic listening does not repeatedly prompt for failed envelopes or duplicate delivery notifications. Recovery refreshes unread watchers even when an earlier write succeeded but reported failure.
-- KeyPackage publication, rotation, and purge now reject when no requested relay acknowledges the event, preserving private keys after rejected replacements or deletions. `KeyPackagePublishError` exposes the signed event and relay responses; transport errors still propagate unchanged.
 - `ensurePublished()` now selects only the explicit slot or manager `clientId`, rather than returning another device's package. Configure one of these identifiers even when local packages already exist.
+- KeyPackage publication, rotation, and purge now reject when no requested relay acknowledges the event, preserving private keys after rejected replacements or deletions. `KeyPackagePublishError` exposes the signed event and relay responses; transport errors still propagate unchanged.
+- Received Welcomes now survive temporary signer and storage failures. Explicit decryption retries resume safely after restart; automatic listening does not repeatedly prompt for failed envelopes or duplicate delivery notifications. Recovery refreshes unread watchers even when an earlier write succeeded but reported failure.
+- Receiving the same invite concurrently can no longer lose seen markers, and the seen set no longer grows as a single ever-larger record.
+- Key-package and invite watchers now close immediately on `return()` or abort, even while waiting or reading storage, and no longer miss changes that arrive while your loop body is running.
+- `watchInvites()` now updates an invite's `joinable` flag when key packages are added, removed, or updated.
 - Each group state save now commits its fork-history nodes, processed-event records and new or retracted messages in one transaction, so a crash can no longer show a message without the state that produced it, or apply an event twice. Messages from an abandoned fork branch are removed in the same transaction.
 - Creating, joining and destroying a group now finish or roll back cleanly after a crash between the account and group databases.
 - Destroying a group now deletes its whole database, including removal attribution that was previously left behind.
-- Receiving the same invite concurrently can no longer lose seen markers, and the seen set no longer grows as a single ever-larger record.
 - `IndexedDbAuditWriter` no longer overwrites earlier sessions' lines in the same log, and stores each line's index consistently with its key.
-- `createPaginatedLoader` no longer skips messages that share a timestamp with a page boundary.
 
 ### Documentation
 
 - Reorganized the documentation into short, task-oriented guides (setup, key packages, groups, invites, messages, history, media, UI frameworks) with one page per topic. Low-level `core` usage now has a single overview page; exhaustive type details live in the API reference.
-- Key-package, invite, and history watchers now close immediately on `return()` or abort, even while waiting or reading storage, and no longer miss changes that arrive while your loop body is running.
-- `watchInvites()` now updates an invite's `joinable` flag when key packages are added, removed, or updated.
 
 ## 0.9.0
 

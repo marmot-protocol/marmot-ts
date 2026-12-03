@@ -18,6 +18,8 @@
 
 ### Added
 
+- Group admins can grant admin rights to an existing member with `marmots group promote GROUP PUBKEY`.
+
 - Run `marmotsd --profile NAME` in the foreground for debugging or under a service manager. `marmots` also starts this daemon automatically with the same Node or Bun runtime.
 
 - The new `filterDeletedKeyPackages()` helper screens verified key-package publications against the account’s signed slot deletions during invitation discovery.

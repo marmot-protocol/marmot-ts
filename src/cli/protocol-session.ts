@@ -1,5 +1,6 @@
 import {
   MarmotClient,
+  Proposals,
   createApplicationMessageIntent,
   createChatRumor,
   createInviteIntent,
@@ -64,6 +65,41 @@ export function protocolMethods(getLive: () => Promise<LiveSession>) {
     "group.info": async ({ groupId }: { groupId: string }) => {
       const { client } = await getLive();
       return groupDto(await client.groups.get(groupId));
+    },
+    "group.promote": async ({
+      groupId,
+      pubkey,
+    }: {
+      groupId: string;
+      pubkey: string;
+    }) => {
+      requirePubkey(pubkey);
+      const { client, pubkey: actor } = await getLive();
+      const group = await client.groups.get(groupId);
+      const expectedParent = group.session.parentToken;
+      const { groupData, members } = group.snapshot;
+      if (!groupData?.adminPubkeys.includes(actor))
+        throw new Error("Only group admins can promote members");
+      if (!members.includes(pubkey))
+        throw new Error("The recipient is not a group member");
+      if (!groupData.adminPubkeys.includes(pubkey)) {
+        const response = await client.groups.commit(groupId, {
+          expectedParent,
+          extraProposals: [
+            Proposals.proposeUpdateMetadata({
+              adminPubkeys: [...groupData.adminPubkeys, pubkey],
+            }),
+          ],
+        });
+        if (
+          !Object.values(response).some((r) => r.ok) ||
+          !group.snapshot.groupData?.adminPubkeys.includes(pubkey)
+        )
+          throw new Error(
+            "Admin change is pending. Check group info before retrying",
+          );
+      }
+      return groupDto(group);
     },
     "invite.send": async ({
       groupId,

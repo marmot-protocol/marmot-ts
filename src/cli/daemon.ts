@@ -180,6 +180,7 @@ export async function runDaemon(dir: string) {
                   groupId: stringParam(p, "groupId"),
                 });
                 break;
+              case "group.promote":
               case "invite.send":
                 result = await session[method]({
                   groupId: stringParam(p, "groupId"),

@@ -95,6 +95,10 @@ it.skipIf(!relay)(
       expect(await bob.call("invite", "accept", invite.inviteId)).toMatchObject(
         { groupId },
       );
+      const promoted = await alice.call("group", "promote", groupId, pubkey);
+      expect(promoted.adminPubkeys).toContain(pubkey);
+      const again = await alice.call("group", "promote", groupId, pubkey);
+      expect(again.epoch).toBe(promoted.epoch);
       let firstId: string | undefined;
       const first = await bob.watch(groupId, async () => {
         firstId = (await alice.call("message", "send", groupId, "hello"))

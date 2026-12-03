@@ -19,6 +19,7 @@
 - Reorganized the documentation into short, task-oriented guides (setup, key packages, groups, invites, messages, history, media, UI frameworks) with one page per topic. Low-level `core` usage now has a single overview page; exhaustive type details live in the API reference.
 - Key-package, invite, and history watchers now close immediately on `return()` or abort, even while waiting or reading storage, and no longer miss changes that arrive while your loop body is running.
 - `watchInvites()` now updates an invite's `joinable` flag when key packages are added, removed, or updated.
+- Inviting from a kind 30443 event now checks that its tags describe the KeyPackage it carries, as MDK does: the `i` tag must be the KeyPackageRef, and `mls_ciphersuite`, `mls_extensions`, `mls_proposals` and `app_components` must each appear once and match the decoded LeafNode (`mls_proposals` with the same GREASE rules as `checkKeyPackageProposalsTag`). White Noise already rejected these events, so marmot-ts could invite from a KeyPackage other clients ignore. The check is exported as `validateKeyPackageEventMetadata` and throws `KeyPackageEventMetadataError`.
 
 ## 0.9.0
 

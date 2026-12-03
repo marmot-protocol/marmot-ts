@@ -66,7 +66,20 @@ export interface SQLiteDatabaseOptions {
   tablePrefix?: string;
 }
 
-const SCHEMA_VERSION = 4;
+/** Durable positions in the local commit order of retained group messages. */
+export interface SQLiteMessageFeed {
+  /** Opens at the saved position, or at the current tail for a new consumer. */
+  open(groupId: string, cursor?: string): Promise<number>;
+  /** Reads at most 64 committed messages after a position, oldest insertion first. */
+  read(
+    groupId: string,
+    after: number,
+  ): Promise<{ position: number; message: MessageRow }[]>;
+  /** Records the last successfully processed position for a named consumer. */
+  acknowledge(groupId: string, cursor: string, position: number): Promise<void>;
+}
+
+const SCHEMA_VERSION = 5;
 
 type Execute = (
   sql: string,
@@ -160,6 +173,8 @@ const ALL_TABLES = [
   "backfill",
   "messages",
   "message_tags",
+  "message_positions",
+  "message_cursors",
   "deliveries",
 ];
 
@@ -308,6 +323,15 @@ function schema(p: string): string[] {
     `CREATE INDEX IF NOT EXISTS ${p}messages_time ON ${p}messages (gid, created_at DESC, id)`,
     `CREATE INDEX IF NOT EXISTS ${p}messages_kind ON ${p}messages (gid, kind, created_at DESC, id)`,
     `CREATE INDEX IF NOT EXISTS ${p}messages_pubkey ON ${p}messages (gid, pubkey, created_at DESC, id)`,
+    `CREATE TABLE IF NOT EXISTS ${p}message_positions (
+      position INTEGER PRIMARY KEY AUTOINCREMENT, gid TEXT NOT NULL, id TEXT NOT NULL,
+      UNIQUE (gid, id)
+    )`,
+    `CREATE INDEX IF NOT EXISTS ${p}message_positions_group ON ${p}message_positions (gid, position)`,
+    `CREATE TABLE IF NOT EXISTS ${p}message_cursors (
+      gid TEXT NOT NULL, cursor TEXT NOT NULL, position INTEGER NOT NULL,
+      PRIMARY KEY (gid, cursor)
+    ) WITHOUT ROWID`,
     `CREATE TABLE IF NOT EXISTS ${p}message_tags (
       gid TEXT NOT NULL,
       tag TEXT NOT NULL,
@@ -369,10 +393,16 @@ class Lane {
             await this.execute(
               `ALTER TABLE ${p}wrappers ADD COLUMN created_at INTEGER`,
             );
-          else if (version !== undefined)
+          else if (version !== undefined && version < 3)
             for (const table of ALL_TABLES)
               await this.execute(`DROP TABLE IF EXISTS ${p}${table}`);
           for (const statement of schema(p)) await this.execute(statement);
+          // There were no resumable consumers before v5. Give retained history a
+          // stable starting order before any new consumer captures its tail.
+          if (version === 3 || version === 4)
+            await this.execute(
+              `INSERT INTO ${p}message_positions (gid,id) SELECT gid,id FROM ${p}messages ORDER BY gid,created_at,id`,
+            );
           await this.execute(`DELETE FROM ${p}schema`);
           await this.execute(`INSERT INTO ${p}schema (version) VALUES (?)`, [
             SCHEMA_VERSION,
@@ -988,6 +1018,10 @@ function groupTransaction(
             toJson(row.tags),
           ],
         );
+        await execute(
+          `INSERT OR IGNORE INTO ${p}message_positions (gid,id) VALUES (?,?)`,
+          [gid, row.id],
+        );
         await remove("message_tags", "message_id", row.id);
         for (const tag of indexTags(row.tags))
           await execute(
@@ -997,6 +1031,7 @@ function groupTransaction(
       },
       delete: async (id) => {
         await remove("messages", "id", id);
+        await remove("message_positions", "id", id);
         await remove("message_tags", "message_id", id);
       },
     },
@@ -1117,7 +1152,11 @@ class SQLiteGroupDatabases implements MarmotGroupDatabases {
   drop(groupId: string): Promise<void> {
     const p = this.lane.prefix;
     return this.lane.run(true, async (execute) => {
-      for (const table of GROUP_TABLES)
+      for (const table of [
+        ...GROUP_TABLES,
+        "message_positions",
+        "message_cursors",
+      ])
         await execute(`DELETE FROM ${p}${table} WHERE gid = ?`, [groupId]);
     });
   }
@@ -1336,12 +1375,56 @@ class SQLiteAccountDatabase implements MarmotAccountDatabase {
 export function sqliteDatabase(
   connection: SQLiteConnection,
   options: SQLiteDatabaseOptions = {},
-): MarmotDatabase {
+): MarmotDatabase & { messageFeed: SQLiteMessageFeed } {
   const prefix = options.tablePrefix ?? "marmot_";
   if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(prefix))
     throw new Error("Invalid SQLite table prefix");
   const lane = new Lane(connection, prefix);
   return {
+    messageFeed: {
+      open: (groupId, cursor) =>
+        lane.run(cursor !== undefined, async (execute) => {
+          if (cursor !== undefined) {
+            const [saved] = await execute(
+              `SELECT position FROM ${prefix}message_cursors WHERE gid=? AND cursor=?`,
+              [groupId, cursor],
+            );
+            if (saved) return Number(saved.position);
+          }
+          const [tail] = await execute(
+            `SELECT COALESCE(MAX(position),0) AS position FROM ${prefix}message_positions WHERE gid=?`,
+            [groupId],
+          );
+          const position = Number(tail!.position);
+          if (cursor !== undefined)
+            await execute(
+              `INSERT INTO ${prefix}message_cursors (gid,cursor,position) VALUES (?,?,?)`,
+              [groupId, cursor, position],
+            );
+          return position;
+        }),
+      read: (groupId, after) =>
+        lane.run(false, async (execute) =>
+          (
+            await execute(
+              `SELECT p.position,m.* FROM ${prefix}message_positions p
+          JOIN ${prefix}messages m ON m.gid=p.gid AND m.id=p.id
+          WHERE p.gid=? AND p.position>? ORDER BY p.position LIMIT 64`,
+              [groupId, after],
+            )
+          ).map((row) => ({
+            position: Number(row.position),
+            message: messageFromRow(row),
+          })),
+        ),
+      acknowledge: (groupId, cursor, position) =>
+        lane.run(true, async (execute) => {
+          await execute(
+            `UPDATE ${prefix}message_cursors SET position=MAX(position,?) WHERE gid=? AND cursor=?`,
+            [position, groupId, cursor],
+          );
+        }),
+    },
     account: new SQLiteAccountDatabase(lane),
     groups: new SQLiteGroupDatabases(lane),
   };

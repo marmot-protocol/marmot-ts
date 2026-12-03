@@ -96,7 +96,7 @@ it.skipIf(!sqlite)(
     ).toEqual([]);
     expect(
       await connection.execute("SELECT version FROM marmot_schema"),
-    ).toEqual([{ version: 4 }]);
+    ).toEqual([{ version: 5 }]);
   },
 );
 
@@ -105,9 +105,9 @@ it.skipIf(!sqlite)("refuses a newer schema version", async () => {
   await connection.execute(
     "CREATE TABLE marmot_schema (version INTEGER NOT NULL)",
   );
-  await connection.execute("INSERT INTO marmot_schema VALUES (5)");
+  await connection.execute("INSERT INTO marmot_schema VALUES (6)");
   const group = await sqliteDatabase(connection).groups.open("group");
-  await expect(group.group()).rejects.toThrow(/schema version 5/);
+  await expect(group.group()).rejects.toThrow(/schema version 6/);
 });
 
 it.skipIf(!sqlite)("rejects binary values nested in JSON columns", async () => {
@@ -122,3 +122,53 @@ it.skipIf(!sqlite)("rejects binary values nested in JSON columns", async () => {
   ).rejects.toThrow(/Binary value/);
   expect(await group.group()).toEqual({});
 });
+
+it.skipIf(!sqlite)(
+  "upgrades v4 history and resumes the insertion feed across rollback, duplicate writes and reopen",
+  async () => {
+    const file = join(dir, `feed${counter++}.sqlite`);
+    const connection = connect(file);
+    const groupId = "alpha";
+    const legacy = sqliteDatabase(connection);
+    const group = await legacy.groups.open(groupId);
+    const message = {
+      id: "old",
+      kind: 9,
+      pubkey: "alice",
+      createdAt: 999,
+      content: "old",
+      tags: [],
+    };
+    await group.transaction((tx) => tx.messages.put(message));
+    // The pre-feed v4 schema contained exactly these messages, and no positions or cursors.
+    await connection.execute("DROP TABLE marmot_message_positions");
+    await connection.execute("DROP TABLE marmot_message_cursors");
+    await connection.execute("UPDATE marmot_schema SET version=4");
+    const migrated = sqliteDatabase(connect(file));
+    const feed = migrated.messageFeed;
+    expect(
+      (await feed.read(groupId, 0)).map(({ message }) => message.id),
+    ).toEqual(["old"]);
+    const tail = await feed.open(groupId, "consumer");
+    const fresh = await migrated.groups.open(groupId);
+    await expect(
+      fresh.transaction(async (tx) => {
+        await tx.messages.put({ ...message, id: "rolled back" });
+        throw new Error("rollback");
+      }),
+    ).rejects.toThrow("rollback");
+    await fresh.transaction(async (tx) => {
+      await tx.messages.put(message);
+      await tx.messages.put({ ...message, id: "late", createdAt: 1 });
+    });
+    const batch = await feed.read(groupId, tail);
+    expect(batch.map(({ message }) => message.id)).toEqual(["late"]);
+    await feed.acknowledge(groupId, "consumer", batch[0]!.position);
+    const reopened = sqliteDatabase(connect(file));
+    const resumed = await reopened.messageFeed.open(groupId, "consumer");
+    expect(await reopened.messageFeed.read(groupId, resumed)).toEqual([]);
+    await reopened.groups.drop(groupId);
+    expect(await reopened.messageFeed.open(groupId, "consumer")).toBe(0);
+    expect(await reopened.groups.list()).toEqual([]);
+  },
+);

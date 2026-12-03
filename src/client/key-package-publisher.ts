@@ -133,6 +133,7 @@ export class KeyPackagePublisher {
       relays: options.relays,
       client: options.client,
       protected: options.protected,
+      cryptoProvider: this.#cryptoProvider,
     });
     const signed = await this.#signer.signEvent(eventTemplate);
     await this.#publishAcknowledged(options.relays, signed);

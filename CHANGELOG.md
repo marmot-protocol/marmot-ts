@@ -4,6 +4,8 @@
 
 ### Breaking changes
 
+- Removed the legacy `NostrPool`, `NostrPoolRead`, and `NostrPoolWrite` types. Use `NostrNetworkInterface` for client adapters or `Pick<NostrNetworkInterface, "publish">` for publish-only code. Emit individual events from adapter subscriptions and flatten batches if your pool delivers arrays.
+
 - **Use `group.store` for messages.** `GroupHistory`, `GroupRumorStore`, `GroupSessionHistory`, and `GroupMessageDatabase` are replaced by a directly accessible applesauce `AsyncRumorStore` and observable `RumorDatabase`. Replace `group.history.queryRumors()` with `group.store.getTimeline()`, async-generator `subscribe()` with RxJS `timeline()`, and history pagination with database queries. Rumors still commit atomically with MLS state; notifications follow successful commits. The store preserves protocol-accepted expired, deleted, and older replaceable rumors, and timeline limits apply to the initial query rather than a refilled live window. See the [migration guide](docs/client/history.md#migration-from-group-history).
 
 - **A typed database per group.** `MarmotClient` now takes a single `database: MarmotDatabase` instead of `groupStateStore`, `keyPackageStore`, `inviteStore`, `ingestStateStore`, `rewindStore`, `removedMarkerStore`, `lifecycleStore` and `historyFactory`. A `MarmotDatabase` is an account database (key packages, invites, the group list) plus one database per group (state, fork history, processed events, messages and how each message was delivered). Each is a small set of typed tables with named, index-backed queries and all-or-nothing transactions, so your database does the indexing instead of the library scanning keys in memory. Fork history, replay protection, backfill cursors and removal state are always persisted.

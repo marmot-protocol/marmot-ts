@@ -14,15 +14,6 @@ export interface PublishResponse {
   uncertain?: boolean;
 }
 
-/** Generic interface for a writable nostr relay pool */
-export interface NostrPoolWrite {
-  /** Publish an event to the given relays */
-  publish(
-    relays: string[],
-    event: NostrEvent,
-  ): Promise<Record<string, PublishResponse>>;
-}
-
 /** Interop Observable interfaces */
 export interface Observer<T> {
   next: (value: T) => void;
@@ -35,20 +26,6 @@ export interface Unsubscribable {
 export interface Subscribable<T> {
   subscribe(observer: Partial<Observer<T>>): Unsubscribable;
 }
-
-/** Generic interface for a readable nostr pool */
-export interface NostrPoolRead {
-  /** Make a single request to the given relays with filters */
-  request(relays: string[], filters: Filter | Filter[]): Promise<NostrEvent[]>;
-  /** Open a subscription to the given relays and filters */
-  subscription(
-    relays: string[],
-    filters: Filter | Filter[],
-  ): Subscribable<NostrEvent[]>;
-}
-
-/** Merged interface for a nostr relay pool */
-export interface NostrPool extends NostrPoolWrite, NostrPoolRead {}
 
 /** Options for a historical backfill. Retrieval policy belongs to the adapter. */
 export interface BackfillOptions {
@@ -83,7 +60,6 @@ export interface BackfillResult {
 /**
  * Interface for group-specific nostr operations.
  * This is the only network interface used by MarmotGroup.
- * It includes all NostrPool methods plus group-specific operations.
  */
 export interface NostrNetworkInterface {
   /** Publish an event to the given relays */

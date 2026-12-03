@@ -15,7 +15,11 @@ import {
   Welcome,
 } from "ts-mls";
 
-import { getKeyPackageLifetime } from "../core/key-package-event.js";
+import {
+  getKeyPackageLifetime,
+  getKeyPackageIdentifier,
+  getKeyPackageReference,
+} from "../core/key-package-event.js";
 import { validateKeyPackageSlot } from "../core/key-package-event-encode.js";
 import { isReusableKeyPackage } from "../core/key-package.js";
 import {
@@ -246,6 +250,7 @@ export class KeyPackageManager extends EventEmitter<KeyPackageManagerEvents> {
   #log = logger.extend("KeyPackageManager");
   readonly #hasAdoptedGroup: KeyPackageManagerOptions["hasAdoptedGroup"];
   #ready: Promise<void> = Promise.resolve();
+  #ensureWork: Promise<void> = Promise.resolve();
   #consumptionWork: Promise<void> = Promise.resolve();
 
   constructor(options: KeyPackageManagerOptions) {
@@ -375,9 +380,9 @@ export class KeyPackageManager extends EventEmitter<KeyPackageManagerEvents> {
   /**
    * Ensures the requested slot has at least one unused, current KeyPackage published,
    * so peers can always invite it. A no-op (returning the existing unused
-   * current KeyPackage) when one already exists; otherwise creates and
-   * publishes a fresh one to `options.relays` via {@link create}. Idempotent —
-   * safe to call on every startup.
+   * current KeyPackage) when a recorded publication covers the requested relay
+   * set. An unpublished bundle is retried with the same key material. Changed
+   * destinations receive the existing signed event, preserving its address and ID.
    *
    * Local selection requires the signed leaf lifetime to include the current
    * time (inclusive bounds, without inbound clock-skew grace) and fit the
@@ -396,9 +401,24 @@ export class KeyPackageManager extends EventEmitter<KeyPackageManagerEvents> {
   async ensurePublished(
     options: CreateKeyPackageOptions,
   ): Promise<ListedKeyPackage> {
+    // Concurrent callers for a slot must see the publication completed by their
+    // predecessor. A rejected attempt leaves its private bundle available for retry.
+    const work = this.#ensureWork.then(() => this.#ensurePublished(options));
+    this.#ensureWork = work.then(
+      () => {},
+      () => {},
+    );
+    return work;
+  }
+
+  async #ensurePublished(
+    options: CreateKeyPackageOptions,
+  ): Promise<ListedKeyPackage> {
     const identifier = options.identifier ?? this.clientId;
     if (identifier === undefined) throw new MissingSlotIdentifierError();
     validateKeyPackageSlot(identifier);
+    const relays = normalizeKeyPackageRelays(options.relays);
+    if (!relays.length) throw new MissingRelayError();
     const existing = await this.list();
     const unused = existing.find((pkg) => {
       if (pkg.identifier !== identifier || pkg.used || pkg.nonCurrent)
@@ -423,13 +443,48 @@ export class KeyPackageManager extends EventEmitter<KeyPackageManagerEvents> {
         return false;
       }
     });
-    if (unused) return unused;
-    // Replace the same addressable publication slot without deleting any old
-    // private bundle: a delayed Welcome may still reference it.
-    return this.create({
-      ...options,
-      identifier,
-    });
+    if (!unused) {
+      // A delayed Welcome may still reference an expired or previously used bundle.
+      return this.create({ ...options, identifier, relays });
+    }
+    const ref = bytesToHex(unused.keyPackageRef);
+    const previous = unused.published?.find(
+      (event) =>
+        getKeyPackageIdentifier(event) === identifier &&
+        getKeyPackageReference(event) === ref,
+    );
+    const known = unused.publicationRelays ?? [];
+    const added = relays.filter((relay) => !known.includes(relay));
+    if (
+      previous &&
+      !added.length &&
+      known.every((relay) => relays.includes(relay))
+    )
+      return unused;
+
+    // Prior routes include attempted and observed destinations. A narrower set
+    // might exclude the only relay that ACKed, so require an ACK there too.
+    // NIP-01 relays can safely receive the exact same signed event repeatedly.
+    const targets = previous && added.length ? added : relays;
+    let signed = previous;
+    if (signed) await this.#publisher.republish(signed, targets);
+    else
+      signed = await this.#publisher.publish({
+        keyPackage: unused.publicPackage,
+        identifier,
+        relays: targets,
+        client: options.client,
+        protected: options.protected,
+      });
+    await this.#store.addPublished(ref, signed, targets);
+    this.emit("published", ref, signed.id, targets);
+    const stored = await this.#store.get(ref);
+    if (!stored) throw new KeyPackageNotFoundError(ref);
+    return {
+      ...unused,
+      published: stored.published,
+      publicationRelays: stored.publicationRelays,
+    };
   }
 
   // ---------------------------------------------------------------------------

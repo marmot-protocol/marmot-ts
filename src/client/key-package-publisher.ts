@@ -179,6 +179,11 @@ export class KeyPackagePublisher {
     return signed;
   }
 
+  /** Replays an existing signed advertisement unchanged and requires a requested relay ACK. */
+  async republish(event: NostrEvent, relays: string[]): Promise<void> {
+    await this.#publishAcknowledged(relays, event);
+  }
+
   async #publishAcknowledged(
     relays: string[],
     event: NostrEvent,

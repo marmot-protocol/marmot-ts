@@ -24,6 +24,8 @@
 
 ### Added
 
+- Start a private Node or Bun daemon with the new `marmots` CLI, generate a local identity, and inspect stored groups, unread invites, and key packages.
+
 - Group catch-up can reconcile durable wrapper IDs and timestamps without loading stored events. A complete relay reconciliation can now establish a reconnect cursor even when no downloads were needed.
 
 - Removed members can accept a fresh invitation after missing multiple epochs, preserving the existing group object, watchers, and earlier message history without gaining access to messages sent during their absence.

@@ -3,6 +3,9 @@
   "version": "0.9.0",
   "type": "module",
   "description": "Marmot protocol implementation in TypeScript",
+  "bin": {
+    "marmots": "./dist/cli/main.js"
+  },
   "main": "dist/index.js",
   "types": "dist/index.d.ts",
   "scripts": {

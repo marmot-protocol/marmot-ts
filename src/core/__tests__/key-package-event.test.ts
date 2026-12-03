@@ -195,7 +195,6 @@ describe("createKeyPackageEvent", () => {
     const event = await createKeyPackageEvent({
       keyPackage: keyPackage.publicPackage,
       identifier: testD,
-      relays: ["wss://relay.example.com"],
     });
 
     expect(event.kind).toBe(ADDRESSABLE_KEY_PACKAGE_KIND);
@@ -238,7 +237,6 @@ describe("createKeyPackageEvent", () => {
     const event = await createKeyPackageEvent({
       keyPackage: keyPackage.publicPackage,
       identifier: testD,
-      relays: ["wss://relay.example.com"],
     });
 
     // NIP-70 protected tag should be opt-in
@@ -436,7 +434,6 @@ describe("createKeyPackageEvent", () => {
     const event = await createKeyPackageEvent({
       keyPackage: originalKeyPackage.publicPackage,
       identifier: testD,
-      relays: ["wss://relay.example.com"],
     });
 
     // Mock the event as if it came from a relay

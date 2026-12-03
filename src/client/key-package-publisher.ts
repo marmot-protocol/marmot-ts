@@ -148,7 +148,6 @@ export class KeyPackagePublisher {
     const eventTemplate = await createKeyPackageEvent({
       keyPackage: options.keyPackage,
       identifier: options.identifier,
-      relays: options.relays,
       client: options.client,
       protected: options.protected,
     });

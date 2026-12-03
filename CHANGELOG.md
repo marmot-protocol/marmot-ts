@@ -4,6 +4,10 @@
 
 ### Breaking changes
 
+- Generate reusable KeyPackages with `isLastResort: true` and inspect them with `isReusableKeyPackage`. The legacy extension helpers `ensureLastResortExtension` and `isLastResortExtension` are removed. Pass relay destinations to the publisher and omit `relays` from `createKeyPackageEvent`.
+- Replace `getGroupMembers`, `deserializeApplicationRumor`, and `createThreeMonthLifetime` with `getGroupMemberPubkeys`, `deserializeApplicationData`, and `createDefaultKeyPackageLifetime`, respectively.
+- Replace `encodeContent` and `decodeContent` with `encodeBase64Content(bytes)` and `decodeBase64Content(content)` for Marmot events. For historical hex records, select a hex codec explicitly. The format type `EncodingFormat` and helpers `detectEncoding` and `getEncodingTag` are removed.
+
 - Removed the legacy `NostrPool`, `NostrPoolRead`, and `NostrPoolWrite` types. Use `NostrNetworkInterface` for client adapters or `Pick<NostrNetworkInterface, "publish">` for publish-only code. Emit individual events from adapter subscriptions and flatten batches if your pool delivers arrays.
 
 - **Use `group.store` for messages.** `GroupHistory`, `GroupRumorStore`, `GroupSessionHistory`, and `GroupMessageDatabase` are replaced by a directly accessible applesauce `AsyncRumorStore` and observable `RumorDatabase`. Replace `group.history.queryRumors()` with `group.store.getTimeline()`, async-generator `subscribe()` with RxJS `timeline()`, and history pagination with database queries. Rumors still commit atomically with MLS state; notifications follow successful commits. The store preserves protocol-accepted expired, deleted, and older replaceable rumors, and timeline limits apply to the initial query rather than a refilled live window. See the [migration guide](docs/client/history.md#migration-from-group-history).

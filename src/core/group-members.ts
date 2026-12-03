@@ -43,9 +43,6 @@ export function getGroupMemberPubkeys(state: ClientState): string[] {
   return Array.from(pubkeys);
 }
 
-/** @deprecated Use {@link getGroupMemberPubkeys}. */
-export const getGroupMembers = getGroupMemberPubkeys;
-
 /** Gets all leaf nodes for a given nostr pubkey in a group */
 export function getPubkeyLeafNodes(
   state: ClientState,

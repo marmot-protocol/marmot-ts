@@ -51,7 +51,6 @@ describe("createInviteIntent", () => {
       await createKeyPackageEvent({
         keyPackage: keyPackage.publicPackage,
         identifier: pubkey,
-        relays: ["wss://mock-relay.test"],
       }),
     );
     return { event, pubkey };

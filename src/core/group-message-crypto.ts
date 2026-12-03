@@ -10,7 +10,7 @@ import {
   mlsMessageEncoder,
   type MlsMessage,
 } from "ts-mls";
-import { decodeContent, encodeContent } from "../utils/encoding.js";
+import { decodeBase64Content, encodeBase64Content } from "../utils/encoding.js";
 import { chacha20poly1305 } from "@noble/ciphers/chacha.js";
 import { concatBytes, randomBytes } from "@noble/ciphers/utils.js";
 import { sha256 } from "@noble/hashes/sha2.js";
@@ -206,7 +206,7 @@ export async function decryptGroupMessages(
 
 function decodeBase64(value: string): Uint8Array {
   try {
-    return decodeContent(value, "base64");
+    return decodeBase64Content(value);
   } catch (error) {
     throw new Error(
       `Invalid base64 group event content: ${formatError(error)}`,
@@ -215,7 +215,7 @@ function decodeBase64(value: string): Uint8Array {
 }
 
 function encodeBase64(value: Uint8Array): string {
-  return encodeContent(value, "base64");
+  return encodeBase64Content(value);
 }
 
 function formatError(error: unknown): string {

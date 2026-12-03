@@ -11,7 +11,7 @@ import {
   protocolVersions,
   wireformats,
 } from "ts-mls";
-import { encodeContent } from "../utils/encoding.js";
+import { encodeBase64Content } from "../utils/encoding.js";
 import { unixNow } from "../utils/nostr.js";
 import { isGreaseValue } from "./grease.js";
 import { calculateKeyPackageRef, isReusableKeyPackage } from "./key-package.js";
@@ -35,8 +35,6 @@ export type CreateKeyPackageEventOptions = {
    * throwing {@link MissingSlotIdentifierError} when none is available.
    */
   identifier: string;
-  /** @deprecated Relay destinations belong to the transport and are never emitted as tags. */
-  relays?: string[];
   client?: string;
   /**
    * Whether to include the NIP-70 protected tag (["-"]).
@@ -78,15 +76,14 @@ async function createKeyPackageEventInternal(
   // mls_key_package (RFC 9420 §6). The kind-30443 content is specified as the
   // serialized MLSMessage bytes (transports/nostr.md), mirroring the kind-444
   // welcome framing, and this is what the darkmatter reference engine and
-  // deployed clients (e.g. White Noise) publish and expect. getKeyPackage
-  // still tolerates a bare KeyPackage on read for backwards compatibility.
+  // deployed clients (e.g. White Noise) publish and expect.
   const mlsMessage: MlsKeyPackage = {
     version: protocolVersions.mls10,
     wireformat: wireformats.mls_key_package,
     keyPackage,
   };
   const encodedBytes = encode(mlsMessageEncoder, mlsMessage);
-  const content = encodeContent(encodedBytes, "base64");
+  const content = encodeBase64Content(encodedBytes);
 
   // Get the cipher suite from the key package
   // ts-mls v2: keyPackage.cipherSuite is a numeric id already

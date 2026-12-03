@@ -28,7 +28,7 @@ import {
   readWelcomeGroupInfo,
   readWelcomeMarmotGroupView,
 } from "../welcome.js";
-import { encodeContent } from "../../utils/encoding.js";
+import { encodeBase64Content } from "../../utils/encoding.js";
 import { MockNetwork } from "../../__tests__/helpers/mock-network.js";
 import { memoryDatabase } from "../../__tests__/helpers/database.js";
 
@@ -203,7 +203,6 @@ describe("readWelcomeGroupInfo / readWelcomeMarmotGroupView", () => {
       await createKeyPackageEvent({
         keyPackage: inviteeKeyPackage.publicPackage,
         identifier: inviteePubkey,
-        relays: groupRelays,
       }),
     );
     await mockNetwork.publish(groupRelays, keyPackageEvent);
@@ -261,13 +260,12 @@ describe("readWelcomeGroupInfo / readWelcomeMarmotGroupView", () => {
 
     // A real, decodable GroupInfo is still the wrong MLS container for a
     // Welcome rumor; the positive read above proves the control is genuine.
-    const groupInfoContent = encodeContent(
+    const groupInfoContent = encodeBase64Content(
       encode(mlsMessageEncoder, {
         version: protocolVersions.mls10,
         wireformat: wireformats.mls_group_info,
         groupInfo,
       }),
-      "base64",
     );
     expect(() =>
       getWelcome({ ...welcomeRumor, content: groupInfoContent }),

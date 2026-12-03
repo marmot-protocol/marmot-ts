@@ -7,7 +7,7 @@ import {
   createApplicationMessageIntent,
   createChatRumor,
 } from "../../src/client/group/application-message.js";
-import { deserializeApplicationRumor } from "../../src/core/application-rumor.js";
+import { deserializeApplicationData } from "../../src/core/application-rumor.js";
 import { proposeUpdateMetadata } from "../../src/client/group/proposals/update-metadata.js";
 import { proposeInviteUser } from "../../src/client/group/proposals/invite-user.js";
 import type { KeyPackage } from "ts-mls";
@@ -333,7 +333,7 @@ export class MarmotConformanceSubject {
               result.kind === "processed" &&
               result.result.kind === "applicationMessage"
             ) {
-              const rumor = deserializeApplicationRumor(result.result.message);
+              const rumor = deserializeApplicationData(result.result.message);
               batchOutputs.push({
                 identity: rumor.id,
                 kind: "message",

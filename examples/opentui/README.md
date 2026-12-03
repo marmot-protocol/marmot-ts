@@ -52,7 +52,7 @@ detached. That hook is the thing this example is really here to exercise.
 
 ## Runtime
 
-OpenTUI's renderer uses native FFI. **Bun is required** (Node needs 26.3+ with
+OpenTUI's renderer uses native FFI. **Bun 1.3.14+ is required** (Node needs 26.4+ with
 experimental FFI flags). This example's scripts run under Bun; the rest of the
 repo still uses pnpm for installs.
 

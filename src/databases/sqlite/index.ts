@@ -1058,6 +1058,8 @@ class SQLiteGroupDatabase implements MarmotGroupDatabase {
       all: () => read((r) => r.disbandCandidates.all()),
     };
     this.wrappers = {
+      getSyncPairs: (since, until) =>
+        read((r) => r.wrappers.getSyncPairs!(since, until)),
       all: () => read((r) => r.wrappers.all!()),
       get: (id) => read((r) => r.wrappers.get(id)),
     };

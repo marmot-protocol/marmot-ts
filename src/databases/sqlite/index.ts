@@ -13,7 +13,6 @@
  *
  * @module @category Storage
  */
-import { bytesToHex, hexToBytes } from "@noble/hashes/utils.js";
 import {
   compileMessageFilter,
   indexTags,
@@ -23,13 +22,17 @@ import type {
   AccountReader,
   AccountTransaction,
   BackfillRow,
+  CommitPriority,
   DeliveryRow,
+  DisbandCandidateRow,
   EffectRow,
   GroupReader,
   GroupRecord,
   GroupRecordUpdate,
   GroupRow,
   GroupTransaction,
+  HistoryNodeRow,
+  HistoryStateRow,
   IntentRow,
   InviteRow,
   KeyPackageRow,
@@ -38,7 +41,7 @@ import type {
   MarmotGroupDatabase,
   MarmotGroupDatabases,
   MessageRow,
-  TreeNodeRow,
+  PublicationRow,
   WrapperRow,
 } from "../../client/storage/database/types.js";
 
@@ -100,39 +103,27 @@ const optionalNumber = (value: unknown): number | undefined =>
 const optionalBoolean = (value: unknown): boolean | undefined =>
   isNull(value) ? undefined : Number(value) !== 0;
 
-/** Key of the adapter-private JSON wrapper for binary values. */
-const BYTES_KEY = "$b";
-
 /**
- * Encodes a nested record as JSON. `Uint8Array` values (MLS objects nested in
- * the group record) are written as `{"$b": "<hex>"}`; this encoding is private
- * to the adapter.
+ * Encodes a nested record as JSON. The storage contract keeps binary values in
+ * top-level row fields only, so a `Uint8Array` here is a contract violation.
  */
 function toJson(value: unknown): string {
   return JSON.stringify(value, function (key, encoded: unknown) {
     // `this[key]` is the raw value, before any `toJSON` (Buffer) ran.
-    const raw = (this as Record<string, unknown>)[key];
-    if (raw instanceof Uint8Array) return { [BYTES_KEY]: bytesToHex(raw) };
+    if ((this as Record<string, unknown>)[key] instanceof Uint8Array)
+      throw new Error(
+        `Binary value in a nested record${key ? ` (field ${key})` : ""}`,
+      );
     return encoded;
   });
 }
 
-function fromJson<T>(text: unknown): T {
-  return JSON.parse(String(text), (_key, value: unknown) => {
-    if (
-      value !== null &&
-      typeof value === "object" &&
-      !Array.isArray(value) &&
-      Object.keys(value).length === 1 &&
-      typeof (value as Record<string, unknown>)[BYTES_KEY] === "string"
-    )
-      return hexToBytes((value as Record<string, string>)[BYTES_KEY]!);
-    return value;
-  }) as T;
-}
+const fromJson = <T>(text: unknown): T => JSON.parse(String(text)) as T;
 
 const optionalJson = <T>(text: unknown): T | undefined =>
   isNull(text) ? undefined : fromJson<T>(text);
+const optionalToJson = (value: unknown): string | null =>
+  value === undefined ? null : toJson(value);
 
 /** Sets `key` on `target` only when `value` is defined (optional fields stay absent). */
 function assign<T extends object, K extends keyof T>(
@@ -159,7 +150,11 @@ const ALL_TABLES = [
   "intents",
   "group_meta",
   "group_records",
+  "publications",
   "tree_nodes",
+  "history_nodes",
+  "history_states",
+  "disband_candidates",
   "wrappers",
   "effects",
   "backfill",
@@ -171,7 +166,10 @@ const ALL_TABLES = [
 /** Tables holding per-group rows, keyed by `gid`. */
 const GROUP_TABLES = [
   "group_records",
-  "tree_nodes",
+  "publications",
+  "history_nodes",
+  "history_states",
+  "disband_candidates",
   "wrappers",
   "effects",
   "backfill",
@@ -219,21 +217,55 @@ function schema(p: string): string[] {
       disband_request TEXT,
       disband_convergence TEXT,
       disband_tombstone TEXT,
-      publication TEXT,
-      checkpoint TEXT
+      history_root TEXT
     ) WITHOUT ROWID`,
-    `CREATE TABLE IF NOT EXISTS ${p}tree_nodes (
+    `CREATE TABLE IF NOT EXISTS ${p}publications (
+      gid TEXT PRIMARY KEY,
+      kind TEXT NOT NULL,
+      envelope TEXT NOT NULL,
+      pending_kind TEXT NOT NULL,
+      parent_state BLOB NOT NULL,
+      new_state BLOB NOT NULL,
+      commit_message BLOB NOT NULL,
+      own_commit_stamp TEXT,
+      terminal_evidence TEXT,
+      welcome BLOB,
+      actor_pubkey TEXT,
+      welcome_recipients TEXT,
+      relays TEXT NOT NULL,
+      acknowledged INTEGER NOT NULL,
+      response TEXT
+    )`,
+    `CREATE TABLE IF NOT EXISTS ${p}history_nodes (
       gid TEXT NOT NULL,
       tag TEXT NOT NULL,
       epoch INTEGER NOT NULL,
       parent_tag TEXT,
       commit_digest TEXT,
       sender_leaf_index INTEGER,
-      snapshot BLOB NOT NULL,
-      commit_message BLOB,
-      own_commit_stamp TEXT,
       PRIMARY KEY (gid, tag)
     ) WITHOUT ROWID`,
+    `CREATE TABLE IF NOT EXISTS ${p}history_states (
+      gid TEXT NOT NULL,
+      tag TEXT NOT NULL,
+      snapshot BLOB NOT NULL,
+      commit_message BLOB,
+      own_committer TEXT,
+      own_priority TEXT,
+      own_consumed_refs TEXT,
+      PRIMARY KEY (gid, tag)
+    )`,
+    `CREATE TABLE IF NOT EXISTS ${p}disband_candidates (
+      gid TEXT NOT NULL,
+      commit_digest TEXT NOT NULL,
+      actor_pubkey TEXT NOT NULL,
+      source_epoch INTEGER NOT NULL,
+      parent_tag TEXT NOT NULL,
+      child_tag TEXT NOT NULL,
+      commit_message BLOB NOT NULL,
+      resulting_state BLOB NOT NULL,
+      PRIMARY KEY (gid, commit_digest)
+    )`,
     `CREATE TABLE IF NOT EXISTS ${p}wrappers (
       gid TEXT NOT NULL,
       id TEXT NOT NULL,
@@ -331,16 +363,10 @@ class Lane {
         // Older schemas predate a released format: start over.
         await this.execute("BEGIN IMMEDIATE");
         try {
-          if (version === 2) {
-            await this.execute(
-              `ALTER TABLE ${p}group_records ADD COLUMN adoption_ids TEXT`,
-            );
-          } else {
-            if (version !== undefined)
-              for (const table of ALL_TABLES)
-                await this.execute(`DROP TABLE IF EXISTS ${p}${table}`);
-            for (const statement of schema(p)) await this.execute(statement);
-          }
+          if (version !== undefined)
+            for (const table of ALL_TABLES)
+              await this.execute(`DROP TABLE IF EXISTS ${p}${table}`);
+          for (const statement of schema(p)) await this.execute(statement);
           await this.execute(`DELETE FROM ${p}schema`);
           await this.execute(`INSERT INTO ${p}schema (version) VALUES (?)`, [
             SCHEMA_VERSION,
@@ -379,11 +405,13 @@ class Lane {
 // Group database
 // ---------------------------------------------------------------------------
 
+type GroupFieldKind = "bytes" | "boolean" | "string" | "json";
+
 /** How each {@link GroupRecord} field maps to a `group_records` column. */
 const GROUP_FIELDS: {
   [K in keyof Required<GroupRecord>]: {
     column: string;
-    kind: "bytes" | "boolean" | "json";
+    kind: GroupFieldKind;
   };
 } = {
   state: { column: "state", kind: "bytes" },
@@ -394,8 +422,7 @@ const GROUP_FIELDS: {
   disbandRequest: { column: "disband_request", kind: "json" },
   disbandConvergence: { column: "disband_convergence", kind: "json" },
   disbandTombstone: { column: "disband_tombstone", kind: "json" },
-  publication: { column: "publication", kind: "json" },
-  checkpoint: { column: "checkpoint", kind: "json" },
+  historyRoot: { column: "history_root", kind: "string" },
 };
 
 function groupRecordFromRow(row: Row): GroupRecord {
@@ -408,33 +435,80 @@ function groupRecordFromRow(row: Row): GroupRecord {
         ? bytes(value)
         : kind === "boolean"
           ? Number(value) !== 0
-          : fromJson(value);
+          : kind === "string"
+            ? String(value)
+            : fromJson(value);
   }
   return record as GroupRecord;
 }
 
-function groupFieldToColumn(
-  kind: "bytes" | "boolean" | "json",
-  value: unknown,
-): unknown {
+function groupFieldToColumn(kind: GroupFieldKind, value: unknown): unknown {
   if (value === null) return null;
   if (kind === "boolean") return value ? 1 : 0;
   if (kind === "json") return toJson(value);
   return value;
 }
 
-function treeNodeFromRow(row: Row): TreeNodeRow {
-  const node: TreeNodeRow = {
+function historyNodeFromRow(row: Row): HistoryNodeRow {
+  const node: HistoryNodeRow = {
     tag: String(row.tag),
     epoch: Number(row.epoch),
-    snapshot: bytes(row.snapshot),
   };
   assign(node, "parentTag", optionalString(row.parent_tag));
   assign(node, "commitDigest", optionalString(row.commit_digest));
   assign(node, "senderLeafIndex", optionalNumber(row.sender_leaf_index));
-  assign(node, "commit", optionalBytes(row.commit_message));
-  assign(node, "ownCommitStamp", optionalJson(row.own_commit_stamp));
   return node;
+}
+
+function historyStateFromRow(row: Row): HistoryStateRow {
+  const state: HistoryStateRow = {
+    tag: String(row.tag),
+    snapshot: bytes(row.snapshot),
+  };
+  assign(state, "commit", optionalBytes(row.commit_message));
+  if (!isNull(row.own_committer))
+    state.ownCommitStamp = {
+      committer: String(row.own_committer),
+      priority: String(row.own_priority) as CommitPriority,
+      consumedProposalRefs: fromJson(row.own_consumed_refs),
+    };
+  return state;
+}
+
+function disbandCandidateFromRow(row: Row): DisbandCandidateRow {
+  return {
+    commitDigest: String(row.commit_digest),
+    actorPubkey: String(row.actor_pubkey),
+    sourceEpoch: Number(row.source_epoch),
+    parentTag: String(row.parent_tag),
+    childTag: String(row.child_tag),
+    commitMessage: bytes(row.commit_message),
+    resultingState: bytes(row.resulting_state),
+  };
+}
+
+function publicationFromRow(row: Row): PublicationRow {
+  const publication: PublicationRow = {
+    kind: String(row.kind) as PublicationRow["kind"],
+    envelope: fromJson(row.envelope),
+    pendingKind: String(row.pending_kind) as PublicationRow["pendingKind"],
+    parentState: bytes(row.parent_state),
+    newState: bytes(row.new_state),
+    commitMessage: bytes(row.commit_message),
+    relays: fromJson(row.relays),
+    acknowledged: Number(row.acknowledged) !== 0,
+  };
+  assign(publication, "ownCommitStamp", optionalJson(row.own_commit_stamp));
+  assign(publication, "terminalEvidence", optionalJson(row.terminal_evidence));
+  assign(publication, "welcome", optionalBytes(row.welcome));
+  assign(publication, "actorPubkey", optionalString(row.actor_pubkey));
+  assign(
+    publication,
+    "welcomeRecipients",
+    optionalJson(row.welcome_recipients),
+  );
+  assign(publication, "response", optionalJson(row.response));
+  return publication;
 }
 
 function effectFromRow(row: Row): EffectRow {
@@ -505,21 +579,45 @@ function groupReader(p: string, gid: string, execute: Execute): GroupReader {
       ]);
       return row ? groupRecordFromRow(row) : {};
     },
-    treeNodes: {
+    publication: async () => {
+      const row = await one(`SELECT * FROM ${p}publications WHERE gid = ?`, [
+        gid,
+      ]);
+      return row ? publicationFromRow(row) : undefined;
+    },
+    historyNodes: {
       all: async () =>
         (
           await execute(
-            `SELECT * FROM ${p}tree_nodes WHERE gid = ? ORDER BY tag`,
+            `SELECT * FROM ${p}history_nodes WHERE gid = ? ORDER BY tag`,
             [gid],
           )
-        ).map(treeNodeFromRow),
+        ).map(historyNodeFromRow),
       get: async (tag) => {
         const row = await one(
-          `SELECT * FROM ${p}tree_nodes WHERE gid = ? AND tag = ?`,
+          `SELECT * FROM ${p}history_nodes WHERE gid = ? AND tag = ?`,
           [gid, tag],
         );
-        return row ? treeNodeFromRow(row) : undefined;
+        return row ? historyNodeFromRow(row) : undefined;
       },
+    },
+    historyStates: {
+      get: async (tag) => {
+        const row = await one(
+          `SELECT * FROM ${p}history_states WHERE gid = ? AND tag = ?`,
+          [gid, tag],
+        );
+        return row ? historyStateFromRow(row) : undefined;
+      },
+    },
+    disbandCandidates: {
+      all: async () =>
+        (
+          await execute(
+            `SELECT * FROM ${p}disband_candidates WHERE gid = ? ORDER BY commit_digest`,
+            [gid],
+          )
+        ).map(disbandCandidateFromRow),
     },
     wrappers: {
       all: async () =>
@@ -711,11 +809,37 @@ function groupTransaction(
         [...params, gid],
       );
     },
-    treeNodes: {
-      ...reader.treeNodes,
+    setPublication: async (row) => {
+      if (!row) {
+        await execute(`DELETE FROM ${p}publications WHERE gid = ?`, [gid]);
+        return;
+      }
+      await execute(
+        `INSERT OR REPLACE INTO ${p}publications (gid, kind, envelope, pending_kind, parent_state, new_state, commit_message, own_commit_stamp, terminal_evidence, welcome, actor_pubkey, welcome_recipients, relays, acknowledged, response) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        [
+          gid,
+          row.kind,
+          toJson(row.envelope),
+          row.pendingKind,
+          row.parentState,
+          row.newState,
+          row.commitMessage,
+          optionalToJson(row.ownCommitStamp),
+          optionalToJson(row.terminalEvidence),
+          row.welcome ?? null,
+          row.actorPubkey ?? null,
+          optionalToJson(row.welcomeRecipients),
+          toJson(row.relays),
+          row.acknowledged ? 1 : 0,
+          optionalToJson(row.response),
+        ],
+      );
+    },
+    historyNodes: {
+      ...reader.historyNodes,
       put: async (row) => {
         await execute(
-          `INSERT OR REPLACE INTO ${p}tree_nodes (gid, tag, epoch, parent_tag, commit_digest, sender_leaf_index, snapshot, commit_message, own_commit_stamp) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          `INSERT OR REPLACE INTO ${p}history_nodes (gid, tag, epoch, parent_tag, commit_digest, sender_leaf_index) VALUES (?, ?, ?, ?, ?, ?)`,
           [
             gid,
             row.tag,
@@ -723,13 +847,52 @@ function groupTransaction(
             row.parentTag ?? null,
             row.commitDigest ?? null,
             row.senderLeafIndex ?? null,
-            row.snapshot,
-            row.commit ?? null,
-            row.ownCommitStamp ? toJson(row.ownCommitStamp) : null,
           ],
         );
       },
-      delete: (tag) => remove("tree_nodes", "tag", tag),
+      delete: (tag) => remove("history_nodes", "tag", tag),
+    },
+    historyStates: {
+      ...reader.historyStates,
+      put: async (row) => {
+        const stamp = row.ownCommitStamp;
+        await execute(
+          `INSERT OR REPLACE INTO ${p}history_states (gid, tag, snapshot, commit_message, own_committer, own_priority, own_consumed_refs) VALUES (?, ?, ?, ?, ?, ?, ?)`,
+          [
+            gid,
+            row.tag,
+            row.snapshot,
+            row.commit ?? null,
+            stamp?.committer ?? null,
+            stamp?.priority ?? null,
+            stamp ? toJson(stamp.consumedProposalRefs) : null,
+          ],
+        );
+      },
+      delete: (tag) => remove("history_states", "tag", tag),
+    },
+    disbandCandidates: {
+      ...reader.disbandCandidates,
+      put: async (row) => {
+        await execute(
+          `INSERT OR REPLACE INTO ${p}disband_candidates (gid, commit_digest, actor_pubkey, source_epoch, parent_tag, child_tag, commit_message, resulting_state) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+          [
+            gid,
+            row.commitDigest,
+            row.actorPubkey,
+            row.sourceEpoch,
+            row.parentTag,
+            row.childTag,
+            row.commitMessage,
+            row.resultingState,
+          ],
+        );
+      },
+      clear: async () => {
+        await execute(`DELETE FROM ${p}disband_candidates WHERE gid = ?`, [
+          gid,
+        ]);
+      },
     },
     wrappers: {
       ...reader.wrappers,
@@ -838,7 +1001,10 @@ function groupTransaction(
 
 class SQLiteGroupDatabase implements MarmotGroupDatabase {
   readonly group: GroupReader["group"];
-  readonly treeNodes: GroupReader["treeNodes"];
+  readonly publication: GroupReader["publication"];
+  readonly historyNodes: GroupReader["historyNodes"];
+  readonly historyStates: GroupReader["historyStates"];
+  readonly disbandCandidates: GroupReader["disbandCandidates"];
   readonly wrappers: GroupReader["wrappers"];
   readonly effects: GroupReader["effects"];
   readonly backfill: GroupReader["backfill"];
@@ -852,9 +1018,16 @@ class SQLiteGroupDatabase implements MarmotGroupDatabase {
     const read = <T>(fn: (reader: GroupReader) => Promise<T>) =>
       lane.run(false, (execute) => fn(groupReader(lane.prefix, gid, execute)));
     this.group = () => read((r) => r.group());
-    this.treeNodes = {
-      all: () => read((r) => r.treeNodes.all!()),
-      get: (tag) => read((r) => r.treeNodes.get(tag)),
+    this.publication = () => read((r) => r.publication());
+    this.historyNodes = {
+      all: () => read((r) => r.historyNodes.all()),
+      get: (tag) => read((r) => r.historyNodes.get(tag)),
+    };
+    this.historyStates = {
+      get: (tag) => read((r) => r.historyStates.get(tag)),
+    };
+    this.disbandCandidates = {
+      all: () => read((r) => r.disbandCandidates.all()),
     };
     this.wrappers = {
       all: () => read((r) => r.wrappers.all!()),

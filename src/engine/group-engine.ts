@@ -694,7 +694,6 @@ export class MarmotGroupEngine<TEnvelope> {
       });
       if (plan !== durablePlan || !this.#tree.isRetentionPublished(plan))
         throw new Error("Retention callback did not publish its checkpoint");
-      await this.#tree.resumeRetentionCleanup();
       return { kind: "committed", floorEpoch: plan.floorEpoch };
     } finally {
       if (this.#retentionLease === lease) this.#retentionLease = undefined;

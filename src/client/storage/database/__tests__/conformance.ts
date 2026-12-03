@@ -16,14 +16,17 @@ import { describe, expect, it } from "vitest";
 import { compareMessages } from "../query.js";
 import type {
   DeliveryRow,
+  DisbandCandidateRow,
   EffectRow,
+  GroupRecord,
+  HistoryNodeRow,
+  HistoryStateRow,
   InviteRow,
   KeyPackageRow,
   MarmotDatabase,
   MessageFilter,
   MessageRow,
-  PublicationRecord,
-  TreeNodeRow,
+  PublicationRow,
 } from "../types.js";
 
 const bytes = (...values: number[]) => Uint8Array.from(values);
@@ -75,8 +78,89 @@ function delivery(
   };
 }
 
-function treeNode(tag: string, extra: Partial<TreeNodeRow> = {}): TreeNodeRow {
-  return { tag, epoch: 1, snapshot: bytes(1, 2, 3), ...extra };
+function historyNode(
+  tag: string,
+  extra: Partial<HistoryNodeRow> = {},
+): HistoryNodeRow {
+  return { tag, epoch: 1, ...extra };
+}
+
+function historyState(
+  tag: string,
+  extra: Partial<HistoryStateRow> = {},
+): HistoryStateRow {
+  return { tag, snapshot: bytes(1, 2, 3), ...extra };
+}
+
+function candidate(
+  commitDigest: string,
+  extra: Partial<DisbandCandidateRow> = {},
+): DisbandCandidateRow {
+  return {
+    commitDigest,
+    actorPubkey: ALICE,
+    sourceEpoch: 2,
+    parentTag: "p",
+    childTag: `c-${commitDigest}`,
+    commitMessage: bytes(5),
+    resultingState: bytes(6),
+    ...extra,
+  };
+}
+
+/** A minimal publication: required fields only. */
+function publication(extra: Partial<PublicationRow> = {}): PublicationRow {
+  return {
+    kind: "selfUpdate",
+    envelope: event("e1"),
+    pendingKind: "selfUpdate",
+    parentState: bytes(1),
+    newState: bytes(2),
+    commitMessage: bytes(3),
+    relays: [],
+    acknowledged: false,
+    ...extra,
+  };
+}
+
+/** A publication with every optional field present. */
+function fullPublication(): PublicationRow {
+  return publication({
+    kind: "groupEvolution",
+    pendingKind: "commit",
+    ownCommitStamp: {
+      committer: ALICE,
+      priority: "ordinary",
+      consumedProposalRefs: ["aa", "bb"],
+    },
+    terminalEvidence: {
+      commitDigest: "dd",
+      actorPubkey: ALICE,
+      sourceEpoch: 4,
+      parentTag: "t4",
+      terminalOutcome: "disbanded",
+    },
+    welcome: bytes(4, 4),
+    actorPubkey: ALICE,
+    welcomeRecipients: [
+      {
+        pubkey: BOB,
+        keyPackageEventId: "kp",
+        keyPackageEvent: event("kp", 30443),
+      },
+    ],
+    relays: ["wss://relay.example", "wss://other.example"],
+    acknowledged: true,
+    response: {
+      "wss://relay.example": { from: "wss://relay.example", ok: true },
+      "wss://other.example": {
+        from: "wss://other.example",
+        ok: false,
+        message: "rate-limited",
+        uncertain: true,
+      },
+    },
+  });
 }
 
 function effect(digest: string, extra: Partial<EffectRow> = {}): EffectRow {
@@ -153,7 +237,8 @@ export function runDatabaseConformance(
       });
       await db.transaction(async (tx) => {
         for (const key of ["z", "a"]) {
-          await tx.treeNodes.put(treeNode(key));
+          await tx.historyNodes.put(historyNode(key));
+          await tx.disbandCandidates.put(candidate(key));
           await tx.wrappers.put({ id: key, epoch: 1, outcome: "stale" });
           await tx.effects.put(
             effect(key, { state: key === "a" ? "pending" : "observed" }),
@@ -164,8 +249,9 @@ export function runDatabaseConformance(
           // No evidence, nor a corresponding rumor row.
           await tx.deliveries.put(delivery(key, "missing"));
         }
+        expect(await tx.historyNodes.all()).toHaveLength(2);
+        expect(await tx.disbandCandidates.all()).toHaveLength(2);
         for (const table of [
-          tx.treeNodes,
           tx.wrappers,
           tx.effects,
           tx.backfill,
@@ -181,8 +267,14 @@ export function runDatabaseConformance(
         expect(database.groups.list).toBeTypeOf("function");
         expect(database.account.invites.all).toBeTypeOf("function");
       }
+      expect((await db.historyNodes.all()).map((row) => row.tag)).toEqual([
+        "a",
+        "z",
+      ]);
+      expect(
+        (await db.disbandCandidates.all()).map((row) => row.commitDigest),
+      ).toEqual(["a", "z"]);
       for (const [table, key] of [
-        [db.treeNodes, "tag"],
         [db.wrappers, "id"],
         [db.effects, "digest"],
         [db.backfill, "relay"],
@@ -201,10 +293,13 @@ export function runDatabaseConformance(
           (await database.account.invites.all()).map((row) => row.id),
         ).toEqual(["a", "m", "z"]);
       }
-      if (db.treeNodes.all) {
-        const rows = await db.treeNodes.all();
-        rows[0]!.snapshot[0] = 99;
-        expectBytes((await db.treeNodes.get("a"))!.snapshot, bytes(1, 2, 3));
+      {
+        const rows = await db.disbandCandidates.all();
+        rows[0]!.commitMessage[0] = 99;
+        expectBytes(
+          (await db.disbandCandidates.all())[0]!.commitMessage,
+          bytes(5),
+        );
       }
       if (db.messages.all) {
         const rows = await db.messages.all();
@@ -232,7 +327,8 @@ export function runDatabaseConformance(
       const db = await database.groups.open("inspection");
       for (const table of [
         database.account.invites,
-        db.treeNodes,
+        db.historyNodes,
+        db.disbandCandidates,
         db.wrappers,
         db.effects,
         db.backfill,
@@ -243,7 +339,8 @@ export function runDatabaseConformance(
       }
       await expect(
         db.transaction(async (tx) => {
-          await tx.treeNodes.put(treeNode("rolled-back"));
+          await tx.historyNodes.put(historyNode("rolled-back"));
+          await tx.disbandCandidates.put(candidate("rolled-back"));
           await tx.wrappers.put({
             id: "rolled-back",
             epoch: 0,
@@ -264,7 +361,8 @@ export function runDatabaseConformance(
       ).rejects.toThrow(Rollback);
       for (const table of [
         database.account.invites,
-        db.treeNodes,
+        db.historyNodes,
+        db.disbandCandidates,
         db.wrappers,
         db.effects,
         db.backfill,
@@ -325,75 +423,93 @@ export function runDatabaseConformance(
       expect(record.removed).toBe(true);
     });
 
-    it("round-trips nested records with bytes and events", async () => {
+    it("round-trips lifecycle records and the history root", async () => {
       const { groups } = await create();
       const db = await groups.open("aa");
-      const publication: PublicationRecord = {
-        kind: "groupEvolution",
-        envelope: event("e1"),
-        pending: {
-          kind: "commit",
-          parentState: bytes(1),
-          newState: bytes(2),
-          commitMessage: bytes(3),
-          ownCommitStamp: {
-            committer: ALICE,
-            priority: "ordinary",
-            consumedProposalRefs: ["aa", "bb"],
+      const record: GroupRecord = {
+        adoptionIds: ["ab".repeat(32), "cd".repeat(32)],
+        removed: true,
+        removal: {
+          version: 2,
+          removingCommitter: BOB,
+          removingPriority: "privileged",
+          removalDigest: "rd",
+          parentTag: "t3",
+          parentEpoch: 3,
+          groupId: "aa",
+          localIdentity: ALICE,
+          localLeaf: 1,
+          notificationState: "pending",
+          recoveryPending: {
+            removalDigest: "rd",
+            parentTag: "t3",
+            selectedTip: "t5",
           },
         },
-        welcome: bytes(4),
+        disbandRequest: {
+          status: "pending",
+          requestedAtMs: 10,
+          lastPreparedEpoch: null,
+        },
+        disbandConvergence: {
+          generation: 1,
+          baseEpoch: 2,
+          openedAtWallMs: 3,
+          deadlineWallMs: 4,
+          lastRelevantInputWallMs: 5,
+        },
+        disbandTombstone: {
+          selectedEpoch: 6,
+          commitDigest: "dd",
+          actorPubkey: BOB,
+          notificationState: "delivered",
+        },
+        historyRoot: "t0",
+      };
+      // An event-bearing publication alongside: events need no binary encoding.
+      const pending = publication({
         welcomeRecipients: [
           {
             pubkey: BOB,
             keyPackageEventId: "kp",
-            keyPackageEvent: event("kp", 30443),
+            keyPackageEvent: event("kp", 30443, { tags: [["d", "slot"]] }),
           },
         ],
-        relays: ["wss://relay.example"],
-        acknowledged: false,
-        response: { "wss://relay.example": { from: "r", ok: true } },
-      };
+      });
+      await db.transaction(async (tx) => {
+        await tx.updateGroup({ ...record, state: bytes(1) });
+        await tx.setPublication(pending);
+      });
+      expect(await db.group()).toEqual({ ...record, state: bytes(1) });
+      expect(await db.publication()).toEqual(pending);
+
       await db.transaction((tx) =>
         tx.updateGroup({
-          publication,
-          checkpoint: {
-            rootTag: "t0",
-            members: ["t0", "t1"],
-            garbage: [],
-            receivers: { t0: null, t1: [1, 2] },
-            projections: { t1: bytes(7, 8) },
+          historyRoot: "t1",
+          removal: null,
+          disbandRequest: {
+            status: "failed",
+            reason: "NoLongerAdmin",
+            requestedAtMs: 10,
+            lastPreparedEpoch: null,
           },
-          disbandConvergence: {
-            generation: 1,
-            baseEpoch: 2,
-            openedAtWallMs: 3,
-            deadlineWallMs: 4,
-            lastRelevantInputWallMs: 5,
-            candidates: [
-              {
-                commitDigest: "d",
-                actorPubkey: ALICE,
-                sourceEpoch: 2,
-                parentTag: "p",
-                childTag: "c",
-                commitMessage: bytes(5),
-                resultingState: bytes(6),
-              },
-            ],
-          },
+          disbandConvergence: null,
         }),
       );
-      const record = await db.group();
-      expect(record.publication).toEqual(publication);
-      expectBytes(record.publication!.pending.newState, bytes(2));
-      expectBytes(record.publication!.welcome, bytes(4));
-      expectBytes(record.checkpoint!.projections.t1, bytes(7, 8));
-      expect(record.checkpoint!.receivers).toEqual({ t0: null, t1: [1, 2] });
-      expectBytes(
-        record.disbandConvergence!.candidates[0]!.resultingState,
-        bytes(6),
-      );
+      const updated = await db.group();
+      expect(updated.historyRoot).toBe("t1");
+      expect(updated.removal).toBeUndefined();
+      expect(updated.disbandConvergence).toBeUndefined();
+      expect(updated.disbandRequest).toEqual({
+        status: "failed",
+        reason: "NoLongerAdmin",
+        requestedAtMs: 10,
+        lastPreparedEpoch: null,
+      });
+      expect(updated.disbandTombstone).toEqual(record.disbandTombstone);
+      expect(updated.adoptionIds).toEqual(record.adoptionIds);
+      await db.transaction((tx) => tx.updateGroup({ historyRoot: null }));
+      expect((await db.group()).historyRoot).toBeUndefined();
     });
 
     it("rolls back the group record and every table when the callback throws", async () => {
@@ -402,8 +518,15 @@ export function runDatabaseConformance(
       await db.transaction((tx) => tx.updateGroup({ state: bytes(1) }));
       await expect(
         db.transaction(async (tx) => {
-          await tx.updateGroup({ state: bytes(9), removed: true });
-          await tx.treeNodes.put(treeNode("t1"));
+          await tx.updateGroup({
+            state: bytes(9),
+            removed: true,
+            historyRoot: "t1",
+          });
+          await tx.setPublication(publication());
+          await tx.historyNodes.put(historyNode("t1"));
+          await tx.historyStates.put(historyState("t1"));
+          await tx.disbandCandidates.put(candidate("c1"));
           await tx.wrappers.put({ id: "w1", epoch: 1, outcome: "accepted" });
           await tx.effects.put(effect("d1"));
           await tx.backfill.put({ relay: "wss://r", cursor: 5 });
@@ -415,7 +538,11 @@ export function runDatabaseConformance(
       const record = await db.group();
       expectBytes(record.state, bytes(1));
       expect(record.removed).toBeUndefined();
-      expect(await db.treeNodes.get("t1")).toBeUndefined();
+      expect(record.historyRoot).toBeUndefined();
+      expect(await db.publication()).toBeUndefined();
+      expect(await db.historyNodes.get("t1")).toBeUndefined();
+      expect(await db.historyStates.get("t1")).toBeUndefined();
+      expect(await db.disbandCandidates.all()).toEqual([]);
       expect(await db.wrappers.get("w1")).toBeUndefined();
       expect(await db.effects.get("d1")).toBeUndefined();
       expect(await db.backfill.get("wss://r")).toBeUndefined();
@@ -462,19 +589,34 @@ export function runDatabaseConformance(
       const a = await groups.open("aa");
       const b = await groups.open("bb");
       await a.transaction(async (tx) => {
-        await tx.updateGroup({ state: bytes(1) });
+        await tx.updateGroup({ state: bytes(1), historyRoot: "t0" });
         await tx.messages.put(message("m1", 1));
+        await tx.setPublication(publication());
+        await tx.historyNodes.put(historyNode("t0"));
+        await tx.historyStates.put(historyState("t0"));
+        await tx.disbandCandidates.put(candidate("c1"));
       });
-      await b.transaction((tx) => tx.updateGroup({ state: bytes(2) }));
+      await b.transaction(async (tx) => {
+        await tx.updateGroup({ state: bytes(2) });
+        await tx.historyNodes.put(historyNode("b0"));
+      });
       expectBytes((await a.group()).state, bytes(1));
       expect(await b.messages.get("m1")).toBeUndefined();
+      expect(await b.publication()).toBeUndefined();
+      expect(await b.historyNodes.get("t0")).toBeUndefined();
+      expect(await b.disbandCandidates.all()).toEqual([]);
       await a.close();
       await groups.drop("aa");
       await groups.drop("missing");
       const reopened = await groups.open("aa");
       expect(await reopened.group()).toEqual({});
       expect(await reopened.messages.get("m1")).toBeUndefined();
+      expect(await reopened.publication()).toBeUndefined();
+      expect(await reopened.historyNodes.all()).toEqual([]);
+      expect(await reopened.historyStates.get("t0")).toBeUndefined();
+      expect(await reopened.disbandCandidates.all()).toEqual([]);
       expectBytes((await b.group()).state, bytes(2));
+      expect(await b.historyNodes.all()).toEqual([historyNode("b0")]);
     });
 
     if (reopen)
@@ -482,7 +624,11 @@ export function runDatabaseConformance(
         const database = await create();
         const db = await database.groups.open("aa");
         await db.transaction(async (tx) => {
-          await tx.updateGroup({ state: bytes(1) });
+          await tx.updateGroup({ state: bytes(1), historyRoot: "t0" });
+          await tx.setPublication(fullPublication());
+          await tx.historyNodes.put(historyNode("t0"));
+          await tx.historyStates.put(historyState("t0", { commit: bytes(7) }));
+          await tx.disbandCandidates.put(candidate("c1"));
           await tx.messages.put(message("m1", 1, { tags: [["e", "x"]] }));
           await tx.deliveries.put(
             delivery("d1", "m1", {
@@ -499,6 +645,13 @@ export function runDatabaseConformance(
         const restored = await reopen(database);
         const again = await restored.groups.open("aa");
         expectBytes((await again.group()).state, bytes(1));
+        expect((await again.group()).historyRoot).toBe("t0");
+        expect(await again.publication()).toEqual(fullPublication());
+        expect(await again.historyNodes.all()).toEqual([historyNode("t0")]);
+        expect(await again.historyStates.get("t0")).toEqual(
+          historyState("t0", { commit: bytes(7) }),
+        );
+        expect(await again.disbandCandidates.all()).toEqual([candidate("c1")]);
         expect(
           (await again.messages.query({ "#e": ["x"] })).map((r) => r.id),
         ).toEqual(["m1"]);
@@ -509,37 +662,208 @@ export function runDatabaseConformance(
   });
 
   describe(`${name}: group tables`, () => {
-    it("stores tree nodes with snapshot and commit bytes", async () => {
+    it("stores history nodes with optional fields absent or present", async () => {
       const { groups } = await create();
       const db = await groups.open("aa");
-      const full = treeNode("t1", {
+      const root = historyNode("t0", { epoch: 3 });
+      const child = historyNode("t1", {
         epoch: 4,
         parentTag: "t0",
         commitDigest: "dd",
-        senderLeafIndex: 2,
+        senderLeafIndex: 0,
+      });
+      const sibling = historyNode("t2", {
+        epoch: 4,
+        parentTag: "t0",
+        commitDigest: "ee",
+      });
+      await db.transaction(async (tx) => {
+        await tx.historyNodes.put(sibling);
+        await tx.historyNodes.put(child);
+        await tx.historyNodes.put(root);
+      });
+      expect(await db.historyNodes.get("t1")).toEqual(child);
+      const readRoot = await db.historyNodes.get("t0");
+      expect(readRoot).toEqual(root);
+      expect(Object.keys(readRoot!).sort()).toEqual(["epoch", "tag"]);
+      expect(Object.keys((await db.historyNodes.get("t2"))!)).not.toContain(
+        "senderLeafIndex",
+      );
+      expect(await db.historyNodes.all()).toEqual([root, child, sibling]);
+      expect(await db.historyNodes.get("missing")).toBeUndefined();
+      await db.transaction(async (tx) => {
+        await tx.historyNodes.put({ ...child, senderLeafIndex: 7 });
+        await tx.historyNodes.delete("t0");
+        await tx.historyNodes.delete("missing");
+      });
+      expect(await db.historyNodes.get("t0")).toBeUndefined();
+      expect((await db.historyNodes.all()).map((row) => row.tag)).toEqual([
+        "t1",
+        "t2",
+      ]);
+      expect((await db.historyNodes.get("t1"))!.senderLeafIndex).toBe(7);
+    });
+
+    it("stores history states with commit bytes and own-commit stamps", async () => {
+      const { groups } = await create();
+      const db = await groups.open("aa");
+      const root = historyState("t0", { snapshot: bytes(1) });
+      const own = historyState("t1", {
         snapshot: bytes(9, 8, 7),
         commit: bytes(6, 5),
         ownCommitStamp: {
           committer: ALICE,
           priority: "privileged",
+          consumedProposalRefs: ["r1", "r2"],
+        },
+      });
+      const foreign = historyState("t2", {
+        snapshot: bytes(4),
+        commit: bytes(3),
+      });
+      const emptyRefs = historyState("t3", {
+        commit: bytes(2),
+        ownCommitStamp: {
+          committer: BOB,
+          priority: "ordinary",
           consumedProposalRefs: [],
         },
       });
       await db.transaction(async (tx) => {
-        await tx.treeNodes.put(treeNode("t0", { epoch: 3 }));
-        await tx.treeNodes.put(full);
+        for (const row of [root, own, foreign, emptyRefs])
+          await tx.historyStates.put(row);
       });
-      const read = await db.treeNodes.get("t1");
-      expect(read).toEqual(full);
+      const read = await db.historyStates.get("t1");
+      expect(read).toEqual(own);
       expectBytes(read!.snapshot, bytes(9, 8, 7));
       expectBytes(read!.commit, bytes(6, 5));
-      const root = await db.treeNodes.get("t0");
-      expect(root).toEqual(treeNode("t0", { epoch: 3 }));
-      expect(root!.parentTag).toBeUndefined();
-      expect(root!.commit).toBeUndefined();
-      await db.transaction((tx) => tx.treeNodes.delete("t0"));
-      expect(await db.treeNodes.get("t0")).toBeUndefined();
-      expect(await db.treeNodes.get("missing")).toBeUndefined();
+      const readRoot = await db.historyStates.get("t0");
+      expect(readRoot).toEqual(root);
+      expect(Object.keys(readRoot!).sort()).toEqual(["snapshot", "tag"]);
+      expect(await db.historyStates.get("t2")).toEqual(foreign);
+      expect(Object.keys((await db.historyStates.get("t2"))!).sort()).toEqual([
+        "commit",
+        "snapshot",
+        "tag",
+      ]);
+      expect(await db.historyStates.get("t3")).toEqual(emptyRefs);
+      expect(await db.historyStates.get("missing")).toBeUndefined();
+
+      // Bytes are copies in both directions.
+      read!.snapshot[0] = 0;
+      own.commit![0] = 0;
+      expectBytes((await db.historyStates.get("t1"))!.snapshot, bytes(9, 8, 7));
+      expectBytes((await db.historyStates.get("t1"))!.commit, bytes(6, 5));
+
+      // Replacing a state can drop its stamp.
+      await db.transaction(async (tx) => {
+        await tx.historyStates.put(historyState("t1", { commit: bytes(6) }));
+        await tx.historyStates.delete("t0");
+      });
+      expect(await db.historyStates.get("t1")).toEqual(
+        historyState("t1", { commit: bytes(6) }),
+      );
+      expect(await db.historyStates.get("t0")).toBeUndefined();
+    });
+
+    it("stores disband candidates in digest order and clears them", async () => {
+      const { groups } = await create();
+      const db = await groups.open("aa");
+      expect(await db.disbandCandidates.all()).toEqual([]);
+      const first = candidate("d1", {
+        commitMessage: bytes(1, 2),
+        resultingState: bytes(3, 4),
+      });
+      await db.transaction(async (tx) => {
+        await tx.disbandCandidates.put(candidate("d3"));
+        await tx.disbandCandidates.put(first);
+        await tx.disbandCandidates.put(candidate("d2", { sourceEpoch: 9 }));
+      });
+      const rows = await db.disbandCandidates.all();
+      expect(rows.map((row) => row.commitDigest)).toEqual(["d1", "d2", "d3"]);
+      expect(rows[0]).toEqual(first);
+      expectBytes(rows[0]!.commitMessage, bytes(1, 2));
+      expectBytes(rows[0]!.resultingState, bytes(3, 4));
+      expect(rows[1]!.sourceEpoch).toBe(9);
+
+      // Replacing by digest.
+      await db.transaction((tx) =>
+        tx.disbandCandidates.put(candidate("d2", { childTag: "other" })),
+      );
+      expect((await db.disbandCandidates.all())[1]).toEqual(
+        candidate("d2", { childTag: "other" }),
+      );
+
+      // A rolled-back clear keeps every candidate.
+      await expect(
+        db.transaction(async (tx) => {
+          await tx.disbandCandidates.clear();
+          expect(await tx.disbandCandidates.all()).toEqual([]);
+          throw new Rollback();
+        }),
+      ).rejects.toBeInstanceOf(Rollback);
+      expect(await db.disbandCandidates.all()).toHaveLength(3);
+
+      await db.transaction(async (tx) => {
+        await tx.disbandCandidates.clear();
+        await tx.disbandCandidates.put(candidate("d9"));
+      });
+      expect(await db.disbandCandidates.all()).toEqual([candidate("d9")]);
+      await db.transaction((tx) => tx.disbandCandidates.clear());
+      expect(await db.disbandCandidates.all()).toEqual([]);
+    });
+
+    it("stores, replaces and deletes the pending publication", async () => {
+      const { groups } = await create();
+      const db = await groups.open("aa");
+      expect(await db.publication()).toBeUndefined();
+      const full = fullPublication();
+      await db.transaction((tx) => tx.setPublication(full));
+      const read = await db.publication();
+      expect(read).toEqual(fullPublication());
+      expectBytes(read!.parentState, bytes(1));
+      expectBytes(read!.newState, bytes(2));
+      expectBytes(read!.commitMessage, bytes(3));
+      expectBytes(read!.welcome, bytes(4, 4));
+
+      // Bytes are copies in both directions.
+      full.newState[0] = 99;
+      read!.welcome![0] = 99;
+      expect(await db.publication()).toEqual(fullPublication());
+
+      // Replacing with a minimal row drops every optional field.
+      await db.transaction(async (tx) => {
+        await tx.setPublication(publication());
+        expect(await tx.publication()).toEqual(publication());
+      });
+      const minimal = await db.publication();
+      expect(minimal).toEqual(publication());
+      expect(Object.keys(minimal!).sort()).toEqual(
+        Object.keys(publication()).sort(),
+      );
+
+      // Rolled-back writes and deletes leave the committed row.
+      await expect(
+        db.transaction(async (tx) => {
+          await tx.setPublication(fullPublication());
+          throw new Rollback();
+        }),
+      ).rejects.toBeInstanceOf(Rollback);
+      await expect(
+        db.transaction(async (tx) => {
+          await tx.setPublication(null);
+          expect(await tx.publication()).toBeUndefined();
+          throw new Rollback();
+        }),
+      ).rejects.toBeInstanceOf(Rollback);
+      expect(await db.publication()).toEqual(publication());
+
+      await db.transaction((tx) => tx.setPublication(null));
+      expect(await db.publication()).toBeUndefined();
+      await db.transaction((tx) => tx.setPublication(null));
+      expect(await db.publication()).toBeUndefined();
+      // The group record is independent of the publication.
+      expect(await db.group()).toEqual({});
     });
 
     it("stores wrapper outcomes and deletes below an epoch floor", async () => {

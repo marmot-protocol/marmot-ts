@@ -38,17 +38,22 @@ export async function applyTreeWrite(
   tx: GroupTransaction,
   write: HistoryTreeWrite,
 ): Promise<void> {
-  for (const tag of write.deletes) await tx.treeNodes.delete(tag);
-  for (const node of write.puts.values()) await tx.treeNodes.put(node);
-  if (write.checkpoint !== undefined)
-    await tx.updateGroup({ checkpoint: write.checkpoint });
+  for (const tag of write.deletes) {
+    await tx.historyNodes.delete(tag);
+    await tx.historyStates.delete(tag);
+  }
+  for (const row of write.nodes.values()) await tx.historyNodes.put(row);
+  for (const row of write.states.values()) await tx.historyStates.put(row);
+  if (write.root !== undefined)
+    await tx.updateGroup({ historyRoot: write.root });
 }
 
 /** The {@link HistoryTreeStore} of one group database. */
 export function groupTreeStore(db: MarmotGroupDatabase): HistoryTreeStore {
   return {
-    checkpoint: async () => (await db.group()).checkpoint,
-    node: (tag) => db.treeNodes.get(tag),
+    root: async () => (await db.group()).historyRoot,
+    nodes: () => db.historyNodes.all(),
+    state: (tag) => db.historyStates.get(tag),
     commit: (write) => db.transaction((tx) => applyTreeWrite(tx, write)),
   };
 }
@@ -87,11 +92,10 @@ export class GroupBatch {
 
   /** Stages a history-tree write. */
   tree(write: HistoryTreeWrite): void {
-    if (write.checkpoint !== undefined)
-      this.updateGroup({ checkpoint: write.checkpoint });
-    if (write.puts.size || write.deletes.size)
+    if (write.root !== undefined) this.updateGroup({ historyRoot: write.root });
+    if (write.nodes.size || write.states.size || write.deletes.size)
       this.#steps.push((tx) =>
-        applyTreeWrite(tx, { ...write, checkpoint: undefined }),
+        applyTreeWrite(tx, { ...write, root: undefined }),
       );
   }
 

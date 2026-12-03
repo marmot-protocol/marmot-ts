@@ -83,7 +83,10 @@ export function observableMessages(
   };
   notifications.database = {
     group: () => database.group(),
-    treeNodes: database.treeNodes,
+    publication: () => database.publication(),
+    historyNodes: database.historyNodes,
+    historyStates: database.historyStates,
+    disbandCandidates: database.disbandCandidates,
     wrappers: database.wrappers,
     effects: database.effects,
     backfill: database.backfill,

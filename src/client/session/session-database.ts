@@ -26,7 +26,10 @@ export class SessionDatabase {
       });
     this.database = {
       group: () => this.#target.group(),
-      treeNodes: table("treeNodes"),
+      publication: () => this.#target.publication(),
+      historyNodes: table("historyNodes"),
+      historyStates: table("historyStates"),
+      disbandCandidates: table("disbandCandidates"),
       wrappers: table("wrappers"),
       effects: table("effects"),
       backfill: table("backfill"),

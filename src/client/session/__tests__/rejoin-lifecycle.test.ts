@@ -114,12 +114,13 @@ describe("rejoin lifetime races", () => {
     const oldTag = bytesToHex(group.state.confirmationTag);
     oldTree.updateSnapshot(oldTag, group.state);
     await group.rejoinFromWelcome(fresh);
-    const checkpoint = (await database.group()).checkpoint;
+    const root = (await database.group()).historyRoot;
     // Direct tree persistence must use the retired owner's capability, not the
     // raw store originally used by the registry loader.
     await expect(oldTree.flush()).rejects.toThrow(/replacement/);
-    expect((await database.group()).checkpoint).toEqual(checkpoint);
-    expect(await database.treeNodes.get(oldTag)).toBeUndefined();
+    expect((await database.group()).historyRoot).toEqual(root);
+    expect(await database.historyNodes.get(oldTag)).toBeUndefined();
+    expect(await database.historyStates.get(oldTag)).toBeUndefined();
   });
 
   it("finishes destruction when adoption aborts while its callback is paused", async () => {

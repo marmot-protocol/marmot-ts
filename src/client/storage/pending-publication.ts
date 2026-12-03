@@ -13,11 +13,7 @@ import {
   serializeClientState,
 } from "../../core/client-state.js";
 import { defaultVerifyEvent, safeVerifyEvent } from "../verify.js";
-import type { GroupRecordStore } from "./database/group-batch.js";
-import type {
-  OwnCommitStampRecord,
-  PublicationRecord,
-} from "./database/types.js";
+import type { OwnCommitStampRecord, PublicationRow } from "./database/types.js";
 import type { PublishResponse } from "../nostr-interface.js";
 import type { GroupPublishWork } from "../session/group-effects.js";
 import type { PendingState } from "../../engine/types.js";
@@ -71,30 +67,35 @@ function stampFromRecord(
   };
 }
 
+/** Access to a group database's pending publication row. */
+export interface PublicationRowStore {
+  get(): Promise<PublicationRow | undefined>;
+  /** Replaces (`null` deletes) the row in one transaction. */
+  set(row: PublicationRow | null): Promise<void>;
+}
+
 /**
- * The pending commit publication, kept in the group record's `publication`
- * field. Local storage is trusted to the same extent as the canonical MLS
+ * The pending commit publication, kept in the group database's publication
+ * row. Local storage is trusted to the same extent as the canonical MLS
  * state store.
  */
 export class PendingPublicationStore {
-  constructor(readonly store: GroupRecordStore) {}
+  constructor(readonly store: PublicationRowStore) {}
 
   async read(): Promise<PendingPublication | undefined> {
-    const value = (await this.store.get()).publication;
+    const value = await this.store.get();
     if (!value) return undefined;
     if (
-      !value ||
       typeof value !== "object" ||
       !["groupEvolution", "selfUpdate"].includes(value.kind) ||
-      !value.pending ||
-      !["commit", "selfUpdate"].includes(value.pending.kind) ||
+      !["commit", "selfUpdate"].includes(value.pendingKind) ||
       !Array.isArray(value.relays) ||
       !value.relays.length ||
       !value.relays.every((r: unknown) => typeof r === "string") ||
       typeof value.acknowledged !== "boolean"
     )
       invalid();
-    const stored = value.pending;
+    const stored = value;
     if (
       !(stored.parentState instanceof Uint8Array) ||
       !(stored.newState instanceof Uint8Array) ||
@@ -121,7 +122,7 @@ export class PendingPublicationStore {
     )
       throw new Error("Invalid pending publication bytes");
     const pending: PendingState = {
-      kind: stored.kind,
+      kind: stored.pendingKind,
       newState: deserializeClientState(stored.newState),
       parentState: deserializeClientState(stored.parentState),
       commitMessage: message,
@@ -185,27 +186,25 @@ export class PendingPublicationStore {
     if (pending.kind === "proposal")
       throw new Error("Invalid pending commit kind");
     const evidence = pending.terminalEvidence;
-    const publication: PublicationRecord = {
+    const publication: PublicationRow = {
       kind: work.kind,
       envelope: work.envelope,
-      pending: {
-        kind: pending.kind,
-        parentState: serializeClientState(pending.parentState),
-        newState: serializeClientState(pending.newState),
-        commitMessage: encode(mlsMessageEncoder, pending.commitMessage),
-        ...(pending.ownCommitStamp && {
-          ownCommitStamp: stampToRecord(pending.ownCommitStamp),
-        }),
-        ...(evidence && {
-          terminalEvidence: {
-            commitDigest: bytesToHex(evidence.commitDigest),
-            actorPubkey: evidence.actorPubkey,
-            sourceEpoch: evidence.sourceEpoch,
-            parentTag: evidence.parentTag,
-            terminalOutcome: evidence.terminalOutcome,
-          },
-        }),
-      },
+      pendingKind: pending.kind,
+      parentState: serializeClientState(pending.parentState),
+      newState: serializeClientState(pending.newState),
+      commitMessage: encode(mlsMessageEncoder, pending.commitMessage),
+      ...(pending.ownCommitStamp && {
+        ownCommitStamp: stampToRecord(pending.ownCommitStamp),
+      }),
+      ...(evidence && {
+        terminalEvidence: {
+          commitDigest: bytesToHex(evidence.commitDigest),
+          actorPubkey: evidence.actorPubkey,
+          sourceEpoch: evidence.sourceEpoch,
+          parentTag: evidence.parentTag,
+          terminalOutcome: evidence.terminalOutcome,
+        },
+      }),
       relays: [...record.relays],
       acknowledged: record.acknowledged,
       ...(record.response && { response: { ...record.response } }),
@@ -223,10 +222,10 @@ export class PendingPublicationStore {
           }),
         );
     }
-    await this.store.update({ publication });
+    await this.store.set(publication);
   }
 
   async clear(): Promise<void> {
-    await this.store.update({ publication: null });
+    await this.store.set(null);
   }
 }

@@ -286,17 +286,17 @@ export class GroupRegistry extends EventEmitter<GroupRegistryEvents> {
     state: ClientState,
     canonical: boolean,
   ): Promise<GroupHistoryTree | undefined> {
-    // The checkpoint commits atomically with the nodes it names. A group with
-    // no persisted history has neither; a persisted tip node without its
-    // checkpoint means required history was lost. A terminal (disbanded)
-    // group may have purged its tree.
+    // The root tag commits atomically with the nodes under it. A group with
+    // no persisted history has neither; a persisted tip node without a root
+    // means required history was lost. A terminal (disbanded) group may have
+    // purged its tree.
     const store = groupTreeStore(database);
-    if (!(await store.checkpoint())) {
+    if ((await store.root()) === undefined) {
       if (
         canonical &&
-        (await database.treeNodes.get(bytesToHex(state.confirmationTag)))
+        (await database.historyNodes.get(bytesToHex(state.confirmationTag)))
       )
-        throw new Error("GroupHistoryTree: required checkpoint missing");
+        throw new Error("GroupHistoryTree: required history root missing");
       return undefined;
     }
     let tree: GroupHistoryTree | undefined;
@@ -308,23 +308,18 @@ export class GroupRegistry extends EventEmitter<GroupRegistryEvents> {
         { cause: error },
       );
     }
-    if (!tree) throw new Error("GroupHistoryTree: checkpoint disappeared");
+    if (!tree) throw new Error("GroupHistoryTree: history root disappeared");
     const tipTag = bytesToHex(state.confirmationTag);
     if (!tree.hasNode(tipTag)) {
-      throw new Error(
-        "GroupHistoryTree: canonical tip missing from checkpoint",
-      );
+      throw new Error("GroupHistoryTree: canonical tip missing from history");
     }
     if (
       bytesToHex(state.groupContext.groupId) !== idHex ||
       tree.epochOf(tipTag) !== Number(state.groupContext.epoch)
     )
       throw new Error(
-        "GroupHistoryTree: canonical state disagrees with checkpoint",
+        "GroupHistoryTree: canonical state disagrees with history",
       );
-    // Complete exact-key materialization, deletion and acknowledgement before
-    // build/hydration can trigger callbacks or accept any public group work.
-    await tree.resumeRetentionCleanup();
     return tree;
   }
 

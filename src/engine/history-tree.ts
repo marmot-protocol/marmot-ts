@@ -18,8 +18,8 @@ import {
   emptyTreeWrite,
   type HistoryTreeStore,
   type HistoryTreeWrite,
-  type PersistedTreeCheckpoint,
-  type PersistedTreeNode,
+  type PersistedHistoryNode,
+  type PersistedHistoryState,
 } from "./history-tree-store.js";
 import {
   decodeOwnCommitRecord,
@@ -57,44 +57,24 @@ function retentionPlanIdentity(plan: HistoryRetentionPlan): string {
   );
 }
 
-/**
- * The retained membership checkpoint. `projections` is atomic authority for
- * rewritten snapshots until their node records are durable.
- */
-type TreeCheckpoint = PersistedTreeCheckpoint;
-
 /** Default number of heavy snapshots kept rehydrated in memory at once. */
 const DEFAULT_SNAPSHOT_CACHE = 128;
 
-/** One persisted node in memory form: light edge plus heavy material. */
-interface NodeRecord {
-  epoch: number;
-  parentTag?: string;
-  edge?: HistoryEdge;
-  snapshot: Uint8Array;
-  /** Commit wire bytes, or an own-commit record carrying its stamp. */
-  commit?: Uint8Array;
-}
+const isTag = (tag: unknown): tag is string =>
+  typeof tag === "string" && /^(?:[0-9a-f]{2})+$/.test(tag);
 
-/** Converts an in-memory node to its persisted record. */
-function toPersistedNode(
+/** Converts a node's MLS material to its persisted state row. */
+function toPersistedState(
   tag: string,
-  node: { epoch: number; parentTag?: string; edge?: HistoryEdge },
   snapshot: Uint8Array,
   commit: Uint8Array | undefined,
-): PersistedTreeNode {
-  const record: PersistedTreeNode = { tag, epoch: node.epoch, snapshot };
-  if (node.parentTag) record.parentTag = node.parentTag;
-  if (node.edge) {
-    record.commitDigest = bytesToHex(node.edge.commitDigest);
-    if (node.edge.senderLeafIndex !== undefined)
-      record.senderLeafIndex = node.edge.senderLeafIndex;
-  }
+): PersistedHistoryState {
+  const row: PersistedHistoryState = { tag, snapshot };
   if (commit) {
     const decoded = decodeOwnCommitRecord(commit);
-    record.commit = decoded.wireBytes;
+    row.commit = decoded.wireBytes;
     if (decoded.kind === "stamped")
-      record.ownCommitStamp = {
+      row.ownCommitStamp = {
         committer: decoded.stamp.committer,
         priority: decoded.stamp.priority,
         consumedProposalRefs: decoded.stamp.consumedProposalRefs
@@ -102,39 +82,24 @@ function toPersistedNode(
           .sort(),
       };
   }
-  return record;
+  return row;
 }
 
-/** Converts a persisted record to its in-memory node form. */
-function fromPersistedNode(record: PersistedTreeNode): NodeRecord {
-  if (!Number.isSafeInteger(record.epoch) || record.epoch < 0)
-    throw new Error("GroupHistoryTree: invalid epoch");
-  const edge: HistoryEdge | undefined =
-    record.parentTag && record.commitDigest !== undefined
-      ? {
-          commitDigest: hexToBytes(record.commitDigest),
-          senderLeafIndex: record.senderLeafIndex,
-        }
-      : undefined;
+/** Converts a persisted state row to in-memory heavy material. */
+function fromPersistedState(row: PersistedHistoryState): HeavyEntry {
   const commit =
-    record.commit && record.ownCommitStamp
+    row.commit && row.ownCommitStamp
       ? encodeOwnCommitRecord({
-          wireBytes: record.commit,
+          wireBytes: row.commit,
           stamp: {
-            committer: record.ownCommitStamp.committer,
-            priority: record.ownCommitStamp.priority,
+            committer: row.ownCommitStamp.committer,
+            priority: row.ownCommitStamp.priority,
             consumedProposalRefs:
-              record.ownCommitStamp.consumedProposalRefs.map(hexToBytes),
+              row.ownCommitStamp.consumedProposalRefs.map(hexToBytes),
           },
         })
-      : record.commit;
-  return {
-    epoch: record.epoch,
-    parentTag: record.parentTag,
-    edge,
-    snapshot: record.snapshot,
-    commit,
-  };
+      : row.commit;
+  return { snapshot: row.snapshot, commit };
 }
 
 /**
@@ -212,7 +177,7 @@ interface HeavyEntry {
  * The retained group history tree (Marmot v2 full-fork history). Holds every
  * retained group state — the canonical branch and eligible forks — as a tree
  * of {@link ClientState} snapshots linked by commit edges. Settled retention
- * publishes authoritative membership before removing obsolete physical keys.
+ * rewrites retained snapshots and deletes pruned nodes in one commit.
  *
  * The **light index** (per-node epoch/parent/edge metadata) is always resident.
  * **Heavy material** (serialized snapshots + commit bytes) is kept in a bounded
@@ -241,7 +206,8 @@ export class GroupHistoryTree {
         identity: string;
       }
     | undefined;
-  #checkpoint: TreeCheckpoint | undefined;
+  /** The retained root's pruned parent tag, kept on its persisted row. */
+  #rootParent: string | undefined;
   #retentionActive = false;
   #flushing: Promise<void> | undefined;
   /** Max heavy entries kept resident (excluding pinned dirty entries). */
@@ -426,11 +392,6 @@ export class GroupHistoryTree {
       return cached.snapshot;
     }
     if (!this.#store || !this.#gid) return undefined;
-    const projection = this.#checkpoint?.projections[tag];
-    if (projection !== undefined) {
-      this.#putHeavy(tag, { snapshot: projection });
-      return projection;
-    }
     const record = await this.#readNode(tag);
     if (!record) return undefined;
     this.#putHeavy(tag, { snapshot: record.snapshot });
@@ -645,10 +606,9 @@ export class GroupHistoryTree {
   }
 
   /**
-   * Persists all unflushed nodes incrementally: each dirty node's light edge
-   * record, snapshot, and commit bytes are written under its own keys, plus the
-   * meta (root) record. Append-only — already-persisted nodes are untouched, so
-   * a save costs O(new nodes), not O(tree). Requires a bound store.
+   * Persists unflushed nodes: a node row and a state row for each, plus the
+   * root tag when it changed. Already-persisted nodes are untouched, so a save
+   * costs O(new nodes), not O(tree). Requires a bound store.
    */
   async flush(): Promise<void> {
     this.#assertMutable();
@@ -681,17 +641,57 @@ export class GroupHistoryTree {
     return this.#stageFlush();
   }
 
-  /** Reads and decodes a persisted node record. */
-  async #readNode(tag: string): Promise<NodeRecord | undefined> {
-    if (!this.#store) return undefined;
-    const record = await this.#store.node(tag);
-    return record ? fromPersistedNode(record) : undefined;
+  /**
+   * Reads a node's persisted MLS material and checks that it belongs to the
+   * node: the snapshot's confirmation tag, epoch and group, and the commit's
+   * digest.
+   */
+  async #readNode(tag: string): Promise<HeavyEntry | undefined> {
+    const node = this.#nodes.get(tag);
+    if (!this.#store || !node) return undefined;
+    const row = await this.#store.state(tag);
+    if (!row) return undefined;
+    if (row.tag !== tag || !(row.snapshot instanceof Uint8Array))
+      throw new Error("GroupHistoryTree: invalid state row");
+    const state = deserializeClientState(row.snapshot);
+    if (
+      bytesToHex(state.confirmationTag) !== tag ||
+      Number(state.groupContext.epoch) !== node.epoch ||
+      (this.#gid !== undefined &&
+        bytesToHex(state.groupContext.groupId) !== this.#gid)
+    )
+      throw new Error("GroupHistoryTree: snapshot identity mismatch");
+    if (node.edge) {
+      if (
+        !row.commit ||
+        bytesToHex(commitDigest(row.commit)) !==
+          bytesToHex(node.edge.commitDigest) ||
+        !decode(mlsMessageDecoder, row.commit)
+      )
+        throw new Error("GroupHistoryTree: invalid retained commit");
+    } else if (row.commit)
+      throw new Error("GroupHistoryTree: unexpected root commit");
+    return fromPersistedState(row);
   }
 
   #requireStore(): HistoryTreeStore {
     if (!this.#store || !this.#gid)
       throw new Error("GroupHistoryTree: flush requires a bound store");
     return this.#store;
+  }
+
+  /** A node's persisted row; the retained root keeps its pruned parent. */
+  #nodeRow(node: MutableNode): PersistedHistoryNode {
+    const parentTag =
+      node.tag === this.#rootTag ? this.#rootParent : node.parentTag;
+    const row: PersistedHistoryNode = { tag: node.tag, epoch: node.epoch };
+    if (parentTag) row.parentTag = parentTag;
+    if (node.edge) {
+      row.commitDigest = bytesToHex(node.edge.commitDigest);
+      if (node.edge.senderLeafIndex !== undefined)
+        row.senderLeafIndex = node.edge.senderLeafIndex;
+    }
+    return row;
   }
 
   async #stageFlush(): Promise<{
@@ -708,25 +708,6 @@ export class GroupHistoryTree {
       node: this.#nodes.get(tag),
       heavy: this.#heavy.get(tag),
     }));
-    // Every persisted tree carries a checkpoint: it names the members, so a
-    // load reads them by tag instead of listing storage.
-    const base: TreeCheckpoint = this.#checkpoint ?? {
-      rootTag: this.#rootTag ?? "",
-      members: [],
-      garbage: [],
-      receivers: {},
-      projections: {},
-    };
-    const checkpoint: TreeCheckpoint = {
-      ...base,
-      rootTag: this.#rootTag ?? base.rootTag,
-      members: this.tags(),
-      garbage: base.garbage.filter((tag) => !this.#nodes.has(tag)),
-      receivers: Object.fromEntries(
-        this.tags().map((tag) => [tag, base.receivers[tag] ?? null]),
-      ),
-      projections: { ...base.projections },
-    };
     for (const { tag, node, heavy } of dirty) {
       if (!node || !heavy)
         throw new Error("GroupHistoryTree: dirty material missing");
@@ -736,24 +717,15 @@ export class GroupHistoryTree {
         if (!commit)
           throw new Error("GroupHistoryTree: required commit missing");
       }
-      write.puts.set(
-        tag,
-        toPersistedNode(tag, this.#physicalNode(node), heavy.snapshot, commit),
-      );
-      checkpoint.receivers[tag] = [
-        ...deserializeClientState(heavy.snapshot).historicalReceiverData.keys(),
-      ].map(Number);
-      delete checkpoint.projections[tag];
+      write.nodes.set(tag, this.#nodeRow(node));
+      write.states.set(tag, toPersistedState(tag, heavy.snapshot, commit));
     }
-    const writeRoot = !!this.#rootTag && (this.#rootDirty || dirty.length > 0);
-    if (writeRoot) write.checkpoint = cloneCheckpoint(checkpoint);
+    const writeRoot = !!this.#rootTag && this.#rootDirty;
+    if (writeRoot) write.root = this.#rootTag!;
     return {
       write,
       finish: () => {
-        if (writeRoot) {
-          this.#checkpoint = checkpoint;
-          if (this.#revision === revision) this.#rootDirty = false;
-        }
+        if (writeRoot && this.#revision === revision) this.#rootDirty = false;
         for (const { tag, generation } of dirty)
           if (this.#dirty.get(tag) === generation) this.#dirty.delete(tag);
         // Flushed entries are now clean and may be evicted under cache pressure.
@@ -763,9 +735,9 @@ export class GroupHistoryTree {
   }
 
   /**
-   * Loads a tree's light index from a store (heavy material stays lazy). Returns
-   * `undefined` if no tree is persisted under `gid`. The store stays bound, so
-   * snapshots/commit bytes are fetched on demand.
+   * Loads a tree's node rows from a store; MLS material stays lazy and is
+   * checked when first read. Returns `undefined` if no tree is persisted.
+   * Throws when the rows do not form one tree under the stored root.
    * @internal
    */
   static async load(
@@ -773,34 +745,70 @@ export class GroupHistoryTree {
     gid: string,
     options?: { snapshotCacheSize?: number },
   ): Promise<GroupHistoryTree | undefined> {
-    const persisted = await store.checkpoint();
-    if (!persisted) return undefined;
-    const checkpoint = validateCheckpoint(persisted);
+    const rootTag = await store.root();
+    if (rootTag === undefined) return undefined;
+    if (!isTag(rootTag)) throw new Error("GroupHistoryTree: invalid root tag");
 
     const tree = new GroupHistoryTree(undefined, options);
     tree.#store = store;
     tree.#gid = gid;
-
-    const records = new Map<string, NodeRecord>();
-    for (const tag of checkpoint.members) {
-      const persistedNode = await store.node(tag);
-      if (!persistedNode)
-        throw new Error("GroupHistoryTree: required edge missing");
-      const record = fromPersistedNode(persistedNode);
-      records.set(tag, record);
-      tree.#nodes.set(tag, {
-        tag,
-        epoch: record.epoch,
-        parentTag: record.parentTag,
+    // Rows load parents first (epoch, then tag), so order never depends on
+    // the adapter's key enumeration.
+    const rows = [...(await store.nodes())].sort(
+      (a, b) =>
+        a.epoch - b.epoch || (a.tag < b.tag ? -1 : a.tag > b.tag ? 1 : 0),
+    );
+    for (const row of rows) {
+      if (
+        !isTag(row.tag) ||
+        tree.#nodes.has(row.tag) ||
+        !Number.isSafeInteger(row.epoch) ||
+        row.epoch < 0 ||
+        (row.parentTag === undefined) !== (row.commitDigest === undefined) ||
+        (row.parentTag !== undefined && !isTag(row.parentTag)) ||
+        (row.commitDigest !== undefined &&
+          !/^[0-9a-f]{64}$/.test(row.commitDigest)) ||
+        (row.senderLeafIndex !== undefined &&
+          (!Number.isSafeInteger(row.senderLeafIndex) ||
+            row.senderLeafIndex < 0))
+      )
+        throw new Error("GroupHistoryTree: invalid node row");
+      tree.#nodes.set(row.tag, {
+        tag: row.tag,
+        epoch: row.epoch,
+        parentTag: row.parentTag,
         childTags: [],
-        edge: record.edge,
+        edge:
+          row.commitDigest === undefined
+            ? undefined
+            : {
+                commitDigest: hexToBytes(row.commitDigest),
+                senderLeafIndex: row.senderLeafIndex,
+              },
       });
     }
-    tree.#rootTag = checkpoint.rootTag;
-    tree.#checkpoint = checkpoint;
-    await tree.#validateCheckpoint(checkpoint, records);
-    const root = tree.#nodes.get(checkpoint.rootTag)!;
+    const root = tree.#nodes.get(rootTag);
+    if (!root) throw new Error("GroupHistoryTree: logical root absent");
+    if (root.parentTag !== undefined && tree.#nodes.has(root.parentTag))
+      throw new Error("GroupHistoryTree: invalid boundary provenance");
+    tree.#rootTag = rootTag;
+    tree.#rootParent = root.parentTag;
     root.parentTag = undefined;
+    for (const node of tree.#nodes.values()) {
+      const seen = new Set<string>();
+      let cursor = node;
+      while (cursor.tag !== rootTag) {
+        if (seen.has(cursor.tag))
+          throw new Error("GroupHistoryTree: history cycle");
+        seen.add(cursor.tag);
+        const parent = cursor.parentTag
+          ? tree.#nodes.get(cursor.parentTag)
+          : undefined;
+        if (!parent || parent.epoch + 1 !== cursor.epoch)
+          throw new Error("GroupHistoryTree: retained parent closure broken");
+        cursor = parent;
+      }
+    }
     for (const node of tree.#nodes.values())
       if (node.parentTag)
         tree.#nodes.get(node.parentTag)!.childTags.push(node.tag);
@@ -814,11 +822,9 @@ export class GroupHistoryTree {
    */
   static async stagePurge(store: HistoryTreeStore): Promise<HistoryTreeWrite> {
     const write = emptyTreeWrite();
-    const persisted = await store.checkpoint();
-    if (!persisted) return write;
-    for (const tag of [...persisted.members, ...persisted.garbage])
-      write.deletes.add(tag);
-    write.checkpoint = null;
+    if ((await store.root()) === undefined) return write;
+    for (const row of await store.nodes()) write.deletes.add(row.tag);
+    write.root = null;
     return write;
   }
 
@@ -858,7 +864,9 @@ export class GroupHistoryTree {
   }
 
   /**
-   * Flush required bytes, publish authority, then adopt; never delete before publication.
+   * Validates a settled plan and makes it durable in one commit: unflushed
+   * nodes, the projected snapshots of retained nodes, deletion of excluded
+   * nodes and the new root. Adopts the plan in memory once it is durable.
    * @internal
    */
   async publishRetention(plan: HistoryRetentionPlan): Promise<void> {
@@ -873,153 +881,79 @@ export class GroupHistoryTree {
       throw new Error("GroupHistoryTree: retention plan became stale");
     this.#retentionActive = true;
     try {
+      const store = this.#store;
       const identity = retentionPlanIdentity(plan);
+      this.#validateRetention(plan, this.#gid);
       const flushed = await this.#stageFlush();
-      await this.#store.commit(flushed.write);
-      flushed.finish();
-      const root = this.#nodes.get(plan.logicalRootTag)!;
-      const existingBoundary =
-        plan.logicalRootTag === this.#checkpoint?.rootTag
-          ? this.#checkpoint.boundary
-          : undefined;
-      const boundary =
-        existingBoundary ??
-        (root.parentTag && root.edge
-          ? {
-              parentTag: root.parentTag,
-              epoch: this.#nodes.get(root.parentTag)!.epoch,
-              digest: bytesToHex(root.edge.commitDigest),
-              senderLeafIndex: root.edge.senderLeafIndex,
-            }
-          : undefined);
-      const checkpoint: TreeCheckpoint = {
-        rootTag: plan.logicalRootTag,
-        members: [...plan.retainedTags],
-        garbage: [
-          ...new Set([
-            ...(this.#checkpoint?.garbage ?? []),
-            ...plan.excludedTags,
-          ]),
-        ],
-        receivers: Object.fromEntries(
-          [...plan.receiverEpochs].map(([tag, epochs]) => [
-            tag,
-            epochs ? [...epochs] : null,
-          ]),
-        ),
-        boundary,
-        projections: Object.fromEntries(
-          [...plan.snapshots].map(([tag, bytes]) => [tag, bytes.slice()]),
-        ),
-      };
-      // A plan object is not trusted merely because its TypeScript type matches.
-      validateCheckpoint(checkpoint);
-      if (!checkpoint.members.includes(plan.canonicalTipTag))
-        throw new Error("GroupHistoryTree: retention excludes canonical tip");
-      const keep = new Set(checkpoint.members);
-      for (const tag of checkpoint.members) {
-        const snapshot = plan.snapshots.get(tag);
-        const node = this.#nodes.get(tag);
-        if (!snapshot || !node)
-          throw new Error("GroupHistoryTree: retention snapshot absent");
-        const state = deserializeClientState(snapshot);
-        if (
-          bytesToHex(state.confirmationTag) !== tag ||
-          Number(state.groupContext.epoch) !== node.epoch ||
-          bytesToHex(state.groupContext.groupId) !== this.#gid
-        )
-          throw new Error(
-            "GroupHistoryTree: retention snapshot identity mismatch",
-          );
-        const allowed = checkpoint.receivers[tag];
-        const actual = [...state.historicalReceiverData.keys()]
-          .map(Number)
-          .sort((a, b) => a - b);
-        if (
-          allowed !== null &&
-          actual.join() !== [...allowed!].sort((a, b) => a - b).join()
-        )
-          throw new Error(
-            "GroupHistoryTree: retention receiver allowlist mismatch",
-          );
-        if (
-          tag !== checkpoint.rootTag &&
-          (!node.parentTag ||
-            !keep.has(node.parentTag) ||
-            this.#nodes.get(node.parentTag)!.epoch + 1 !== node.epoch)
-        )
-          throw new Error("GroupHistoryTree: retention parent closure broken");
+      const write = flushed.write;
+      for (const tag of plan.excludedTags) {
+        write.nodes.delete(tag);
+        write.states.delete(tag);
+        write.deletes.add(tag);
+      }
+      for (const tag of plan.retainedTags) {
+        const node = this.#nodes.get(tag)!;
+        let commit: Uint8Array | undefined;
         if (node.edge) {
-          const bytes = (await this.#readNode(tag))?.commit;
+          commit =
+            this.#heavy.get(tag)?.commit ?? (await this.#readNode(tag))?.commit;
           if (
-            !bytes ||
-            bytesToHex(commitDigest(decodeOwnCommitRecord(bytes).wireBytes)) !==
-              bytesToHex(node.edge.commitDigest)
+            !commit ||
+            bytesToHex(
+              commitDigest(decodeOwnCommitRecord(commit).wireBytes),
+            ) !== bytesToHex(node.edge.commitDigest)
           )
             throw new Error("GroupHistoryTree: retention commit mismatch");
         }
+        write.states.set(
+          tag,
+          toPersistedState(tag, plan.snapshots.get(tag)!.slice(), commit),
+        );
       }
-      const authority = cloneCheckpoint(checkpoint);
+      const rootParent =
+        plan.logicalRootTag === this.#rootTag
+          ? this.#rootParent
+          : this.#nodes.get(plan.logicalRootTag)!.parentTag;
+      write.root = plan.logicalRootTag;
       try {
-        await this.#store.commit({
-          ...emptyTreeWrite(),
-          checkpoint: authority,
-        });
+        await store.commit(write);
       } catch (error) {
-        const persisted = await this.#store.checkpoint();
+        // The commit may have landed before the failure was reported.
+        const stored = new Set((await store.nodes()).map((row) => row.tag));
         if (
-          persisted &&
-          checkpointIdentity(persisted) === checkpointIdentity(authority)
+          (await store.root()) === plan.logicalRootTag &&
+          plan.excludedTags.every((tag) => !stored.has(tag))
         ) {
-          this.#adoptCheckpoint(checkpoint, plan.snapshots);
-          this.#publishedRetention = {
-            plan: new WeakRef(plan),
-            revision: this.#revision,
-            identity,
-          };
+          flushed.finish();
+          this.#adoptRetention(plan, rootParent, identity);
         }
         throw error;
       }
-      this.#adoptCheckpoint(checkpoint, plan.snapshots);
-      this.#publishedRetention = {
-        plan: new WeakRef(plan),
-        revision: this.#revision,
-        identity,
-      };
+      flushed.finish();
+      this.#adoptRetention(plan, rootParent, identity);
     } finally {
       this.#retentionActive = false;
     }
   }
 
-  /** Process-local authority only; never advertises restart recovery. */
-  #publishLocalRetention(plan: HistoryRetentionPlan): void {
-    if (plan.revision !== this.#revision)
-      throw new Error("GroupHistoryTree: retention plan became stale");
-    if (
-      !plan.logicalRootTag ||
-      !plan.retainedTags.includes(plan.canonicalTipTag)
-    )
-      throw new Error("GroupHistoryTree: retention excludes canonical tip");
-    const gid = bytesToHex(
-      deserializeClientState(plan.snapshots.get(plan.canonicalTipTag)!)
-        .groupContext.groupId,
-    );
+  /** Checks a plan against the live tree before anything is written. */
+  #validateRetention(plan: HistoryRetentionPlan, gid: string): void {
     const keep = new Set(plan.retainedTags);
     if (
+      !plan.logicalRootTag ||
       keep.size !== plan.retainedTags.length ||
+      !keep.has(plan.logicalRootTag) ||
       this.tags().some(
         (tag) => keep.has(tag) === plan.excludedTags.includes(tag),
       )
     )
       throw new Error("GroupHistoryTree: retention membership mismatch");
+    if (!keep.has(plan.canonicalTipTag))
+      throw new Error("GroupHistoryTree: retention excludes canonical tip");
     for (const tag of keep) {
       const node = this.#nodes.get(tag);
       const snapshot = plan.snapshots.get(tag);
-      if (
-        !node ||
-        !snapshot ||
-        (tag !== plan.logicalRootTag && !keep.has(node.parentTag!))
-      )
+      if (!node || !snapshot)
         throw new Error("GroupHistoryTree: retention snapshot absent");
       const state = deserializeClientState(snapshot);
       if (
@@ -1039,41 +973,30 @@ export class GroupHistoryTree {
           .join() !== [...epochs].sort((a, b) => a - b).join()
       )
         throw new Error("GroupHistoryTree: retention receiver mismatch");
+      if (
+        tag !== plan.logicalRootTag &&
+        (!node.parentTag ||
+          !keep.has(node.parentTag) ||
+          this.#nodes.get(node.parentTag)!.epoch + 1 !== node.epoch)
+      )
+        throw new Error("GroupHistoryTree: retention parent closure broken");
     }
-    const root = this.#nodes.get(plan.logicalRootTag)!;
-    const boundary =
-      plan.logicalRootTag === this.#checkpoint?.rootTag
-        ? this.#checkpoint.boundary
-        : root.parentTag && root.edge
-          ? {
-              parentTag: root.parentTag,
-              epoch: this.#nodes.get(root.parentTag)!.epoch,
-              digest: bytesToHex(root.edge.commitDigest),
-              senderLeafIndex: root.edge.senderLeafIndex,
-            }
-          : undefined;
-    const identity = retentionPlanIdentity(plan);
-    this.#adoptCheckpoint(
-      {
-        rootTag: plan.logicalRootTag,
-        members: [...keep],
-        garbage: [],
-        receivers: Object.fromEntries(
-          [...plan.receiverEpochs].map(([tag, epochs]) => [
-            tag,
-            epochs ? [...epochs] : null,
-          ]),
-        ),
-        projections: {},
-        boundary,
-      },
-      plan.snapshots,
+  }
+
+  /** Process-local authority only; never advertises restart recovery. */
+  #publishLocalRetention(plan: HistoryRetentionPlan): void {
+    if (plan.revision !== this.#revision)
+      throw new Error("GroupHistoryTree: retention plan became stale");
+    const gid = bytesToHex(
+      deserializeClientState(plan.snapshots.get(plan.canonicalTipTag)!)
+        .groupContext.groupId,
     );
-    this.#publishedRetention = {
-      plan: new WeakRef(plan),
-      revision: this.#revision,
-      identity,
-    };
+    this.#validateRetention(plan, gid);
+    const rootParent =
+      plan.logicalRootTag === this.#rootTag
+        ? this.#rootParent
+        : this.#nodes.get(plan.logicalRootTag!)!.parentTag;
+    this.#adoptRetention(plan, rootParent, retentionPlanIdentity(plan));
     // With no adapter, the projected bytes must remain available in memory.
     for (const [tag, snapshot] of plan.snapshots)
       this.#putHeavy(tag, { snapshot, commit: this.#heavy.get(tag)?.commit });
@@ -1088,59 +1011,12 @@ export class GroupHistoryTree {
     );
   }
 
-  /**
-   * Restart-safe, idempotent exact-key cleanup of the currently durable authority.
-   * @internal
-   */
-  async resumeRetentionCleanup(): Promise<void> {
-    this.#assertMutable();
-    if (!this.#store || !this.#gid) return;
-    if (this.#dirty.size || this.#flushing)
-      throw new Error(
-        "GroupHistoryTree: flush mutations before retention cleanup",
-      );
-    this.#retentionActive = true;
-    try {
-      const persisted = await GroupHistoryTree.load(this.#store, this.#gid, {
-        snapshotCacheSize: this.#cacheMax,
-      });
-      if (!persisted || !persisted.#checkpoint) return;
-      const checkpoint = persisted.#checkpoint;
-      if (
-        this.#rootTag !== checkpoint.rootTag ||
-        this.tags().join() !== checkpoint.members.join()
-      )
-        throw new Error(
-          "GroupHistoryTree: cleanup authority differs from live membership",
-        );
-      if (
-        checkpoint.garbage.length ||
-        Object.keys(checkpoint.projections).length
-      ) {
-        // Projections, garbage removal and the clean checkpoint commit together.
-        const write = emptyTreeWrite();
-        for (const [tag, snapshot] of Object.entries(checkpoint.projections)) {
-          const record = await this.#store.node(tag);
-          if (!record)
-            throw new Error("GroupHistoryTree: required snapshot missing");
-          write.puts.set(tag, { ...record, snapshot });
-        }
-        for (const tag of checkpoint.garbage) write.deletes.add(tag);
-        const clean = { ...checkpoint, garbage: [], projections: {} };
-        write.checkpoint = cloneCheckpoint(clean);
-        await this.#store.commit(write);
-        this.#checkpoint = clean;
-      }
-    } finally {
-      this.#retentionActive = false;
-    }
-  }
-
-  #adoptCheckpoint(
-    checkpoint: TreeCheckpoint,
-    snapshots: ReadonlyMap<string, Uint8Array>,
+  #adoptRetention(
+    plan: HistoryRetentionPlan,
+    rootParent: string | undefined,
+    identity: string,
   ): void {
-    const keep = new Set(checkpoint.members);
+    const keep = new Set(plan.retainedTags);
     for (const tag of this.tags())
       if (!keep.has(tag)) {
         this.#nodes.delete(tag);
@@ -1149,93 +1025,18 @@ export class GroupHistoryTree {
       }
     for (const node of this.#nodes.values())
       node.childTags = node.childTags.filter((tag) => keep.has(tag));
-    this.#nodes.get(checkpoint.rootTag)!.parentTag = undefined;
-    this.#rootTag = checkpoint.rootTag;
-    this.#checkpoint = checkpoint;
+    this.#nodes.get(plan.logicalRootTag!)!.parentTag = undefined;
+    this.#rootTag = plan.logicalRootTag;
+    this.#rootParent = rootParent;
     this.#revision++;
-    for (const [tag, snapshot] of snapshots)
+    for (const [tag, snapshot] of plan.snapshots)
       if (this.#heavy.has(tag))
         this.#putHeavy(tag, { snapshot, commit: this.#heavy.get(tag)?.commit });
-  }
-
-  async #validateCheckpoint(
-    checkpoint: TreeCheckpoint,
-    records: ReadonlyMap<string, NodeRecord>,
-  ): Promise<void> {
-    const root = this.#nodes.get(checkpoint.rootTag);
-    if (!root) throw new Error("GroupHistoryTree: logical root absent");
-    if (checkpoint.boundary) {
-      const b = checkpoint.boundary;
-      if (
-        root.parentTag !== b.parentTag ||
-        root.epoch !== b.epoch + 1 ||
-        !root.edge ||
-        bytesToHex(root.edge.commitDigest) !== b.digest ||
-        root.edge.senderLeafIndex !== b.senderLeafIndex ||
-        this.#nodes.has(b.parentTag)
-      )
-        throw new Error("GroupHistoryTree: invalid boundary provenance");
-    } else if (root.parentTag || root.edge)
-      throw new Error("GroupHistoryTree: unexpected root edge");
-    for (const node of this.#nodes.values()) {
-      if (!Number.isSafeInteger(node.epoch) || node.epoch < 0)
-        throw new Error("GroupHistoryTree: invalid epoch");
-      const seen = new Set<string>();
-      let cursor = node;
-      while (cursor.tag !== root.tag) {
-        if (seen.has(cursor.tag))
-          throw new Error("GroupHistoryTree: checkpoint cycle");
-        seen.add(cursor.tag);
-        const parent = cursor.parentTag
-          ? this.#nodes.get(cursor.parentTag)
-          : undefined;
-        if (!parent || parent.epoch + 1 !== cursor.epoch)
-          throw new Error("GroupHistoryTree: retained parent closure broken");
-        cursor = parent;
-      }
-      const primary = records.get(node.tag)?.snapshot;
-      if (!primary)
-        throw new Error("GroupHistoryTree: required snapshot missing");
-      const snapshot =
-        checkpoint.projections[node.tag] === undefined
-          ? primary
-          : checkpoint.projections[node.tag]!;
-      const state = deserializeClientState(snapshot);
-      if (
-        bytesToHex(state.confirmationTag) !== node.tag ||
-        Number(state.groupContext.epoch) !== node.epoch ||
-        bytesToHex(state.groupContext.groupId) !== this.#gid
-      )
-        throw new Error("GroupHistoryTree: snapshot identity mismatch");
-      const receivers = checkpoint.receivers[node.tag];
-      const actual = [...state.historicalReceiverData.keys()]
-        .map(Number)
-        .sort((a, b) => a - b);
-      if (
-        actual.some(
-          (epoch) =>
-            !Number.isSafeInteger(epoch) || epoch < 0 || epoch >= node.epoch,
-        )
-      )
-        throw new Error("GroupHistoryTree: invalid historical receiver epoch");
-      if (
-        receivers !== null &&
-        actual.join() !== [...receivers!].sort((a, b) => a - b).join()
-      )
-        throw new Error("GroupHistoryTree: receiver allowlist mismatch");
-      if (node.edge) {
-        const record = records.get(node.tag)?.commit;
-        if (!record || node.edge.commitDigest.length !== 32)
-          throw new Error("GroupHistoryTree: required commit missing");
-        const wire = decodeOwnCommitRecord(record).wireBytes;
-        if (
-          bytesToHex(commitDigest(wire)) !==
-            bytesToHex(node.edge.commitDigest) ||
-          !decode(mlsMessageDecoder, wire)
-        )
-          throw new Error("GroupHistoryTree: invalid retained commit");
-      }
-    }
+    this.#publishedRetention = {
+      plan: new WeakRef(plan),
+      revision: this.#revision,
+      identity,
+    };
   }
 
   #assertMutable(): void {
@@ -1247,15 +1048,6 @@ export class GroupHistoryTree {
 
   #markDirty(tag: string): void {
     this.#dirty.set(tag, ++this.#revision);
-  }
-
-  /** A node as persisted: a pruned logical root keeps its original parent. */
-  #physicalNode(node: MutableNode): MutableNode {
-    const boundary =
-      node.tag === this.#checkpoint?.rootTag
-        ? this.#checkpoint.boundary
-        : undefined;
-    return boundary ? { ...node, parentTag: boundary.parentTag } : node;
   }
 
   /** Inserts/refreshes a heavy entry at the LRU tail, then evicts if needed. */
@@ -1282,94 +1074,4 @@ export class GroupHistoryTree {
       this.#heavy.delete(tag);
     }
   }
-}
-
-/** A deep copy of a checkpoint, safe to hand to storage. */
-function cloneCheckpoint(checkpoint: TreeCheckpoint): TreeCheckpoint {
-  const clone: TreeCheckpoint = {
-    rootTag: checkpoint.rootTag,
-    members: [...checkpoint.members],
-    garbage: [...checkpoint.garbage],
-    receivers: Object.fromEntries(
-      Object.entries(checkpoint.receivers).map(([tag, epochs]) => [
-        tag,
-        epochs ? [...epochs] : null,
-      ]),
-    ),
-    projections: Object.fromEntries(
-      Object.entries(checkpoint.projections).map(([tag, bytes]) => [
-        tag,
-        bytes.slice(),
-      ]),
-    ),
-  };
-  if (checkpoint.boundary) clone.boundary = { ...checkpoint.boundary };
-  return clone;
-}
-
-/** A canonical identity for comparing checkpoints. */
-function checkpointIdentity(checkpoint: TreeCheckpoint): string {
-  return JSON.stringify({
-    ...checkpoint,
-    projections: Object.fromEntries(
-      Object.entries(checkpoint.projections).map(([tag, bytes]) => [
-        tag,
-        bytesToHex(bytes),
-      ]),
-    ),
-  });
-}
-
-/** Validates a persisted checkpoint; returns a private copy. */
-function validateCheckpoint(value: unknown): TreeCheckpoint {
-  if (!value || typeof value !== "object")
-    throw new Error("GroupHistoryTree: invalid checkpoint");
-  const c = value as TreeCheckpoint;
-  const validTag = (tag: unknown): tag is string =>
-    typeof tag === "string" && /^(?:[0-9a-f]{2})+$/.test(tag);
-  const tagsValid = (tags: unknown): tags is string[] =>
-    Array.isArray(tags) &&
-    tags.every(validTag) &&
-    new Set(tags).size === tags.length;
-  if (
-    !validTag(c.rootTag) ||
-    !tagsValid(c.members) ||
-    !tagsValid(c.garbage) ||
-    !c.members.includes(c.rootTag) ||
-    c.garbage.some((tag) => c.members.includes(tag)) ||
-    !c.receivers ||
-    typeof c.receivers !== "object" ||
-    Array.isArray(c.receivers) ||
-    Object.keys(c.receivers).length !== c.members.length ||
-    !c.projections ||
-    typeof c.projections !== "object" ||
-    Array.isArray(c.projections) ||
-    Object.entries(c.projections).some(
-      ([tag, snapshot]) =>
-        !c.members.includes(tag) || !(snapshot instanceof Uint8Array),
-    )
-  )
-    throw new Error("GroupHistoryTree: invalid checkpoint membership");
-  for (const tag of c.members) {
-    const epochs = c.receivers[tag];
-    if (
-      epochs !== null &&
-      (!Array.isArray(epochs) ||
-        epochs.some((epoch) => !Number.isSafeInteger(epoch) || epoch < 0) ||
-        new Set(epochs).size !== epochs.length)
-    )
-      throw new Error("GroupHistoryTree: invalid receiver allowlist");
-  }
-  if (
-    c.boundary &&
-    (!validTag(c.boundary.parentTag) ||
-      !Number.isSafeInteger(c.boundary.epoch) ||
-      c.boundary.epoch < 0 ||
-      !/^[0-9a-f]{64}$/.test(c.boundary.digest) ||
-      (c.boundary.senderLeafIndex !== undefined &&
-        (!Number.isSafeInteger(c.boundary.senderLeafIndex) ||
-          c.boundary.senderLeafIndex < 0)))
-  )
-    throw new Error("GroupHistoryTree: invalid boundary provenance");
-  return cloneCheckpoint(c);
 }

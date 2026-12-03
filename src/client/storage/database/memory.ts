@@ -5,11 +5,14 @@ import type {
   AccountTransaction,
   BackfillRow,
   DeliveryRow,
+  DisbandCandidateRow,
   EffectRow,
   GroupReader,
   GroupRecord,
   GroupRow,
   GroupTransaction,
+  HistoryNodeRow,
+  HistoryStateRow,
   IntentRow,
   InviteRow,
   KeyPackageRow,
@@ -18,7 +21,7 @@ import type {
   MarmotGroupDatabase,
   MarmotGroupDatabases,
   MessageRow,
-  TreeNodeRow,
+  PublicationRow,
   WrapperRow,
 } from "./types.js";
 
@@ -87,7 +90,10 @@ const byKey =
 
 const GROUP_TABLES = [
   "group",
-  "treeNodes",
+  "publication",
+  "historyNodes",
+  "historyStates",
+  "disbandCandidates",
   "wrappers",
   "effects",
   "backfill",
@@ -100,10 +106,23 @@ function groupReader(tables: () => Tables): GroupReader {
   const byId = byKey<DeliveryRow>((row) => row.id);
   return {
     group: async () => get<GroupRecord>(tables(), "group", "group") ?? {},
-    treeNodes: {
+    publication: async () =>
+      get<PublicationRow>(tables(), "publication", "publication"),
+    historyNodes: {
       all: async () =>
-        rows<TreeNodeRow>(tables(), "treeNodes").sort(byKey((row) => row.tag)),
-      get: async (tag) => get<TreeNodeRow>(tables(), "treeNodes", tag),
+        rows<HistoryNodeRow>(tables(), "historyNodes").sort(
+          byKey((row) => row.tag),
+        ),
+      get: async (tag) => get<HistoryNodeRow>(tables(), "historyNodes", tag),
+    },
+    historyStates: {
+      get: async (tag) => get<HistoryStateRow>(tables(), "historyStates", tag),
+    },
+    disbandCandidates: {
+      all: async () =>
+        rows<DisbandCandidateRow>(tables(), "disbandCandidates").sort(
+          byKey((row) => row.commitDigest),
+        ),
     },
     wrappers: {
       all: async () =>
@@ -149,7 +168,10 @@ function groupReader(tables: () => Tables): GroupReader {
 
 class MemoryGroupDatabase implements MarmotGroupDatabase {
   readonly group: GroupReader["group"];
-  readonly treeNodes: GroupReader["treeNodes"];
+  readonly publication: GroupReader["publication"];
+  readonly historyNodes: GroupReader["historyNodes"];
+  readonly historyStates: GroupReader["historyStates"];
+  readonly disbandCandidates: GroupReader["disbandCandidates"];
   readonly wrappers: GroupReader["wrappers"];
   readonly effects: GroupReader["effects"];
   readonly backfill: GroupReader["backfill"];
@@ -159,7 +181,10 @@ class MemoryGroupDatabase implements MarmotGroupDatabase {
   constructor(readonly store: MemoryStore) {
     const reader = groupReader(() => store.committed);
     this.group = reader.group;
-    this.treeNodes = reader.treeNodes;
+    this.publication = reader.publication;
+    this.historyNodes = reader.historyNodes;
+    this.historyStates = reader.historyStates;
+    this.disbandCandidates = reader.disbandCandidates;
     this.wrappers = reader.wrappers;
     this.effects = reader.effects;
     this.backfill = reader.backfill;
@@ -183,10 +208,24 @@ class MemoryGroupDatabase implements MarmotGroupDatabase {
             (tables.group!.get("group") as GroupRecord | undefined) ?? {};
           put("group", "group", applyGroupUpdate(current, update));
         },
-        treeNodes: {
-          ...reader.treeNodes,
-          put: async (row) => put("treeNodes", row.tag, row),
-          delete: async (tag) => remove("treeNodes", tag),
+        setPublication: async (row) => {
+          if (row) put("publication", "publication", row);
+          else remove("publication", "publication");
+        },
+        historyNodes: {
+          ...reader.historyNodes,
+          put: async (row) => put("historyNodes", row.tag, row),
+          delete: async (tag) => remove("historyNodes", tag),
+        },
+        historyStates: {
+          ...reader.historyStates,
+          put: async (row) => put("historyStates", row.tag, row),
+          delete: async (tag) => remove("historyStates", tag),
+        },
+        disbandCandidates: {
+          ...reader.disbandCandidates,
+          put: async (row) => put("disbandCandidates", row.commitDigest, row),
+          clear: async () => write("disbandCandidates").clear(),
         },
         wrappers: {
           ...reader.wrappers,

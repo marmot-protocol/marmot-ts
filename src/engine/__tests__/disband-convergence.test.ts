@@ -188,11 +188,11 @@ describe("bounded disband convergence", () => {
         let wroteTree = false;
         const result = await fn({
           ...tx,
-          treeNodes: {
-            ...tx.treeNodes,
+          historyNodes: {
+            ...tx.historyNodes,
             put: (row) => {
               wroteTree = true;
-              return tx.treeNodes.put(row);
+              return tx.historyNodes.put(row);
             },
           },
         });

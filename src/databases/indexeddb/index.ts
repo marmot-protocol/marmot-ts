@@ -31,11 +31,14 @@ import type {
   AccountTransaction,
   BackfillRow,
   DeliveryRow,
+  DisbandCandidateRow,
   EffectRow,
   GroupReader,
   GroupRecord,
   GroupRow,
   GroupTransaction,
+  HistoryNodeRow,
+  HistoryStateRow,
   IntentRow,
   InviteRow,
   KeyPackageRow,
@@ -45,7 +48,7 @@ import type {
   MarmotGroupDatabases,
   MessageFilter,
   MessageRow,
-  TreeNodeRow,
+  PublicationRow,
   WrapperRow,
 } from "../../client/storage/database/types.js";
 
@@ -55,12 +58,22 @@ export interface IndexedDBDatabaseOptions {
   prefix?: string;
 }
 
+/**
+ * Schema version. No IndexedDB layout has been released yet, so upgrades reset
+ * every store; the first post-release schema change must migrate from
+ * `oldVersion` instead of resetting.
+ */
 const SCHEMA_VERSION = 3;
 /** Key of the singleton group record in the `group` store. */
 const GROUP_KEY = "group";
+/** Key of the singleton pending publication in the `publication` store. */
+const PUBLICATION_KEY = "publication";
 const GROUP_STORES = [
   "group",
-  "treeNodes",
+  "publication",
+  "historyNodes",
+  "historyStates",
+  "disbandCandidates",
   "wrappers",
   "effects",
   "backfill",
@@ -104,7 +117,10 @@ function reset(db: IDBPDatabase): void {
 function upgradeGroup(db: IDBPDatabase): void {
   reset(db);
   db.createObjectStore("group");
-  db.createObjectStore("treeNodes", { keyPath: "tag" });
+  db.createObjectStore("publication");
+  db.createObjectStore("historyNodes", { keyPath: "tag" });
+  db.createObjectStore("historyStates", { keyPath: "tag" });
+  db.createObjectStore("disbandCandidates", { keyPath: "commitDigest" });
   db.createObjectStore("wrappers", { keyPath: "id" }).createIndex(
     "epoch",
     "epoch",
@@ -433,9 +449,16 @@ function groupReader(store: StoreSource): GroupReader {
   return {
     group: async () =>
       (await get<GroupRecord>("group", GROUP_KEY)) ?? ({} as GroupRecord),
-    treeNodes: {
-      all: () => all<TreeNodeRow>("treeNodes"),
-      get: (tag) => get<TreeNodeRow>("treeNodes", tag),
+    publication: () => get<PublicationRow>("publication", PUBLICATION_KEY),
+    historyNodes: {
+      all: () => all<HistoryNodeRow>("historyNodes"),
+      get: (tag) => get<HistoryNodeRow>("historyNodes", tag),
+    },
+    historyStates: {
+      get: (tag) => get<HistoryStateRow>("historyStates", tag),
+    },
+    disbandCandidates: {
+      all: () => all<DisbandCandidateRow>("disbandCandidates"),
     },
     wrappers: {
       all: () => all<WrapperRow>("wrappers"),
@@ -478,7 +501,20 @@ function groupTransaction(tx: WriteTx): GroupTransaction {
       const current = clean<GroupRecord>((await store.get(GROUP_KEY)) ?? {});
       await store.put(applyGroupUpdate(current, update), GROUP_KEY);
     },
-    treeNodes: { ...reader.treeNodes, ...w("treeNodes") },
+    setPublication: async (row) => {
+      const store = tx.objectStore("publication");
+      if (row) await store.put(row, PUBLICATION_KEY);
+      else await store.delete(PUBLICATION_KEY);
+    },
+    historyNodes: { ...reader.historyNodes, ...w("historyNodes") },
+    historyStates: { ...reader.historyStates, ...w("historyStates") },
+    disbandCandidates: {
+      ...reader.disbandCandidates,
+      put: w("disbandCandidates").put,
+      clear: async () => {
+        await tx.objectStore("disbandCandidates").clear();
+      },
+    },
     wrappers: {
       ...reader.wrappers,
       ...w("wrappers"),

@@ -65,9 +65,9 @@ it.skipIf(!sqlite)(
 );
 
 it.skipIf(!sqlite)(
-  "adds Welcome adoption markers to schema v2 without deleting stored state",
+  "resets a pre-release schema instead of migrating it",
   async () => {
-    const file = join(dir, `migration${counter++}.sqlite`);
+    const file = join(dir, `reset${counter++}.sqlite`);
     const connection = connect(file);
     await connection.execute(
       "CREATE TABLE marmot_schema (version INTEGER NOT NULL)",
@@ -79,17 +79,46 @@ it.skipIf(!sqlite)(
     disband_tombstone TEXT, publication TEXT, checkpoint TEXT
   ) WITHOUT ROWID`);
     await connection.execute(
+      "CREATE TABLE marmot_tree_nodes (gid TEXT, tag TEXT, snapshot BLOB)",
+    );
+    await connection.execute(
       "INSERT INTO marmot_group_records (gid, state) VALUES (?, ?)",
       ["group", new Uint8Array([1])],
     );
     const group = await sqliteDatabase(connection).groups.open("group");
-    expect(await group.group()).toEqual({ state: new Uint8Array([1]) });
-    await group.transaction((tx) =>
-      tx.updateGroup({ adoptionIds: ["cd".repeat(32)] }),
-    );
-    expect((await group.group()).adoptionIds).toEqual(["cd".repeat(32)]);
+    expect(await group.group()).toEqual({});
+    await group.transaction((tx) => tx.updateGroup({ historyRoot: "aa" }));
+    expect(await group.group()).toEqual({ historyRoot: "aa" });
+    expect(
+      await connection.execute(
+        "SELECT name FROM sqlite_master WHERE name = 'marmot_tree_nodes'",
+      ),
+    ).toEqual([]);
     expect(
       await connection.execute("SELECT version FROM marmot_schema"),
     ).toEqual([{ version: 3 }]);
   },
 );
+
+it.skipIf(!sqlite)("refuses a newer schema version", async () => {
+  const connection = connect(join(dir, `newer${counter++}.sqlite`));
+  await connection.execute(
+    "CREATE TABLE marmot_schema (version INTEGER NOT NULL)",
+  );
+  await connection.execute("INSERT INTO marmot_schema VALUES (4)");
+  const group = await sqliteDatabase(connection).groups.open("group");
+  await expect(group.group()).rejects.toThrow(/schema version 4/);
+});
+
+it.skipIf(!sqlite)("rejects binary values nested in JSON columns", async () => {
+  const database = sqliteDatabase(connect(join(dir, `db${counter++}.sqlite`)));
+  const group = await database.groups.open("group");
+  await expect(
+    group.transaction((tx) =>
+      tx.updateGroup({
+        removal: { nested: new Uint8Array([1]) } as never,
+      }),
+    ),
+  ).rejects.toThrow(/Binary value/);
+  expect(await group.group()).toEqual({});
+});

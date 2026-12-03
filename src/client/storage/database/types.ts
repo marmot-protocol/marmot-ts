@@ -5,9 +5,11 @@
  *
  * Rows are plain typed objects. The only binary (`Uint8Array`) fields are MLS
  * objects: `ClientState` snapshots, MLS messages and application data, and
- * key packages. Identifiers and digests are lowercase hex strings, Nostr
- * events are stored as event objects. Adapters store nested objects natively
- * (IndexedDB) or as JSON columns (SQLite).
+ * key packages. They are always top-level row fields, so an adapter can give
+ * each its own binary column. Identifiers and digests are lowercase hex
+ * strings, Nostr events are stored as event objects. Nested objects (events,
+ * tag lists, small lifecycle records) never contain binary data; adapters
+ * store them natively (IndexedDB) or as plain JSON columns (SQLite).
  *
  * The library prepares every row before it opens a transaction, so a
  * transaction callback only awaits the transaction's own methods (IndexedDB
@@ -78,25 +80,16 @@ export type DisbandRequestRecord =
       lastPreparedEpoch: null;
     };
 
-/** Disband candidates observed during an open convergence pass. */
+/**
+ * The open disband convergence pass. Its candidates are rows of the
+ * `disbandCandidates` table.
+ */
 export interface DisbandConvergenceRecord {
   generation: number;
   baseEpoch: number;
   openedAtWallMs: number;
   deadlineWallMs: number;
   lastRelevantInputWallMs: number;
-  candidates: {
-    /** Disband commit digest (hex). */
-    commitDigest: string;
-    actorPubkey: string;
-    sourceEpoch: number;
-    parentTag: string;
-    childTag: string;
-    /** The disband commit (MLS message). */
-    commitMessage: Uint8Array;
-    /** The state the commit produced (MLS `ClientState`). */
-    resultingState: Uint8Array;
-  }[];
 }
 
 /** Read-only evidence that the group was disbanded. */
@@ -116,27 +109,29 @@ export interface PublishResponseRecord {
   uncertain?: boolean;
 }
 
-/** A commit this client prepared, kept until its publication is resolved. */
-export interface PublicationRecord {
+/**
+ * A commit this client prepared, kept until its publication is resolved. A
+ * group holds at most one.
+ */
+export interface PublicationRow {
   kind: "groupEvolution" | "selfUpdate";
   /** The kind-445 transport event carrying the commit. */
   envelope: NostrEvent;
-  pending: {
-    kind: "commit" | "selfUpdate";
-    /** State before the commit (MLS `ClientState`). */
-    parentState: Uint8Array;
-    /** State after the commit (MLS `ClientState`). */
-    newState: Uint8Array;
-    /** The commit (MLS message). */
-    commitMessage: Uint8Array;
-    ownCommitStamp?: OwnCommitStampRecord;
-    terminalEvidence?: {
-      commitDigest: string;
-      actorPubkey: string;
-      sourceEpoch: number;
-      parentTag: string;
-      terminalOutcome: "disbanded";
-    };
+  pendingKind: "commit" | "selfUpdate";
+  /** State before the commit (MLS `ClientState`). */
+  parentState: Uint8Array;
+  /** State after the commit (MLS `ClientState`). */
+  newState: Uint8Array;
+  /** The commit (MLS message). */
+  commitMessage: Uint8Array;
+  ownCommitStamp?: OwnCommitStampRecord;
+  /** Present when the commit disbands the group. */
+  terminalEvidence?: {
+    commitDigest: string;
+    actorPubkey: string;
+    sourceEpoch: number;
+    parentTag: string;
+    terminalOutcome: "disbanded";
   };
   /** Welcome for members the commit adds (MLS message). */
   welcome?: Uint8Array;
@@ -149,26 +144,6 @@ export interface PublicationRecord {
   relays: string[];
   acknowledged: boolean;
   response?: Record<string, PublishResponseRecord>;
-}
-
-/** Which fork-history nodes are retained, and how to load them. */
-export interface TreeCheckpointRecord {
-  rootTag: string;
-  /** Retained node tags, in load order. */
-  members: string[];
-  /** Tags whose nodes may still be stored and must be deleted. */
-  garbage: string[];
-  /** Allowed historical receiver epochs per member; `null` means unchecked. */
-  receivers: Record<string, number[] | null>;
-  /** Rewritten snapshots awaiting cleanup, by tag (MLS `ClientState`). */
-  projections: Record<string, Uint8Array>;
-  /** The edge into the logical root when older history was pruned. */
-  boundary?: {
-    parentTag: string;
-    epoch: number;
-    digest: string;
-    senderLeafIndex?: number;
-  };
 }
 
 /** A group's singleton records. Every field is optional. */
@@ -185,8 +160,11 @@ export interface GroupRecord {
   disbandRequest?: DisbandRequestRecord;
   disbandConvergence?: DisbandConvergenceRecord;
   disbandTombstone?: DisbandTombstoneRecord;
-  publication?: PublicationRecord;
-  checkpoint?: TreeCheckpointRecord;
+  /**
+   * Tag of the oldest retained history node. Every `historyNodes` row
+   * descends from it.
+   */
+  historyRoot?: string;
 }
 
 /**
@@ -201,22 +179,49 @@ export type GroupRecordUpdate = {
 // Group database: tables
 // ---------------------------------------------------------------------------
 
-/** One fork-history node: a group state and the commit that produced it. */
-export interface TreeNodeRow {
+/**
+ * One fork-history node: where a group state sits in the history. Small, so
+ * a client loads every row when it opens the group.
+ */
+export interface HistoryNodeRow {
   /** Hex confirmation tag of the state. Primary key. */
   tag: string;
   epoch: number;
-  /** Parent state tag; absent for the original root. */
+  /**
+   * Parent state tag; absent for the original root. The retained root keeps
+   * its pruned parent's tag.
+   */
   parentTag?: string;
-  /** Digest of the producing commit (hex). */
+  /** Digest of the producing commit (hex); present exactly when `parentTag` is. */
   commitDigest?: string;
   /** Leaf index of the committer, when known. */
   senderLeafIndex?: number;
+}
+
+/** The MLS material of one history node, read when the state is needed. */
+export interface HistoryStateRow {
+  /** Tag of the {@link HistoryNodeRow}. Primary key. */
+  tag: string;
   /** The state (MLS `ClientState`). */
   snapshot: Uint8Array;
   /** The producing commit (MLS message); absent for the original root. */
   commit?: Uint8Array;
+  /** Present when this client authored the commit. */
   ownCommitStamp?: OwnCommitStampRecord;
+}
+
+/** A disband commit observed during an open convergence pass. */
+export interface DisbandCandidateRow {
+  /** Digest of the disband commit (hex). Primary key. */
+  commitDigest: string;
+  actorPubkey: string;
+  sourceEpoch: number;
+  parentTag: string;
+  childTag: string;
+  /** The disband commit (MLS message). */
+  commitMessage: Uint8Array;
+  /** The state the commit produced (MLS `ClientState`). */
+  resultingState: Uint8Array;
 }
 
 /** How a processed transport wrapper was resolved. */
@@ -335,10 +340,19 @@ export type MessageFilter = Filter;
 export interface GroupReader {
   /** The group's singleton record (empty when nothing is stored). */
   group(): Promise<GroupRecord>;
-  treeNodes: {
-    /** All rows, ordered by tag. */
-    all?(): Promise<TreeNodeRow[]>;
-    get(tag: string): Promise<TreeNodeRow | undefined>;
+  /** The pending publication, if any. */
+  publication(): Promise<PublicationRow | undefined>;
+  historyNodes: {
+    /** Every row, ordered by tag. */
+    all(): Promise<HistoryNodeRow[]>;
+    get(tag: string): Promise<HistoryNodeRow | undefined>;
+  };
+  historyStates: {
+    get(tag: string): Promise<HistoryStateRow | undefined>;
+  };
+  disbandCandidates: {
+    /** Every row, ordered by commit digest. */
+    all(): Promise<DisbandCandidateRow[]>;
   };
   wrappers: {
     /** All rows, ordered by id. */
@@ -380,9 +394,20 @@ export interface GroupReader {
 export interface GroupTransaction extends GroupReader {
   /** Applies a partial update to the group record. */
   updateGroup(update: GroupRecordUpdate): Promise<void>;
-  treeNodes: GroupReader["treeNodes"] & {
-    put(row: TreeNodeRow): Promise<void>;
+  /** Replaces (`null` deletes) the pending publication. */
+  setPublication(row: PublicationRow | null): Promise<void>;
+  historyNodes: GroupReader["historyNodes"] & {
+    put(row: HistoryNodeRow): Promise<void>;
     delete(tag: string): Promise<void>;
+  };
+  historyStates: GroupReader["historyStates"] & {
+    put(row: HistoryStateRow): Promise<void>;
+    delete(tag: string): Promise<void>;
+  };
+  disbandCandidates: GroupReader["disbandCandidates"] & {
+    put(row: DisbandCandidateRow): Promise<void>;
+    /** Deletes every candidate. */
+    clear(): Promise<void>;
   };
   wrappers: GroupReader["wrappers"] & {
     put(row: WrapperRow): Promise<void>;

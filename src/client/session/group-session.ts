@@ -484,9 +484,13 @@ export class GroupSession {
     return {
       load: async () => {
         const record = await this.database.group();
+        const candidates = await this.database.disbandCandidates.all();
         return {
           request: record.disbandRequest,
-          convergence: record.disbandConvergence,
+          convergence: record.disbandConvergence && {
+            ...record.disbandConvergence,
+            candidates,
+          },
         };
       },
       saveRequest: async (request) => {
@@ -498,13 +502,16 @@ export class GroupSession {
       },
       saveConvergence: async (convergence) => {
         await this.#write(() =>
-          this.records.update({
-            disbandConvergence: convergence && {
-              ...convergence,
-              candidates: convergence.candidates.map((candidate) => ({
-                ...candidate,
-              })),
-            },
+          this.database.transaction(async (tx) => {
+            await tx.disbandCandidates.clear();
+            if (!convergence) {
+              await tx.updateGroup({ disbandConvergence: null });
+              return;
+            }
+            const { candidates, ...pass } = convergence;
+            await tx.updateGroup({ disbandConvergence: pass });
+            for (const candidate of candidates)
+              await tx.disbandCandidates.put({ ...candidate });
           }),
         );
       },
@@ -1275,11 +1282,12 @@ export class GroupSession {
       disbandRequest: null,
       disbandConvergence: null,
       disbandTombstone: null,
-      publication: null,
-      checkpoint: null,
+      historyRoot: null,
     };
     await this.database.transaction(async (tx) => {
-      for (const tag of tree.deletes) await tx.treeNodes.delete(tag);
+      await applyTreeWrite(tx, tree);
+      await tx.disbandCandidates.clear();
+      await tx.setPublication(null);
       await tx.wrappers.deleteBelow(Number.MAX_SAFE_INTEGER);
       await ConvergenceEffectLedger.clear(tx);
       for (const row of await tx.deliveries.withEvidence())
@@ -1523,7 +1531,8 @@ export class GroupSession {
       for (const row of await tx.messages.query({}))
         await tx.messages.delete(row.id);
       await applyTreeWrite(tx, tree);
-      await tx.updateGroup({ publication: null });
+      await tx.disbandCandidates.clear();
+      await tx.setPublication(null);
     });
     this.#deliveries.clear();
   }

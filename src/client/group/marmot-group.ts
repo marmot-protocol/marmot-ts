@@ -42,7 +42,10 @@ import type {
 import type { DisbandTombstone } from "../../engine/disband-tombstone.js";
 import { buildForkTreeView, type ForkTreeView } from "./fork-tree-view.js";
 import { logger } from "../../utils/debug.js";
-import type { MarmotGroupDatabase } from "../storage/database/types.js";
+import type {
+  HistoryStateRow,
+  MarmotGroupDatabase,
+} from "../storage/database/types.js";
 import {
   getMarmotGroupInfo,
   type MarmotGroupInfo,
@@ -1025,16 +1028,17 @@ export class MarmotGroup extends EventEmitter<MarmotGroupEvents> {
     database: SessionDatabase,
   ): GroupRuntime {
     const options = this.#options;
-    const records = session.records;
     const runtime = new GroupRuntime({
       welcomeDelivery: new NostrWelcomeDelivery({
         signer: this.signer,
         network: this.network,
       }),
       pendingPublications: new PendingPublicationStore({
-        get: () => records.get(),
-        update: (update) =>
-          session.persistPublication(() => records.update(update)),
+        get: () => session.database.publication(),
+        set: (row) =>
+          session.persistPublication(() =>
+            session.database.transaction((tx) => tx.setPublication(row)),
+          ),
       }),
       restorePending: (pending) => session.restorePendingPublication(pending),
       isApplied: (pending) =>
@@ -1155,7 +1159,13 @@ export class MarmotGroup extends EventEmitter<MarmotGroupEvents> {
       const runtime = this.#createRuntime(staged, stagedDatabase);
       await runtime.hydratePublication();
       const record = await memory.group();
-      const nodes = await memory.treeNodes.all!();
+      const nodes = await memory.historyNodes.all();
+      const states: HistoryStateRow[] = [];
+      for (const node of nodes) {
+        const state = await memory.historyStates.get(node.tag);
+        if (!state) throw new Error("GroupHistoryTree: staged state missing");
+        states.push(state);
+      }
       const purge = await HistoryTree.stagePurge(groupTreeStore(this.database));
       if ((await this.database.group()).disbandTombstone)
         throw new GroupTerminalError();
@@ -1168,8 +1178,14 @@ export class MarmotGroup extends EventEmitter<MarmotGroupEvents> {
       await this.database.transaction(async (tx) => {
         const current = await tx.group();
         if (current.disbandTombstone) throw new GroupTerminalError();
-        for (const tag of purge.deletes) await tx.treeNodes.delete(tag);
-        for (const node of nodes) await tx.treeNodes.put(node);
+        for (const tag of purge.deletes) {
+          await tx.historyNodes.delete(tag);
+          await tx.historyStates.delete(tag);
+        }
+        for (const node of nodes) await tx.historyNodes.put(node);
+        for (const state of states) await tx.historyStates.put(state);
+        await tx.disbandCandidates.clear();
+        await tx.setPublication(null);
         await tx.wrappers.deleteBelow(Number.MAX_SAFE_INTEGER);
         await ConvergenceEffectLedger.clear(tx);
         // Preserve rumor rows and non-secret delivery attribution, not replay
@@ -1187,14 +1203,13 @@ export class MarmotGroup extends EventEmitter<MarmotGroupEvents> {
           adoptionIds: options.adoptionId
             ? [...new Set([...(current.adoptionIds ?? []), options.adoptionId])]
             : current.adoptionIds,
-          checkpoint: record.checkpoint,
+          historyRoot: record.historyRoot ?? null,
           registryState: null,
           removed: null,
           removal: null,
           disbandRequest: null,
           disbandConvergence: null,
           disbandTombstone: null,
-          publication: null,
         });
         if (previous.destroyed || this.closedSignal.aborted)
           throw new Error("Group closed");

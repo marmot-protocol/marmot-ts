@@ -18,6 +18,8 @@
 
 ### Added
 
+- Run `marmotsd --profile NAME` in the foreground for debugging or under a service manager. `marmots` also starts this daemon automatically with the same Node or Bun runtime.
+
 - The new `filterDeletedKeyPackages()` helper screens verified key-package publications against the account’s signed slot deletions during invitation discovery.
 
 - `indexedDBDatabase()` and `sqliteDatabase()` storage adapters, each its own entry point (`@internet-privacy/marmot-ts/databases/indexeddb` and `/databases/sqlite`) so apps bundle only the one they import, and `memoryDatabase()` for tests. Every built-in adapter can list all rows of its tables and every stored group, including unregistered ones, for debugging and inspection; these listing methods are optional for custom adapters.

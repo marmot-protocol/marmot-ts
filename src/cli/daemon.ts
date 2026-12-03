@@ -26,7 +26,7 @@ import {
 } from "./rpc.js";
 import type { WatchOptions } from "./watch.js";
 
-const entry = fileURLToPath(new URL("./main.js", import.meta.url));
+const entry = fileURLToPath(new URL("./marmotsd.js", import.meta.url));
 const dist = dirname(dirname(entry));
 function fingerprint() {
   const hash = createHash("sha256");
@@ -70,6 +70,7 @@ function watchOptions(value: unknown): WatchOptions {
 }
 
 export async function runDaemon(dir: string) {
+  process.title = "marmotsd";
   prepareDirectory(dir);
   const path = socketPath(dir);
   const lock = await openConnection(join(dir, "daemon", "daemon.lock"));
@@ -141,7 +142,7 @@ export async function runDaemon(dir: string) {
                   runtime: process.versions.bun ? "bun" : "node",
                   version: process.versions.bun ?? process.versions.node,
                   executable: process.execPath,
-                  entry,
+                  entry: process.argv[1],
                   directory: dir,
                   build,
                   ...(p.checkBuild ? { stale: build !== fingerprint() } : {}),
@@ -309,7 +310,7 @@ export async function startDaemon(dir: string) {
   const log = join(dir, "daemon", "daemon.log");
   const fd = openSync(log, "a", 0o600);
   try {
-    const child = spawn(process.execPath, [entry, "-d", dir, "daemon", "run"], {
+    const child = spawn(process.execPath, [entry, "-d", dir], {
       detached: true,
       stdio: ["ignore", fd, fd],
     });

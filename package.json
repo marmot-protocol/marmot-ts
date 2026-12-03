@@ -4,7 +4,8 @@
   "type": "module",
   "description": "Marmot protocol implementation in TypeScript",
   "bin": {
-    "marmots": "./dist/cli/main.js"
+    "marmots": "./dist/cli/main.js",
+    "marmotsd": "./dist/cli/marmotsd.js"
   },
   "main": "dist/index.js",
   "types": "dist/index.d.ts",

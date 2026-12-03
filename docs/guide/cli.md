@@ -59,6 +59,8 @@ A fresh cursor starts at the current local position. `ready` means the watch is 
 
 `config set-relays` persists the relay URLs and restarts the profile daemon. `key-package ensure` advertises the account's relay lists and publishes its key package. Reads such as `invite list` and `message list` return locally available records while background sync continues.
 
+For a foreground daemon, run `marmotsd --profile bob` (or `bun dist/cli/marmotsd.js --profile bob` from a checkout). A service manager can launch the same command and stop it with SIGTERM. Use `marmots --profile bob daemon start` for a detached daemon.
+
 After rebuilding, run `daemon status --json` to inspect the executable, runtime, build fingerprint, and staleness. `daemon restart` starts the invoking build and runtime. Ctrl-C ends a watch. To finish a test run, stop each profile with `daemon stop`.
 
 With the test relay running, exercise the built binary end to end from the repository:

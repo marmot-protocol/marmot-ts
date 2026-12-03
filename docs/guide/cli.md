@@ -69,3 +69,21 @@ MARMOTS_TEST_RELAY=ws://127.0.0.1:10547/ pnpm vitest run src/cli/__tests__/live-
 ```
 
 The test creates two disposable profiles, accepts an invitation, checks the first message ID, and resumes a cursor after the receiver has been offline.
+
+## Check compatibility with White Noise
+
+The same loopback relay can host a `wn` peer. We exercised both invitation directions against MDK commit `7f75a15dc` (`wn-cli 0.21.0-dev`). Build the peer from the repository root:
+
+```sh
+(cd refs/mdk && cargo build --locked -p wn-cli --bins --features test-policy-overrides)
+export PATH="$PWD/refs/mdk/target/debug:$PATH"
+export WN_HOME="$(mktemp -d)" WN_SECRET_STORE=file WN_ALLOW_LOOPBACK_RELAYS=1
+export WN_RELAY=ws://127.0.0.1:10547/
+export WN_DEV_DISCOVERY_INDEXERS="$WN_RELAY"
+wn daemon start --discovery-relays "$WN_RELAY" --default-account-relays "$WN_RELAY"
+wn --json create-identity
+```
+
+Use the returned `result.account_id` as the recipient of `marmots invite send`. Inspect the invitation with `wn groups invites` and join with `wn groups accept GROUP`. To exercise the other direction, run `wn groups create "WN test" "$marmots_pubkey"`, then preview and accept the invite from `marmots`.
+
+In each group, arm a `marmots watch` before running `wn messages send GROUP TEXT` and compare the received message ID and author. Send a reply with `marmots message send` and check `wn messages list GROUP`. Pass the group ID exactly as the founding client returned it. Stop the White Noise daemon with `wn daemon stop` after both exchanges.

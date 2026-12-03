@@ -24,6 +24,7 @@ import {
   checkKeyPackageProposalsTag,
   createDeleteKeyPackageEvent,
   createKeyPackageEvent,
+  filterDeletedKeyPackages,
   getKeyPackage,
   getKeyPackageIdentifier,
   getKeyPackageLifetime,
@@ -1130,5 +1131,40 @@ describe("evaluateKeyPackageForGroup — Lifetime check (WIRE-01)", () => {
       );
       expect(result.eligible).toBe(true);
     });
+  });
+});
+
+describe("filterDeletedKeyPackages", () => {
+  it("accepts a newer replacement, ignores foreign deletions and matches every a tag through its timestamp", async () => {
+    const signer = testAccount(0).signer;
+    const pubkey = await signer.getPublicKey();
+    const slot = `30443:${pubkey}:${mockD}`;
+    const candidate = {
+      kind: 30443,
+      tags: [["d", mockD]],
+      content: "",
+      created_at: 10,
+    };
+    const before = await signer.signEvent(candidate);
+    const after = await signer.signEvent({ ...candidate, created_at: 11 });
+    const deletion = await signer.signEvent({
+      kind: 5,
+      tags: [
+        ["a", "unrelated"],
+        ["a", slot, "wss://hint.example"],
+        ["e", after.id],
+      ],
+      content: "",
+      created_at: 10,
+    });
+    const foreign = await testAccount(1).signer.signEvent({
+      kind: 5,
+      tags: [["a", slot]],
+      content: "",
+      created_at: 12,
+    });
+    expect(
+      filterDeletedKeyPackages([after, before, foreign, deletion]),
+    ).toEqual([after]);
   });
 });

@@ -18,6 +18,8 @@
 
 ### Added
 
+- The new `filterDeletedKeyPackages()` helper screens verified key-package publications against the account’s signed slot deletions during invitation discovery.
+
 - `indexedDBDatabase()` and `sqliteDatabase()` storage adapters, each its own entry point (`@internet-privacy/marmot-ts/databases/indexeddb` and `/databases/sqlite`) so apps bundle only the one they import, and `memoryDatabase()` for tests. Every built-in adapter can list all rows of its tables and every stored group, including unregistered ones, for debugging and inspection; these listing methods are optional for custom adapters.
 - `group.database.messages.query()` takes any Nostr filter, including NIP-91 `&` tags and NIP-50 `search`, and every adapter answers it in the database, so `group.store` queries preserve tag matching and per-filter limits. The IndexedDB adapter intersects small index clauses and walks tag, kind and author indexes newest first, so limited queries read only the rows they return. Custom adapters can reuse `compileMessageFilter`, `matchesMessage`, `selectMessages` and `indexTags` to match the built-in semantics.
 - Optional `NostrNetworkInterface.backfill()` lets adapters retrieve group history using negentropy or their own pagination, with per-relay completeness and safe cursor advancement; existing adapters keep the paginated fallback, and the OpenTUI example uses Applesauce's sync loader.

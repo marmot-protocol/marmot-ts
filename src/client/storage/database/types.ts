@@ -348,6 +348,8 @@ export interface GroupReader {
     get(tag: string): Promise<HistoryNodeRow | undefined>;
   };
   historyStates: {
+    /** All rows, ordered by tag. */
+    all?(): Promise<HistoryStateRow[]>;
     get(tag: string): Promise<HistoryStateRow | undefined>;
   };
   disbandCandidates: {

@@ -116,6 +116,10 @@ function groupReader(tables: () => Tables): GroupReader {
       get: async (tag) => get<HistoryNodeRow>(tables(), "historyNodes", tag),
     },
     historyStates: {
+      all: async () =>
+        rows<HistoryStateRow>(tables(), "historyStates").sort(
+          byKey((row) => row.tag),
+        ),
       get: async (tag) => get<HistoryStateRow>(tables(), "historyStates", tag),
     },
     disbandCandidates: {

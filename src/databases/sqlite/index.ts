@@ -602,6 +602,13 @@ function groupReader(p: string, gid: string, execute: Execute): GroupReader {
       },
     },
     historyStates: {
+      all: async () =>
+        (
+          await execute(
+            `SELECT * FROM ${p}history_states WHERE gid = ? ORDER BY tag`,
+            [gid],
+          )
+        ).map(historyStateFromRow),
       get: async (tag) => {
         const row = await one(
           `SELECT * FROM ${p}history_states WHERE gid = ? AND tag = ?`,
@@ -1024,6 +1031,7 @@ class SQLiteGroupDatabase implements MarmotGroupDatabase {
       get: (tag) => read((r) => r.historyNodes.get(tag)),
     };
     this.historyStates = {
+      all: () => read((r) => r.historyStates.all!()),
       get: (tag) => read((r) => r.historyStates.get(tag)),
     };
     this.disbandCandidates = {

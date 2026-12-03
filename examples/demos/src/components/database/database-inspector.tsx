@@ -77,7 +77,10 @@ async function readInspection(database: MarmotDatabase) {
     groupIds.map(async (id) => {
       const names = [
         "group",
-        "treeNodes",
+        "publication",
+        "historyNodes",
+        "historyStates",
+        "disbandCandidates",
         "wrappers",
         "effects",
         "backfill",
@@ -90,9 +93,15 @@ async function readInspection(database: MarmotDatabase) {
           return await Promise.all([
             // The public API always exposes a singleton, even when it is {}.
             readTable(id, "group", async () => [await group.group()]),
+            readTable(id, "publication", async () => {
+              const row = await group.publication();
+              return row ? [row] : [];
+            }),
             ...(
               [
-                "treeNodes",
+                "historyNodes",
+                "historyStates",
+                "disbandCandidates",
                 "wrappers",
                 "effects",
                 "backfill",

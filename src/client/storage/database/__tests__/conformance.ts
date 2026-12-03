@@ -238,6 +238,7 @@ export function runDatabaseConformance(
       await db.transaction(async (tx) => {
         for (const key of ["z", "a"]) {
           await tx.historyNodes.put(historyNode(key));
+          await tx.historyStates.put(historyState(key));
           await tx.disbandCandidates.put(candidate(key));
           await tx.wrappers.put({ id: key, epoch: 1, outcome: "stale" });
           await tx.effects.put(
@@ -252,6 +253,7 @@ export function runDatabaseConformance(
         expect(await tx.historyNodes.all()).toHaveLength(2);
         expect(await tx.disbandCandidates.all()).toHaveLength(2);
         for (const table of [
+          tx.historyStates,
           tx.wrappers,
           tx.effects,
           tx.backfill,
@@ -275,6 +277,7 @@ export function runDatabaseConformance(
         (await db.disbandCandidates.all()).map((row) => row.commitDigest),
       ).toEqual(["a", "z"]);
       for (const [table, key] of [
+        [db.historyStates, "tag"],
         [db.wrappers, "id"],
         [db.effects, "digest"],
         [db.backfill, "relay"],
@@ -299,6 +302,14 @@ export function runDatabaseConformance(
         expectBytes(
           (await db.disbandCandidates.all())[0]!.commitMessage,
           bytes(5),
+        );
+      }
+      if (db.historyStates.all) {
+        const rows = await db.historyStates.all();
+        rows[0]!.snapshot[0] = 99;
+        expectBytes(
+          (await db.historyStates.get("a"))!.snapshot,
+          bytes(1, 2, 3),
         );
       }
       if (db.messages.all) {
@@ -328,6 +339,7 @@ export function runDatabaseConformance(
       for (const table of [
         database.account.invites,
         db.historyNodes,
+        db.historyStates,
         db.disbandCandidates,
         db.wrappers,
         db.effects,
@@ -340,6 +352,7 @@ export function runDatabaseConformance(
       await expect(
         db.transaction(async (tx) => {
           await tx.historyNodes.put(historyNode("rolled-back"));
+          await tx.historyStates.put(historyState("rolled-back"));
           await tx.disbandCandidates.put(candidate("rolled-back"));
           await tx.wrappers.put({
             id: "rolled-back",
@@ -362,6 +375,7 @@ export function runDatabaseConformance(
       for (const table of [
         database.account.invites,
         db.historyNodes,
+        db.historyStates,
         db.disbandCandidates,
         db.wrappers,
         db.effects,

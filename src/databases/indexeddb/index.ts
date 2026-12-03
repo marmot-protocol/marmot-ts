@@ -455,6 +455,7 @@ function groupReader(store: StoreSource): GroupReader {
       get: (tag) => get<HistoryNodeRow>("historyNodes", tag),
     },
     historyStates: {
+      all: () => all<HistoryStateRow>("historyStates"),
       get: (tag) => get<HistoryStateRow>("historyStates", tag),
     },
     disbandCandidates: {

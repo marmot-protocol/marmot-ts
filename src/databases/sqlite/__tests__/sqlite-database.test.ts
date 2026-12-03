@@ -169,6 +169,6 @@ it.skipIf(!sqlite)(
     expect(await reopened.messageFeed.read(groupId, resumed)).toEqual([]);
     await reopened.groups.drop(groupId);
     expect(await reopened.messageFeed.open(groupId, "consumer")).toBe(0);
-    expect(await reopened.groups.list()).toEqual([]);
+    expect(await reopened.groups.list?.()).toEqual([]);
   },
 );

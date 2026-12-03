@@ -57,6 +57,8 @@ A fresh cursor starts at the current local position. `ready` means the watch is 
 
 `--profile bob` uses `$MARMOTS_HOME/profiles/bob`. By default, `MARMOTS_HOME` is `$XDG_DATA_HOME/marmots` or `~/.local/share/marmots`. For a disposable participant, `-d DIRECTORY` uses exactly that directory. The profile holds `config.json`, a private `signer.json`, `marmot.sqlite` and the socket, lock, and log under `daemon/`. The database contains MLS keys and decrypted messages.
 
+A group admin can run `marmots group set-relays GROUP URL...` to replace the group’s relay list. An active `watch` follows the change.
+
 `config set-relays` persists the relay URLs and restarts the profile daemon. `key-package ensure` advertises the account's relay lists and publishes its key package. Reads such as `invite list` and `message list` return locally available records while background sync continues.
 
 For a foreground daemon, run `marmotsd --profile bob` (or `bun dist/cli/marmotsd.js --profile bob` from a checkout). A service manager can launch the same command and stop it with SIGTERM. Use `marmots --profile bob daemon start` for a detached daemon.

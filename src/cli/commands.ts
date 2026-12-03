@@ -9,7 +9,7 @@ config get | set-relays URL...
 signer generate | status
 profile set --name NAME | get [PUBKEY]
 key-package ensure | list
-group create NAME | info GROUP | list | promote GROUP PUBKEY
+group create NAME | info GROUP | list | promote GROUP PUBKEY | set-relays GROUP URL...
 invite send GROUP PUBKEY | list | preview INVITE | accept INVITE
 message send GROUP TEXT | send GROUP --stdin | list GROUP [--limit N]
 watch GROUP [--cursor NAME] [--once] [--timeout 30s]
@@ -29,6 +29,7 @@ export const methods = [
   "group.create",
   "group.info",
   "group.promote",
+  "group.set-relays",
   "group.list",
   "invite.send",
   "invite.list",
@@ -148,6 +149,12 @@ export async function parseCommand(
     case "config.set-relays":
       arity(1, Infinity);
       return { command, params: { relays: relayUrls(operands) } };
+    case "group.set-relays":
+      arity(2, Infinity);
+      return {
+        command,
+        params: { groupId: operands[0], relays: relayUrls(operands.slice(1)) },
+      };
     case "group.create":
       arity(1);
       return { command, params: { name: operands[0] } };

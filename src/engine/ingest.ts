@@ -46,6 +46,7 @@ import {
   isAppPayloadExpired,
 } from "../core/retained-history.js";
 import {
+  type CapturedCommit,
   requiredComponentIdsOf,
   resolveCapturedCommitLegality,
   validatePreApplyProposals,
@@ -632,54 +633,63 @@ export async function* ingestEnvelopes<TEnvelope>(
         continue;
       }
 
-      let parentForAuth = ctx.getState();
-      // Expired applications still require MLS authentication before a stale
-      // disposition. A finite application window may have released the live
-      // former receiver while Infinity or an exact recovery pin retains its
-      // canonical source snapshot. Authenticate an independent copy only: the
-      // stale guard below must never adopt this old state or consume live keys.
-      const sourceEpoch = framedEpoch(message);
-      const tipEpoch = Number(parentForAuth.groupContext.epoch);
-      if (
-        framedContentType(message) === contentTypes.application &&
-        sourceEpoch !== undefined &&
-        Number.isSafeInteger(Number(sourceEpoch)) &&
-        Number.isSafeInteger(tipEpoch) &&
-        !parentForAuth.historicalReceiverData.has(sourceEpoch) &&
-        isAppPayloadExpired(
-          Number(sourceEpoch),
-          tipEpoch,
-          ctx.appPayloadPastEpochLimit ??
-            DEFAULT_CONVERGENCE_POLICY.appPayloadPastEpochLimit,
-        )
-      ) {
-        const retainedSource = ctx.retained.stateAt(Number(sourceEpoch));
+      let initial: ClientState;
+      let parentForAuth: ClientState;
+      let result: ProcessMessageResult;
+      let captured: CapturedCommit;
+      // A local send can advance our sender ratchet during decryption.
+      // Never install receive state derived from an earlier ratchet snapshot.
+      do {
+        initial = ctx.getState();
+        parentForAuth = initial;
+        // Expired applications still require MLS authentication before a stale
+        // disposition. A finite application window may have released the live
+        // former receiver while Infinity or an exact recovery pin retains its
+        // canonical source snapshot. Authenticate an independent copy only: the
+        // stale guard below must never adopt this old state or consume live keys.
+        const sourceEpoch = framedEpoch(message);
+        const tipEpoch = Number(parentForAuth.groupContext.epoch);
         if (
-          retainedSource?.groupContext.epoch === sourceEpoch &&
-          bytesToHex(retainedSource.groupContext.groupId) ===
-            bytesToHex(parentForAuth.groupContext.groupId)
-        )
-          parentForAuth = deserializeClientState(
-            serializeClientState(retainedSource),
-          );
-      }
-      const capture = withCapturedProposals(
-        ctx.createAdminCallback(parentForAuth),
-      );
+          framedContentType(message) === contentTypes.application &&
+          sourceEpoch !== undefined &&
+          Number.isSafeInteger(Number(sourceEpoch)) &&
+          Number.isSafeInteger(tipEpoch) &&
+          !parentForAuth.historicalReceiverData.has(sourceEpoch) &&
+          isAppPayloadExpired(
+            Number(sourceEpoch),
+            tipEpoch,
+            ctx.appPayloadPastEpochLimit ??
+              DEFAULT_CONVERGENCE_POLICY.appPayloadPastEpochLimit,
+          )
+        ) {
+          const retainedSource = ctx.retained.stateAt(Number(sourceEpoch));
+          if (
+            retainedSource?.groupContext.epoch === sourceEpoch &&
+            bytesToHex(retainedSource.groupContext.groupId) ===
+              bytesToHex(parentForAuth.groupContext.groupId)
+          )
+            parentForAuth = deserializeClientState(
+              serializeClientState(retainedSource),
+            );
+        }
+        const capture = withCapturedProposals(
+          ctx.createAdminCallback(parentForAuth),
+        );
 
-      const result = await processMessage({
-        context: {
-          cipherSuite: ctx.ciphersuite,
-          authService: marmotAuthService,
-          clientConfig: defaultMarmotClientConfig,
-          externalPsks: {},
-        },
-        state: parentForAuth,
-        message,
-        callback: capture.callback,
-      });
+        result = await processMessage({
+          context: {
+            cipherSuite: ctx.ciphersuite,
+            authService: marmotAuthService,
+            clientConfig: defaultMarmotClientConfig,
+            externalPsks: {},
+          },
+          state: parentForAuth,
+          message,
+          callback: capture.callback,
+        });
 
-      const captured = capture.take();
+        captured = capture.take();
+      } while (ctx.getState() !== initial);
 
       if (result.kind === "newState" && result.actionTaken === "reject") {
         // D-09/D-10 (UPD-04): a standalone Add proposal with a missing or

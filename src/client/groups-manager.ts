@@ -935,17 +935,36 @@ export class GroupsManager extends EventEmitter<GroupsManagerEvents> {
     backfillBounds(options);
     const records = new Map<
       string,
-      { controller: AbortController; sub?: Unsubscribable }
+      { controller: AbortController; sub?: Unsubscribable; release: () => void }
     >();
 
     const connect = (group: MarmotGroup) => {
       if (group.status === "removed" || group.status === "disbanded") return;
       if (records.has(group.idStr)) return;
       if (options?.signal?.aborted) return;
-      const record: { controller: AbortController; sub?: Unsubscribable } = {
+      const route = () => {
+        const data = group.groupData;
+        return JSON.stringify([
+          data?.nostrGroupId && bytesToHex(data.nostrGroupId),
+          data?.relays,
+        ]);
+      };
+      const initialRoute = route();
+      const onStateChanged = () => {
+        if (initialRoute === route()) return;
+        disconnect(group.id);
+        connect(group);
+      };
+      const record: {
+        controller: AbortController;
+        sub?: Unsubscribable;
+        release: () => void;
+      } = {
         controller: new AbortController(),
+        release: () => group.off("stateChanged", onStateChanged),
       };
       records.set(group.idStr, record);
+      group.on("stateChanged", onStateChanged);
       void this.#connectGroup(group, {
         ...options,
         signal: record.controller.signal,
@@ -956,7 +975,7 @@ export class GroupsManager extends EventEmitter<GroupsManagerEvents> {
         })
         .catch((err) => {
           log("connectAll: failed to connect %s: %o", group.idStr, err);
-          if (records.get(group.idStr) === record) records.delete(group.idStr);
+          if (records.get(group.idStr) === record) disconnect(group.id);
         });
     };
 
@@ -964,6 +983,7 @@ export class GroupsManager extends EventEmitter<GroupsManagerEvents> {
       const hex = bytesToHex(groupId);
       const record = records.get(hex);
       if (!record) return;
+      record.release();
       record.controller.abort();
       record.sub?.unsubscribe();
       records.delete(hex);
@@ -994,6 +1014,7 @@ export class GroupsManager extends EventEmitter<GroupsManagerEvents> {
       this.off("removed", disconnect);
       this.off("disbanded", disconnect);
       for (const record of records.values()) {
+        record.release();
         record.controller.abort();
         record.sub?.unsubscribe();
       }

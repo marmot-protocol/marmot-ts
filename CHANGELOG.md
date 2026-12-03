@@ -18,6 +18,8 @@
 
 ### Added
 
+- Change a group’s relay list with `marmots group set-relays GROUP URL...`. Connected clients using `connectAll()` follow group routing changes and continue receiving messages on the new relays.
+
 - Group admins can grant admin rights to an existing member with `marmots group promote GROUP PUBKEY`.
 
 - Run `marmotsd --profile NAME` in the foreground for debugging or under a service manager. `marmots` also starts this daemon automatically with the same Node or Bun runtime.
@@ -35,6 +37,8 @@
 - SQLite clients can read retained group messages in local commit order and save consumer positions through `sqliteDatabase().messageFeed`. Existing v4 databases acquire the feed on first open.
 
 ### Fixed
+
+- Concurrent sends and receives in one group now preserve MLS ratchet updates, so peers can decrypt messages exchanged during a burst.
 
 - `ensurePublished()` retries a failed advertisement with the existing private key package and republishes the signed event when relay destinations change. Concurrent startup calls can share the same published package.
 

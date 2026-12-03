@@ -442,6 +442,7 @@ export class MarmotGroupEngine<TEnvelope> {
    * before ingest; this covers the re-wrapped case.
    */
   readonly #sentContentIds = new Map<string, number>();
+  #applicationRatchet: Promise<void> = Promise.resolve();
 
   readonly #onStateChanged?: (state: ClientState) => void;
   readonly #onChanged?: () => void;
@@ -1413,6 +1414,90 @@ export class MarmotGroupEngine<TEnvelope> {
     }
   }
 
+  /** Reserve a distinct sender generation before handing ciphertext to the transport. */
+  async #encryptApplication(
+    intent: Extract<SendIntent, { kind: "applicationMessage" }>,
+  ) {
+    while (true) {
+      this.#assertOutboundIntentAllowed();
+      const sourceState = this.state;
+      if (
+        intent.expectedParent !== undefined &&
+        intent.expectedParent !== mediaSourceStateToken(sourceState)
+      )
+        throw new StaleMediaPreparationError();
+      let outgoing: ReturnType<typeof deserializeApplicationData> | undefined;
+      try {
+        outgoing = deserializeApplicationData(intent.payload);
+      } catch {
+        /* Opaque app bytes remain supported. */
+      }
+      if (outgoing?.kind === 9) {
+        const mediaTags = outgoing.tags.filter((tag) => tag[0] === "imeta");
+        if (mediaTags.length) {
+          if (intent.expectedParent === undefined)
+            throw new Error(
+              "Media messages require expectedParent from media preparation",
+            );
+          const policy = getEncryptedMediaPolicy(
+            sourceState.groupContext.extensions,
+          );
+          if (!policy) throw new Error("Encrypted media v2 is not enabled");
+          for (const tag of mediaTags) {
+            const reference = parseMediaImetaTag(tag);
+            if (
+              !reference ||
+              reference.locators.some(
+                (locator) => !policy.allowedLocatorKinds.includes(locator.kind),
+              )
+            )
+              throw new Error(
+                "Invalid or out-of-policy outbound v2 attachment",
+              );
+          }
+        }
+      }
+      let expiration: bigint | undefined;
+      try {
+        const { created_at } = deserializeApplicationData(intent.payload);
+        const retention = getMessageRetention(
+          sourceState.groupContext.extensions,
+        );
+        const u64Max = (1n << 64n) - 1n;
+        if (
+          Number.isSafeInteger(created_at) &&
+          created_at >= 0 &&
+          retention !== undefined &&
+          retention > 0n &&
+          retention <= u64Max
+        ) {
+          const sum = BigInt(created_at) + retention;
+          if (sum <= u64Max) expiration = sum;
+        }
+      } catch {
+        // Expiry is advisory: opaque/invalid payloads or policy cannot supply
+        // a hint, but must not fail an otherwise valid MLS send.
+      }
+      const { newState, message } = await createApplicationMessage({
+        context: {
+          cipherSuite: this.ciphersuite,
+          authService: marmotAuthService,
+          clientConfig: defaultMarmotClientConfig,
+          externalPsks: {},
+        },
+        state: sourceState,
+        message: intent.payload,
+      });
+
+      // State may advance while the asynchronous MLS operation is in flight.
+      // Discard unpublished ciphertext and recheck policy against the current state.
+      if (this.state !== sourceState) continue;
+      this.#rememberSent(message);
+      this.#setState(newState);
+      return { sourceState, newState, message, expiration };
+    }
+  }
+
   async #prepareSend(
     intent: SendIntent,
     wrap: GroupPeeler<TEnvelope>["wrapGroupMessage"],
@@ -1426,81 +1511,15 @@ export class MarmotGroupEngine<TEnvelope> {
     this.#assertOutboundIntentAllowed();
     switch (intent.kind) {
       case "applicationMessage": {
-        const sourceState = this.state;
-        if (
-          intent.expectedParent !== undefined &&
-          intent.expectedParent !== mediaSourceStateToken(sourceState)
-        )
-          throw new StaleMediaPreparationError();
-        let outgoing: ReturnType<typeof deserializeApplicationData> | undefined;
-        try {
-          outgoing = deserializeApplicationData(intent.payload);
-        } catch {
-          /* Opaque app bytes remain supported. */
-        }
-        if (outgoing?.kind === 9) {
-          const mediaTags = outgoing.tags.filter((tag) => tag[0] === "imeta");
-          if (mediaTags.length) {
-            if (intent.expectedParent === undefined)
-              throw new Error(
-                "Media messages require expectedParent from media preparation",
-              );
-            const policy = getEncryptedMediaPolicy(
-              sourceState.groupContext.extensions,
-            );
-            if (!policy) throw new Error("Encrypted media v2 is not enabled");
-            for (const tag of mediaTags) {
-              const reference = parseMediaImetaTag(tag);
-              if (
-                !reference ||
-                reference.locators.some(
-                  (locator) =>
-                    !policy.allowedLocatorKinds.includes(locator.kind),
-                )
-              )
-                throw new Error(
-                  "Invalid or out-of-policy outbound v2 attachment",
-                );
-            }
-          }
-        }
-        let expiration: bigint | undefined;
-        try {
-          const { created_at } = deserializeApplicationData(intent.payload);
-          const retention = getMessageRetention(
-            sourceState.groupContext.extensions,
-          );
-          const u64Max = (1n << 64n) - 1n;
-          if (
-            Number.isSafeInteger(created_at) &&
-            created_at >= 0 &&
-            retention !== undefined &&
-            retention > 0n &&
-            retention <= u64Max
-          ) {
-            const sum = BigInt(created_at) + retention;
-            if (sum <= u64Max) expiration = sum;
-          }
-        } catch {
-          // Expiry is advisory: opaque/invalid payloads or policy cannot supply
-          // a hint, but must not fail an otherwise valid MLS send.
-        }
-        const { newState, message } = await createApplicationMessage({
-          context: {
-            cipherSuite: this.ciphersuite,
-            authService: marmotAuthService,
-            clientConfig: defaultMarmotClientConfig,
-            externalPsks: {},
-          },
-          state: sourceState,
-          message: intent.payload,
-        });
-
-        this.#rememberSent(message);
-        // Consume the sender generation before fallible wrapping. A later
-        // epoch advance must never be overwritten when this await completes,
-        // and failed wrapping must not make a generation reusable.
-        this.#setState(newState);
+        const preparation = this.#applicationRatchet.then(() =>
+          this.#encryptApplication(intent),
+        );
+        this.#applicationRatchet = preparation.then(
+          () => {},
+          () => {},
+        );
+        const { sourceState, newState, message, expiration } =
+          await preparation;
         const envelope = await wrap(message, sourceState, { expiration });
         this.#delivered.record({
           epoch: Number(newState.groupContext.epoch),

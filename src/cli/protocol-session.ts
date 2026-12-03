@@ -66,6 +66,38 @@ export function protocolMethods(getLive: () => Promise<LiveSession>) {
       const { client } = await getLive();
       return groupDto(await client.groups.get(groupId));
     },
+    "group.set-relays": async ({
+      groupId,
+      relays,
+    }: {
+      groupId: string;
+      relays: string[];
+    }) => {
+      const { client, pubkey } = await getLive();
+      const group = await client.groups.get(groupId);
+      const expectedParent = group.session.parentToken;
+      const policy = group.snapshot.groupData;
+      if (!policy?.adminPubkeys.includes(pubkey))
+        throw new Error("Only group admins can change relays");
+      const matches = () => {
+        const actual = group.relays;
+        return (
+          actual?.length === relays.length &&
+          relays.every((r) => actual.includes(r))
+        );
+      };
+      if (!matches()) {
+        const response = await client.groups.commit(groupId, {
+          expectedParent,
+          extraProposals: [Proposals.proposeUpdateMetadata({ relays })],
+        });
+        if (!Object.values(response).some((r) => r.ok) || !matches())
+          throw new Error(
+            "Relay change is pending. Check group info before retrying",
+          );
+      }
+      return groupDto(group);
+    },
     "group.promote": async ({
       groupId,
       pubkey,

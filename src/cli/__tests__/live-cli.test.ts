@@ -101,14 +101,47 @@ it.skipIf(!relay)(
       expect(again.epoch).toBe(promoted.epoch);
       let firstId: string | undefined;
       const first = await bob.watch(groupId, async () => {
-        firstId = (await alice.call("message", "send", groupId, "hello"))
-          .messageId;
+        const nextRelay = process.env.MARMOTS_TEST_SECOND_RELAY;
+        if (nextRelay) {
+          const changed = await alice.call(
+            "group",
+            "set-relays",
+            groupId,
+            nextRelay,
+          );
+          expect(changed.relays).toEqual([nextRelay]);
+        }
+        const sent = await alice.call("message", "send", groupId, "hello");
+        if (nextRelay) expect(sent.relays).toEqual([nextRelay]);
+        firstId = sent.messageId;
       });
       expect(first).toMatchObject({
         messageId: firstId,
         content: "hello",
         groupId,
       });
+      if (process.env.MARMOTS_TEST_SECOND_RELAY) {
+        const sent = await Promise.all(
+          Array.from({ length: 16 }, (_, i) =>
+            (i % 2 ? alice : bob).call(
+              "message",
+              "send",
+              groupId,
+              "burst " + i,
+            ),
+          ),
+        );
+        const expected = sent
+          .filter((_, i) => i % 2 === 1)
+          .map((result) => result.messageId);
+        const received = [];
+        for (let i = 0; i < expected.length; i++) {
+          const record = await bob.watch(groupId, async () => {});
+          if (record.type === "message") received.push(record.messageId);
+        }
+        expect(new Set(expected).size).toBe(8);
+        expect(received.sort()).toEqual(expected.sort());
+      }
       await bob.call("daemon", "stop");
       const offline = await alice.call(
         "message",

@@ -29,6 +29,7 @@ export default defineConfig({
           { text: "Network", link: "/client/network" },
           { text: "Storage", link: "/client/storage" },
           { text: "Multiple Accounts", link: "/client/multi-account" },
+          { text: "Migrating from v0.9", link: "/client/migrating-from-v0.9" },
         ],
       },
       {

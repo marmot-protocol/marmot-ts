@@ -143,6 +143,10 @@ Requirements:
 
 The IndexedDB and SQLite adapters in `src/databases` are complete reference implementations, and both pass the same conformance suite as the in-memory database.
 
+## Upgrading from v0.9
+
+`migrateV09Database()` from `@internet-privacy/marmot-ts/databases/migrate-v0.9` copies the v0.9 key-value stores into any `MarmotDatabase`. See [Migrating from v0.9](/client/migrating-from-v0.9).
+
 ## Next steps
 
 - [History](/client/history): reading decrypted messages

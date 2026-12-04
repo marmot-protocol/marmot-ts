@@ -64,24 +64,19 @@ async function drain(gen: AsyncIterable<unknown>): Promise<void> {
 
 /** What one group transaction wrote. */
 type TxRecord = {
-  meta: Map<string, Uint8Array | null>;
+  /** Group-record fields the transaction updated. */
+  group: Set<string>;
   nodePuts: Set<string>;
   nodeDeletes: Set<string>;
+  statePuts: Set<string>;
 };
 
-/** The checkpoint a transaction wrote, if any. */
-function checkpointOf(record: TxRecord) {
-  const bytes = record.meta.get("tree");
-  return bytes && bytes[0] === 2
-    ? JSON.parse(new TextDecoder().decode(bytes.subarray(1)))
-    : undefined;
-}
-
-/** A checkpoint-only write (retention authority published on its own). */
-const isCheckpointOnly = (record: TxRecord) =>
-  record.meta.has("tree") &&
-  record.nodePuts.size === 0 &&
-  record.nodeDeletes.size === 0;
+/**
+ * The retention commit: it moves (or rewrites) the root together with the
+ * retained snapshots and the deletion of pruned nodes, in one transaction.
+ */
+const isRetentionCommit = (record: TxRecord) =>
+  record.group.has("historyRoot") && !record.group.has("state");
 
 /**
  * Intercepts a group database's transactions. `inside` runs inside the
@@ -100,33 +95,34 @@ function interceptTransactions(
   const transaction: MarmotGroupDatabase["transaction"] = original.bind(db);
   db.transaction = async (fn) => {
     const record: TxRecord = {
-      meta: new Map(),
+      group: new Set(),
       nodePuts: new Set(),
       nodeDeletes: new Set(),
+      statePuts: new Set(),
     };
     const result = await transaction(async (tx) => {
       const value = await fn({
         ...tx,
-        meta: {
-          ...tx.meta,
-          set: (key, bytes) => {
-            record.meta.set(key, bytes);
-            return tx.meta.set(key, bytes);
-          },
-          delete: (key) => {
-            record.meta.set(key, null);
-            return tx.meta.delete(key);
-          },
+        updateGroup: (update) => {
+          for (const key of Object.keys(update)) record.group.add(key);
+          return tx.updateGroup(update);
         },
-        treeNodes: {
-          ...tx.treeNodes,
+        historyNodes: {
+          ...tx.historyNodes,
           put: (row) => {
             record.nodePuts.add(row.tag);
-            return tx.treeNodes.put(row);
+            return tx.historyNodes.put(row);
           },
           delete: (tag) => {
             record.nodeDeletes.add(tag);
-            return tx.treeNodes.delete(tag);
+            return tx.historyNodes.delete(tag);
+          },
+        },
+        historyStates: {
+          ...tx.historyStates,
+          put: (row) => {
+            record.statePuts.add(row.tag);
+            return tx.historyStates.put(row);
           },
         },
       });
@@ -159,26 +155,18 @@ function faultOnce(
 }
 
 async function setState(db: MarmotGroupDatabase, bytes: Uint8Array) {
-  await db.transaction((tx) => tx.meta.set("state", bytes));
+  await db.transaction((tx) => tx.updateGroup({ state: bytes }));
 }
 
-async function readCheckpoint(db: MarmotGroupDatabase) {
-  const bytes = (await db.meta.get("tree"))!;
-  return JSON.parse(new TextDecoder().decode(bytes.subarray(1)));
-}
-
-async function writeCheckpoint(db: MarmotGroupDatabase, value: unknown) {
-  const encoded = new TextEncoder().encode(JSON.stringify(value));
-  const bytes = new Uint8Array(encoded.length + 1);
-  bytes[0] = 2;
-  bytes.set(encoded, 1);
-  await db.transaction((tx) => tx.meta.set("tree", bytes));
+/** Persisted node tags, sorted. */
+async function storedTags(db: MarmotGroupDatabase): Promise<string[]> {
+  return (await db.historyNodes.all()).map((row) => row.tag).sort();
 }
 
 /** Registers a group row so the registry can load it from a client database. */
 async function registerGroup(database: MarmotDatabase, gid: string) {
   await database.account.transaction((tx) =>
-    tx.groups.put({ id: gid, status: "active", value: new Uint8Array() }),
+    tx.groups.put({ id: gid, status: "active" }),
   );
 }
 
@@ -235,105 +223,100 @@ describe("history tree persistence across restart", () => {
     },
   );
 
-  // Garbage deletion of state/edge/commit nodes now commits as one cleanup batch.
-  for (const boundary of ["checkpoint", "cleanup"])
-    it(`fences ingest, send, confirmation and settlement while ${boundary} publication/deletion is paused`, async () => {
-      const f = await linearFixture();
-      const options = {
-        ciphersuite: f.impl,
-        database: f.db,
-        convergencePolicy: {
-          ...DEFAULT_CONVERGENCE_POLICY,
-          maxRewindCommits: 2,
-          appPayloadPastEpochLimit: 0,
-        },
-      };
-      const session = new GroupSession({
-        ...options,
-        state: f.state,
-        historyTree: f.tree,
-      });
-      const producer = new GroupSession({
-        ...options,
-        database: memoryGroupDatabase(),
-        state: deserializeClientState(serializeClientState(f.state)),
-      });
-      const staged = (await producer.send({ kind: "selfUpdate" })).publish[0];
-      if (staged.kind !== "selfUpdate")
-        throw new Error("expected genuine staged commit");
-      const stale = await createGroupEvent({
-        message: (await f.tree.commitMessageOf(f.tags[1]))!,
-        state: (await f.tree.stateAt(f.tags[0]))!,
-        ciphersuite: f.impl,
-      });
-      let entered!: () => void, release!: () => void;
-      const waiting = new Promise<void>((resolve) => {
-        entered = resolve;
-      });
-      const blocked = new Promise<void>((resolve) => {
-        release = resolve;
-      });
-      let armed = true;
-      const pause = async (kind: string) => {
-        if (armed && kind === boundary) {
+  // Retention rewrites retained snapshots, deletes pruned nodes and moves the
+  // root in one commit; pause that commit.
+  it("fences ingest, send, confirmation and settlement while the retention commit is paused", async () => {
+    const f = await linearFixture();
+    const options = {
+      ciphersuite: f.impl,
+      database: f.db,
+      convergencePolicy: {
+        ...DEFAULT_CONVERGENCE_POLICY,
+        maxRewindCommits: 2,
+        appPayloadPastEpochLimit: 0,
+      },
+    };
+    const session = new GroupSession({
+      ...options,
+      state: f.state,
+      historyTree: f.tree,
+    });
+    const producer = new GroupSession({
+      ...options,
+      database: memoryGroupDatabase(),
+      state: deserializeClientState(serializeClientState(f.state)),
+    });
+    const staged = (await producer.send({ kind: "selfUpdate" })).publish[0];
+    if (staged.kind !== "selfUpdate")
+      throw new Error("expected genuine staged commit");
+    const stale = await createGroupEvent({
+      message: (await f.tree.commitMessageOf(f.tags[1]))!,
+      state: (await f.tree.stateAt(f.tags[0]))!,
+      ciphersuite: f.impl,
+    });
+    let entered!: () => void, release!: () => void;
+    const waiting = new Promise<void>((resolve) => {
+      entered = resolve;
+    });
+    const blocked = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    let armed = true;
+    const restore = interceptTransactions(f.db, {
+      inside: async (record) => {
+        if (armed && isRetentionCommit(record) && record.nodeDeletes.size) {
           armed = false;
           entered();
           await blocked;
         }
-      };
-      const restore = interceptTransactions(f.db, {
-        inside: async (record) => {
-          if (isCheckpointOnly(record)) await pause("checkpoint");
-          if (record.nodeDeletes.size) await pause("cleanup");
-        },
-      });
-      const saving = session.save(true);
-      try {
-        await waiting;
-        expect(() => session.confirmPublished(staged.pending)).toThrow(
-          "retention",
-        );
-        let sent = false,
-          ingested = false,
-          settled = false;
-        const sending = session
-          .send({ kind: "applicationMessage", payload: Uint8Array.of(1) })
-          .then((result) => {
-            sent = true;
-            return result;
-          });
-        const ingesting = drain(session.ingest([stale])).then(() => {
-          ingested = true;
-        });
-        const settling = session.driveConvergence().then(() => {
-          settled = true;
-        });
-        await Promise.resolve();
-        await Promise.resolve();
-        expect([sent, ingested, settled]).toEqual([false, false, false]);
-        release();
-        await saving;
-        await Promise.all([sending, ingesting, settling]);
-        expect([sent, ingested, settled]).toEqual([true, true, true]);
-        const winner = bytesToHex(session.state.confirmationTag);
-        await session.save(true);
-        for (let restart = 0; restart < 2; restart++) {
-          const loaded = (await GroupHistoryTree.load(f.store, f.gid))!;
-          await loaded.resumeRetentionCleanup();
-          expect(loaded.hasNode(winner)).toBe(true);
-          expect(
-            bytesToHex((await loaded.stateAt(winner))!.confirmationTag),
-          ).toBe(winner);
-          expect(loaded.hasNode(f.tags[0])).toBe(false);
-          expect(await loaded.commitMessageOf(f.tags.at(-1)!)).toBeDefined();
-        }
-      } finally {
-        release();
-        restore();
-        session.dispose();
-        producer.dispose();
-      }
+      },
     });
+    const saving = session.save(true);
+    try {
+      await waiting;
+      expect(() => session.confirmPublished(staged.pending)).toThrow(
+        "retention",
+      );
+      let sent = false,
+        ingested = false,
+        settled = false;
+      const sending = session
+        .send({ kind: "applicationMessage", payload: Uint8Array.of(1) })
+        .then((result) => {
+          sent = true;
+          return result;
+        });
+      const ingesting = drain(session.ingest([stale])).then(() => {
+        ingested = true;
+      });
+      const settling = session.driveConvergence().then(() => {
+        settled = true;
+      });
+      await Promise.resolve();
+      await Promise.resolve();
+      expect([sent, ingested, settled]).toEqual([false, false, false]);
+      release();
+      await saving;
+      await Promise.all([sending, ingesting, settling]);
+      expect([sent, ingested, settled]).toEqual([true, true, true]);
+      const winner = bytesToHex(session.state.confirmationTag);
+      await session.save(true);
+      for (let restart = 0; restart < 2; restart++) {
+        const loaded = (await GroupHistoryTree.load(f.store, f.gid))!;
+        expect(loaded.hasNode(winner)).toBe(true);
+        expect(
+          bytesToHex((await loaded.stateAt(winner))!.confirmationTag),
+        ).toBe(winner);
+        expect(loaded.hasNode(f.tags[0])).toBe(false);
+        expect(await loaded.commitMessageOf(f.tags.at(-1)!)).toBeDefined();
+      }
+    } finally {
+      release();
+      restore();
+      session.dispose();
+      producer.dispose();
+    }
+  });
 
   async function linearFixture() {
     const impl = await getCiphersuiteImpl(
@@ -385,7 +368,7 @@ describe("history tree persistence across restart", () => {
     return { tree, tags, store, db, database, state, impl, account, gid };
   }
 
-  it("publishes the inclusive default boundary and copied receiver projection before exact-key cleanup", async () => {
+  it("publishes the inclusive default boundary and copied receiver projection in one retention commit", async () => {
     const { tree, tags, store, db, state, gid } = await linearFixture();
     const live = serializeClientState(state);
     const plan = await tree.prepareRetention({
@@ -395,8 +378,14 @@ describe("history tree persistence across restart", () => {
     expect(plan.retainedTags).toEqual(tags.slice(3));
     expect(plan.excludedTags).toEqual(tags.slice(0, 3));
     await tree.publishRetention(plan);
-    expect((await store.meta())![0]).toBe(2);
-    expect(await store.node(tags[0])).toBeDefined();
+    // One commit moved the root, deleted every excluded node and state row,
+    // and rewrote the retained snapshots.
+    expect(await store.root()).toBe(tags[3]);
+    expect(await storedTags(db)).toEqual(tags.slice(3).sort());
+    for (const tag of tags.slice(0, 3))
+      expect(await store.state(tag)).toBeUndefined();
+    // The retained root keeps its pruned parent's tag.
+    expect((await db.historyNodes.get(tags[3]))!.parentTag).toBe(tags[2]);
     expect(serializeClientState(state)).toEqual(live);
     const loaded = (await GroupHistoryTree.load(store, gid, {
       snapshotCacheSize: 1,
@@ -415,11 +404,6 @@ describe("history tree persistence across restart", () => {
     expect((await loaded.stateAt(tags[3]))!.historicalReceiverData.size).toBe(
       0,
     );
-    await loaded.resumeRetentionCleanup();
-    await loaded.resumeRetentionCleanup();
-    const clean = await readCheckpoint(db);
-    expect(clean.projections).toEqual({});
-    expect(clean.garbage).toEqual([]);
     const materialized = (await GroupHistoryTree.load(store, gid, {
       snapshotCacheSize: 0,
     }))!;
@@ -428,12 +412,10 @@ describe("history tree persistence across restart", () => {
         tags.at(-1)!,
       ))!.historicalReceiverData.keys(),
     ]).toEqual([3n, 4n, 5n, 6n, 7n]);
-    for (const tag of tags.slice(0, 3))
-      expect(await store.node(tag)).toBeUndefined();
   });
 
   it.each([false, true])(
-    "reloads recoverable authority when metadata rejects after forwarding=%s",
+    "reloads recoverable authority when the retention commit rejects after forwarding=%s",
     async (forward) => {
       const { tree, tags, store, db, gid } = await linearFixture();
       const plan = await tree.prepareRetention({
@@ -442,28 +424,37 @@ describe("history tree persistence across restart", () => {
       });
       const restore = faultOnce(
         db,
-        isCheckpointOnly,
+        isRetentionCommit,
         forward,
-        "metadata fault",
+        "retention fault",
       );
       await expect(tree.publishRetention(plan)).rejects.toThrow(
-        "metadata fault",
+        "retention fault",
       );
       restore();
+      // The commit is atomic: either the whole previous tree or the whole
+      // retained tree is stored, never a partial deletion.
+      expect(await store.root()).toBe(forward ? tags[3] : tags[0]);
+      expect(await storedTags(db)).toEqual(
+        (forward ? tags.slice(3) : tags).slice().sort(),
+      );
+      for (const tag of tags.slice(0, 3))
+        expect(await store.state(tag)).toEqual(
+          forward ? undefined : expect.anything(),
+        );
+      // A forwarded commit is adopted in memory, so the live tree agrees.
+      expect(tree.tags()).toEqual(forward ? tags.slice(3) : tags);
       const loaded = (await GroupHistoryTree.load(store, gid))!;
       expect(loaded.tags()).toEqual(forward ? tags.slice(3) : tags);
       for (const tag of loaded.tags())
         expect(await loaded.stateAt(tag)).toBeDefined();
-      if (forward) await loaded.resumeRetentionCleanup();
-      else {
+      if (!forward)
         await loaded.publishRetention(
           await loaded.prepareRetention({
             canonicalTipTag: tags.at(-1)!,
             ...DEFAULT_CONVERGENCE_POLICY,
           }),
         );
-        await loaded.resumeRetentionCleanup();
-      }
       expect((await GroupHistoryTree.load(store, gid))!.tags()).toEqual(
         tags.slice(3),
       );
@@ -471,31 +462,7 @@ describe("history tree persistence across restart", () => {
   );
 
   it.each([false, true])(
-    "resumes an interrupted garbage-deletion batch after restart forwarding=%s",
-    async (forward) => {
-      const { tree, tags, store, db, gid } = await linearFixture();
-      await tree.publishRetention(
-        await tree.prepareRetention({
-          canonicalTipTag: tags.at(-1)!,
-          ...DEFAULT_CONVERGENCE_POLICY,
-        }),
-      );
-      // Cleanup commits atomically: the adapter either applied the whole
-      // transaction (forwarding) or none of it before reporting failure.
-      const restore = faultOnce(db, () => true, forward, "delete fault");
-      await expect(tree.resumeRetentionCleanup()).rejects.toThrow(
-        "delete fault",
-      );
-      restore();
-      const loaded = (await GroupHistoryTree.load(store, gid))!;
-      await loaded.resumeRetentionCleanup();
-      expect(loaded.tags()).toEqual(tags.slice(3));
-      expect(await store.node(tags[0])).toBeUndefined();
-    },
-  );
-
-  it.each([false, true])(
-    "keeps previous projected authority recoverable on a repeated checkpoint forwarding=%s",
+    "keeps previous projected authority recoverable on a repeated retention commit forwarding=%s",
     async (forward) => {
       const { tree, tags, store, db, gid } = await linearFixture();
       const canonicalTipTag = tags.at(-1)!;
@@ -506,7 +473,6 @@ describe("history tree persistence across restart", () => {
           appPayloadPastEpochLimit: 2,
         }),
       );
-      await tree.resumeRetentionCleanup();
       const next = await tree.prepareRetention({
         canonicalTipTag,
         maxRewindCommits: 5,
@@ -514,9 +480,7 @@ describe("history tree persistence across restart", () => {
       });
       const restore = faultOnce(
         db,
-        (record) =>
-          isCheckpointOnly(record) &&
-          Object.keys(checkpointOf(record)?.projections ?? {}).length > 0,
+        (record) => isRetentionCommit(record) && record.statePuts.size > 0,
         forward,
         "repeat checkpoint fault",
       );
@@ -530,11 +494,10 @@ describe("history tree persistence across restart", () => {
           canonicalTipTag,
         ))!.historicalReceiverData.keys(),
       ]).toEqual(forward ? [] : [6n, 7n]);
-      await loaded.resumeRetentionCleanup();
     },
   );
 
-  it("fails closed on missing required authoritative snapshot and malformed membership", async () => {
+  it("fails closed on missing required root and interior node rows", async () => {
     const { tree, tags, store, db, gid } = await linearFixture();
     await tree.publishRetention(
       await tree.prepareRetention({
@@ -542,18 +505,22 @@ describe("history tree persistence across restart", () => {
         ...DEFAULT_CONVERGENCE_POLICY,
       }),
     );
-    // A node record carries its edge, snapshot and commit together.
-    const node = (await db.treeNodes.get(tags[3]))!;
-    await db.transaction((tx) => tx.treeNodes.delete(tags[3]));
+    // The stored root names a node row that is missing.
+    const root = (await db.historyNodes.get(tags[3]))!;
+    await db.transaction((tx) => tx.historyNodes.delete(tags[3]));
     await expect(GroupHistoryTree.load(store, gid)).rejects.toThrow(
-      "required edge missing",
+      "logical root absent",
     );
-    await db.transaction((tx) => tx.treeNodes.put(node));
-    const value = await readCheckpoint(db);
-    value.members.push(value.members[0]);
-    await writeCheckpoint(db, value);
+    await db.transaction((tx) => tx.historyNodes.put(root));
+    // A retained interior node is missing, breaking its child's closure.
+    const interior = (await db.historyNodes.get(tags[5]))!;
+    await db.transaction((tx) => tx.historyNodes.delete(tags[5]));
     await expect(GroupHistoryTree.load(store, gid)).rejects.toThrow(
-      "invalid checkpoint membership",
+      "retained parent closure broken",
+    );
+    await db.transaction((tx) => tx.historyNodes.put(interior));
+    expect((await GroupHistoryTree.load(store, gid))!.tags()).toEqual(
+      tags.slice(3),
     );
   });
 
@@ -565,10 +532,9 @@ describe("history tree persistence across restart", () => {
         ...DEFAULT_CONVERGENCE_POLICY,
       }),
     );
-    await tree.resumeRetentionCleanup();
     const canonical = serializeClientState(state);
     await setState(db, canonical);
-    await db.transaction((tx) => tx.treeNodes.delete(tags[3]));
+    await db.transaction((tx) => tx.historyNodes.delete(tags[3]));
     const registry = new GroupRegistry({
       database,
       signer: SIGNER,
@@ -579,20 +545,20 @@ describe("history tree persistence across restart", () => {
       const loaded = await registry.load(gid);
       loaded.dispose();
     } catch (error) {
-      rejected = String(error).includes("required edge missing");
+      rejected = String(error).includes("logical root absent");
     }
     expect(rejected).toBe(true);
-    expect(await db.meta.get("state")).toEqual(canonical);
+    expect((await db.group()).state).toEqual(canonical);
     expect(registry.loaded).toHaveLength(0);
   });
 
   // Each save commits tree nodes, delivered evidence and canonical state in
-  // one atomic transaction ("save"); retention then publishes the checkpoint
-  // ("checkpoint") and commits projections, garbage deletion and the clean
-  // acknowledgement in one cleanup transaction ("cleanup").
-  for (const boundary of ["save", "checkpoint", "cleanup"])
+  // one atomic transaction ("save"); retention then rewrites retained
+  // snapshots, deletes pruned nodes and moves the root in one transaction
+  // ("retention").
+  for (const boundary of ["save", "retention"])
     for (const forward of [false, true])
-      it(`registry repairs before admission through two restarts at ${boundary} forwarding=${forward}`, async () => {
+      it(`registry loads a consistent tree through two restarts after an interruption at ${boundary} forwarding=${forward}`, async () => {
         const { tree, tags, db, database, state, gid, impl, account } =
           await linearFixture();
         const canonical = serializeClientState(state);
@@ -605,13 +571,11 @@ describe("history tree persistence across restart", () => {
           ciphersuite: impl,
         });
         const kindOf = (record: TxRecord) =>
-          record.nodeDeletes.size
-            ? "cleanup"
-            : record.meta.has("state")
-              ? "save"
-              : isCheckpointOnly(record) && checkpointOf(record)?.garbage.length
-                ? "checkpoint"
-                : "other";
+          record.group.has("state")
+            ? "save"
+            : isRetentionCommit(record) && record.nodeDeletes.size
+              ? "retention"
+              : "other";
         let armed = true;
         const restore = faultOnce(
           db,
@@ -638,21 +602,31 @@ describe("history tree persistence across restart", () => {
           expect(group.session.historyTree.hasNode(tags.at(-1)!)).toBe(true);
           for (const tag of group.session.historyTree.tags())
             expect(await group.session.historyTree.stateAt(tag)).toBeDefined();
-          const value = await readCheckpoint(db);
-          expect(value.garbage).toEqual([]);
-          expect(value.projections).toEqual({});
-          // Every persisted tree carries a checkpoint; whether retention got
-          // to publish decides membership.
+          // Retention commits atomically: whether it landed decides
+          // membership, and the stored rows match the loaded tree exactly.
           const pruned = !group.session.historyTree.hasNode(tags[0]);
+          expect(pruned).toBe(boundary === "retention" && forward);
           expect(group.session.historyTree.tags()).toEqual(
             pruned ? tags.slice(3) : tags,
           );
-          expect(value.members).toEqual(group.session.historyTree.tags());
+          expect(await storedTags(db)).toEqual(
+            group.session.historyTree.tags().slice().sort(),
+          );
+          expect((await db.group()).historyRoot).toBe(
+            group.session.historyTree.rootTag,
+          );
           registry.untrack(gid);
         }
       });
 
-  it.each(["membership", "node", "corrupt node", "boundary", "canonical tip"])(
+  it.each([
+    "root",
+    "node",
+    "corrupt node",
+    "boundary",
+    "snapshot",
+    "canonical tip",
+  ])(
     "registry fails closed on required %s corruption across two restarts",
     async (kind) => {
       const { tree, tags, db, database, state } = await linearFixture();
@@ -666,22 +640,33 @@ describe("history tree persistence across restart", () => {
           ...DEFAULT_CONVERGENCE_POLICY,
         }),
       );
-      await tree.resumeRetentionCleanup();
       let canonical = serializeClientState(state);
       if (kind === "canonical tip") canonical = excludedCanonical;
       await setState(db, canonical);
-      if (kind === "node")
-        await db.transaction((tx) => tx.treeNodes.delete(tags[3]));
+      const row = (await db.historyNodes.get(tags[4]))!;
+      if (kind === "root")
+        // The root names a node that is not stored.
+        await db.transaction((tx) =>
+          tx.updateGroup({ historyRoot: "ab".repeat(32) }),
+        );
+      else if (kind === "node")
+        await db.transaction((tx) => tx.historyNodes.delete(tags[3]));
       else if (kind === "corrupt node")
         await db.transaction((tx) =>
-          tx.treeNodes.put({ tag: tags[3], value: Uint8Array.of(0) }),
+          tx.historyNodes.put({ ...row, epoch: -1 }),
         );
-      else if (kind !== "canonical tip") {
-        const value = await readCheckpoint(db);
-        if (kind === "membership") value.members.push(value.members[0]);
-        if (kind === "boundary")
-          value.boundary = { ...value.boundary, digest: "00" };
-        await writeCheckpoint(db, value);
+      else if (kind === "boundary")
+        // The pruned root's parent reappears as a retained node.
+        await db.transaction((tx) =>
+          tx.historyNodes.put({ ...row, tag: tags[2] }),
+        );
+      else if (kind === "snapshot") {
+        // A retained state row holds another node's snapshot.
+        const other = (await db.historyStates.get(tags[5]))!;
+        const target = (await db.historyStates.get(tags[4]))!;
+        await db.transaction((tx) =>
+          tx.historyStates.put({ ...target, snapshot: other.snapshot }),
+        );
       }
       for (let restart = 0; restart < 2; restart++) {
         const registry = new GroupRegistry({
@@ -691,7 +676,7 @@ describe("history tree persistence across restart", () => {
         });
         await expect(registry.get(gid)).rejects.toThrow("GroupHistoryTree:");
         expect(registry.loaded).toHaveLength(0);
-        expect(await db.meta.get("state")).toEqual(canonical);
+        expect((await db.group()).state).toEqual(canonical);
       }
     },
   );
@@ -729,107 +714,7 @@ describe("history tree persistence across restart", () => {
     fresh.dispose();
   });
 
-  it("awaits cleanup acknowledgement before constructing an admitted group", async () => {
-    const { tree, tags, db, database, state, gid } = await linearFixture();
-    await tree.publishRetention(
-      await tree.prepareRetention({
-        canonicalTipTag: tags.at(-1)!,
-        ...DEFAULT_CONVERGENCE_POLICY,
-      }),
-    );
-    await setState(db, serializeClientState(state));
-    let enter!: () => void, release!: () => void;
-    const entered = new Promise<void>((resolve) => {
-      enter = resolve;
-    });
-    const gate = new Promise<void>((resolve) => {
-      release = resolve;
-    });
-    // The clean acknowledgement commits inside the cleanup transaction. The
-    // registry must open the intercepted handle.
-    database.groups.open = async () => db;
-    interceptTransactions(db, {
-      inside: async (record) => {
-        if (record.meta.has("tree")) {
-          enter();
-          await gate;
-        }
-      },
-    });
-    const registry = new GroupRegistry({
-      database,
-      signer: SIGNER,
-      network: NETWORK,
-    });
-    const build = registry.build.bind(registry);
-    let constructed = false;
-    registry.build = async (...args) => {
-      constructed = true;
-      return build(...args);
-    };
-    const loading = registry.load(gid);
-    await entered;
-    expect(constructed).toBe(false);
-    expect(registry.loaded).toHaveLength(0);
-    release();
-    const loaded = await loading;
-    expect(constructed).toBe(true);
-    loaded.dispose();
-  });
-
-  // Projections, garbage deletion and the clean acknowledgement commit in one
-  // atomic cleanup batch, so there is a single interruption point.
-  for (const forward of [false, true])
-    it(`refuses registry activation until the cleanup batch succeeds forwarding=${forward}`, async () => {
-      const { tree, tags, db, database, state, gid } = await linearFixture();
-      await tree.publishRetention(
-        await tree.prepareRetention({
-          canonicalTipTag: tags.at(-1)!,
-          ...DEFAULT_CONVERGENCE_POLICY,
-        }),
-      );
-      const canonical = serializeClientState(state);
-      await setState(db, canonical);
-      let armed = true;
-      // The registry must open the intercepted handle.
-      database.groups.open = async () => db;
-      const restore = faultOnce(
-        db,
-        (record) => {
-          const hit = armed && record.nodeDeletes.size > 0;
-          if (hit) armed = false;
-          return hit;
-        },
-        forward,
-        "cleanup interruption",
-      );
-      const registry = new GroupRegistry({
-        database,
-        signer: SIGNER,
-        network: NETWORK,
-      });
-      const build = registry.build.bind(registry);
-      let constructed = 0;
-      registry.build = async (...args) => {
-        constructed++;
-        return build(...args);
-      };
-      await expect(registry.get(gid)).rejects.toThrow("cleanup interruption");
-      expect(armed).toBe(false);
-      expect(constructed).toBe(0);
-      expect(registry.loaded).toHaveLength(0);
-      expect(await db.meta.get("state")).toEqual(canonical);
-      restore();
-      for (let restart = 0; restart < 2; restart++) {
-        const loaded = await registry.load(gid);
-        expect(loaded.session.historyTree.tags()).toEqual(tags.slice(3));
-        for (const tag of tags.slice(3))
-          expect(await loaded.session.historyTree.stateAt(tag)).toBeDefined();
-        loaded.dispose();
-      }
-    });
-
-  it("keeps a retained competing branch usable after registry cleanup and two restarts", async () => {
+  it("keeps a retained competing branch usable after retention and two restarts", async () => {
     const { tree, tags, db, database, state, gid, impl } =
       await linearFixture();
     const parent = (await tree.stateAt(tags[7]))!;
@@ -977,7 +862,7 @@ describe("history tree persistence across restart", () => {
     first.dispose();
 
     // The tree's node records were written to the group database.
-    expect(await database.treeNodes.get(rootTag)).toBeDefined();
+    expect(await database.historyNodes.get(rootTag)).toBeDefined();
 
     // Restart through the real load path.
     const registry = new GroupRegistry({

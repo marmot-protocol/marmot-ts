@@ -143,10 +143,10 @@ describe("application message replay across restart", () => {
     });
     const storage = memoryGroupDatabase();
     await storage.transaction((tx) =>
-      tx.meta.set("state", serializeClientState(add.newState)),
+      tx.updateGroup({ state: serializeClientState(add.newState) }),
     );
     const restarted = new MarmotGroup(
-      deserializeClientState((await storage.meta.get("state"))!),
+      deserializeClientState((await storage.group()).state!),
       {
         database: storage,
         signer: aliceAccount.signer,
@@ -183,19 +183,19 @@ describe("application message replay across restart", () => {
     };
     const failing = new GroupBatch(crashing);
     ledger.stage(failing, event, "accepted", 1);
-    failing.setMeta("state", Uint8Array.of(1));
+    failing.updateGroup({ state: Uint8Array.of(1) });
     await expect(failing.commit()).rejects.toThrow("crash before commit");
     expect(await ledger.get(event)).toBeUndefined();
-    expect(await storage.meta.get("state")).toBeUndefined();
+    expect((await storage.group()).state).toBeUndefined();
 
     // Committed atomically with the state it produced, it suppresses replay.
     const batch = new GroupBatch(storage);
     ledger.stage(batch, event, "accepted", 1);
-    batch.setMeta("state", Uint8Array.of(1));
+    batch.updateGroup({ state: Uint8Array.of(1) });
     expect(await ledger.get(event)).toBeUndefined();
     await batch.commit();
     expect(await ledger.get(event)).toBe("accepted");
-    expect(await storage.meta.get("state")).toEqual(Uint8Array.of(1));
+    expect((await storage.group()).state).toEqual(Uint8Array.of(1));
   });
 
   it("does not re-process a terminal wrapper when the ingest ledger is reloaded", async () => {
@@ -280,7 +280,7 @@ describe("application message replay across restart", () => {
     first.dispose();
 
     // "Restart": rehydrate canonical state and reuse terminal wrapper evidence.
-    const persisted = await storage.meta.get("state");
+    const persisted = (await storage.group()).state;
     expect(persisted).toBeDefined();
     const reloaded = new MarmotGroup(deserializeClientState(persisted!), {
       database: storage,

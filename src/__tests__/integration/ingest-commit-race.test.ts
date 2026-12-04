@@ -267,7 +267,7 @@ describe("MarmotGroup.ingest() commit race ordering (protocol-core/group-messagi
     // If the receiver is the admin itself, MLS update-path processing can fail because
     // UpdatePath secrets are encrypted to *other* members.
     await storage.transaction((tx) =>
-      tx.meta.set("state", encode(clientStateEncoder, memberStateEpoch1)),
+      tx.updateGroup({ state: encode(clientStateEncoder, memberStateEpoch1) }),
     );
 
     const network: NostrNetworkInterface = {
@@ -308,7 +308,7 @@ describe("MarmotGroup.ingest() commit race ordering (protocol-core/group-messagi
     );
 
     // Store should also reflect the post-commit epoch due to ingest() persistence.
-    const reloadedBytes = await storage.meta.get("state");
+    const reloadedBytes = (await storage.group()).state;
     expect(reloadedBytes).toBeDefined();
     const reloaded = decode(clientStateDecoder, reloadedBytes!);
     expect(reloaded).not.toBeNull();
@@ -398,7 +398,7 @@ describe("MarmotGroup.ingest() commit race ordering (protocol-core/group-messagi
 
     const storage = memoryGroupDatabase();
     await storage.transaction((tx) =>
-      tx.meta.set("state", encode(clientStateEncoder, memberStateEpoch1)),
+      tx.updateGroup({ state: encode(clientStateEncoder, memberStateEpoch1) }),
     );
     const network: NostrNetworkInterface = {
       request: async () => {
@@ -543,7 +543,7 @@ describe("MarmotGroup.ingest() commit race ordering (protocol-core/group-messagi
 
     const storage = memoryGroupDatabase();
     await storage.transaction((tx) =>
-      tx.meta.set("state", encode(clientStateEncoder, memberStateEpoch1)),
+      tx.updateGroup({ state: encode(clientStateEncoder, memberStateEpoch1) }),
     );
     const network: NostrNetworkInterface = {
       request: async () => {
@@ -717,7 +717,7 @@ describe("MarmotGroup.ingest() commit race ordering (protocol-core/group-messagi
 
     const storage = memoryGroupDatabase();
     await storage.transaction((tx) =>
-      tx.meta.set("state", encode(clientStateEncoder, memberStateEpoch1)),
+      tx.updateGroup({ state: encode(clientStateEncoder, memberStateEpoch1) }),
     );
     const network: NostrNetworkInterface = {
       request: async () => {
@@ -891,7 +891,7 @@ describe("MarmotGroup.ingest() commit race ordering (protocol-core/group-messagi
 
     const storage = memoryGroupDatabase();
     await storage.transaction((tx) =>
-      tx.meta.set("state", encode(clientStateEncoder, cEpoch1)),
+      tx.updateGroup({ state: encode(clientStateEncoder, cEpoch1) }),
     );
     const network: NostrNetworkInterface = {
       request: async () => {
@@ -982,7 +982,7 @@ describe("MarmotGroup.ingest() commit race ordering (protocol-core/group-messagi
     // Create backend and store
     const storage = memoryGroupDatabase();
     await storage.transaction((tx) =>
-      tx.meta.set("state", encode(clientStateEncoder, adminStateEpoch1)),
+      tx.updateGroup({ state: encode(clientStateEncoder, adminStateEpoch1) }),
     );
 
     const network: NostrNetworkInterface = {
@@ -1061,7 +1061,7 @@ describe("MarmotGroup.ingest() commit race ordering (protocol-core/group-messagi
 
     // CRITICAL: Verify the store persisted the state update
     // Even though epoch doesn't change, the key schedule advances for forward secrecy
-    const reloadedBytes = await storage.meta.get("state");
+    const reloadedBytes = (await storage.group()).state;
     expect(reloadedBytes).toBeDefined();
     const reloaded = decode(clientStateDecoder, reloadedBytes!);
     expect(reloaded).not.toBeNull();
@@ -1113,7 +1113,7 @@ describe("MarmotGroup.ingest() commit race ordering (protocol-core/group-messagi
     // Create backend and store
     const storage = memoryGroupDatabase();
     await storage.transaction((tx) =>
-      tx.meta.set("state", encode(clientStateEncoder, adminStateEpoch1)),
+      tx.updateGroup({ state: encode(clientStateEncoder, adminStateEpoch1) }),
     );
 
     const network: NostrNetworkInterface = {
@@ -1222,7 +1222,7 @@ describe("MarmotGroup.ingest() commit race ordering (protocol-core/group-messagi
     expect(Object.keys(group.state.unappliedProposals).length).toBe(0);
 
     // Verify persistence
-    const reloadedBytes = await storage.meta.get("state");
+    const reloadedBytes = (await storage.group()).state;
     expect(reloadedBytes).toBeDefined();
     const reloaded = decode(clientStateDecoder, reloadedBytes!);
     expect(reloaded).not.toBeNull();

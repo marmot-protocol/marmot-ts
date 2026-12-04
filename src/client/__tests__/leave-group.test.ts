@@ -143,8 +143,10 @@ describe("groups.leave() proposal + destroy semantics", () => {
       await memberClient.database.account.groups.get(groupIdHex),
     ).toBeUndefined();
     const dropped = await memberClient.database.groups.open(groupIdHex);
-    expect(await dropped.meta.get("state")).toBeUndefined();
-    expect(await dropped.meta.get("tree")).toBeUndefined();
+    const record = await dropped.group();
+    expect(record.state).toBeUndefined();
+    expect(record.historyRoot).toBeUndefined();
+    expect(await dropped.historyNodes.all()).toEqual([]);
   });
 
   it("emits the 'destroyed' event", async () => {
@@ -204,12 +206,18 @@ describe("groups.leave() proposal + destroy semantics", () => {
     const { memberClient, memberGroup } =
       await setupTwoMemberGroup(mockNetwork);
 
-    // Monkeypatch relays to simulate missing relay config
-    Object.defineProperty(memberGroup, "relays", {
-      get: () => null,
+    // Publication reads the relay list from the session's group data, so
+    // simulate missing relay config there.
+    const session = memberGroup.session;
+    const groupData = session.groupData!;
+    vi.spyOn(session, "groupData", "get").mockReturnValue({
+      ...groupData,
+      relays: undefined as unknown as string[],
     });
 
-    await expect(memberClient.groups.leave(memberGroup.id)).rejects.toThrow();
+    await expect(memberClient.groups.leave(memberGroup.id)).rejects.toThrow(
+      /no relays/,
+    );
   });
 });
 

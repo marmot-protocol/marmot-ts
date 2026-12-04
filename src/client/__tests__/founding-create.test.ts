@@ -74,7 +74,7 @@ const RELAYS = ["wss://mock-relay.test"];
 
 /**
  * A group database that records every canonical group-state value written
- * (meta `state`) before applying it — used by Tests 4-5 to attribute the
+ * (the group record's `state`) before applying it — used by Tests 4-5 to attribute the
  * write count to `GroupFactory` alone, independent of registry tracking.
  */
 class RecordingStorage {
@@ -88,12 +88,9 @@ class RecordingStorage {
       transaction((tx) =>
         fn({
           ...tx,
-          meta: {
-            ...tx.meta,
-            set: async (key, value) => {
-              if (key === "state") this.writes.push(value.slice());
-              return tx.meta.set(key, value);
-            },
+          updateGroup: async (update) => {
+            if (update.state) this.writes.push(update.state.slice());
+            return tx.updateGroup(update);
           },
         }),
       );
@@ -655,9 +652,9 @@ describe("Founding group creation via Welcome (FOUND-01..05; D-01/D-03/D-04/D-08
     ).resolves.toBeDefined();
 
     const group = manager.loaded[0]!;
-    expect(
-      await (await storage.groups.open(group.idStr)).meta.get("tree"),
-    ).toBeDefined();
+    const stored = await storage.groups.open(group.idStr);
+    expect((await stored.group()).historyRoot).toBeDefined();
+    expect(await stored.historyNodes.all()).not.toHaveLength(0);
   });
 
   it("Test 15 (CR-01 scope): a solo create without relays — invitees omitted or empty — is still allowed and stays at epoch 0", async () => {

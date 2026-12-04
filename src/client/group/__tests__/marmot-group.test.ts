@@ -73,14 +73,25 @@ import type {
 } from "../../storage/database/types.js";
 import type { MemoryGroupDatabases } from "../../storage/database/memory.js";
 
-/** Rows held by an in-memory group database, across every table. */
+/**
+ * Rows held by an in-memory group database, across every table. An empty
+ * group record holds no data (it reads the same as an absent one), so it is
+ * not counted.
+ */
 function rowCount(db: MarmotGroupDatabase): number {
   const { committed } = (
     db as unknown as {
       store: { committed: Record<string, Map<string, unknown>> };
     }
   ).store;
-  return Object.values(committed).reduce((sum, table) => sum + table.size, 0);
+  return Object.entries(committed).reduce(
+    (sum, [name, table]) =>
+      sum +
+      [...table.values()].filter(
+        (row) => name !== "group" || Object.keys(row as object).length > 0,
+      ).length,
+    0,
+  );
 }
 
 /** Account group rows plus rows still held by any group database. */
@@ -107,12 +118,9 @@ function onStateWrite(
     transaction((tx) =>
       fn({
         ...tx,
-        meta: {
-          ...tx.meta,
-          set: async (key, value) => {
-            if (key === "state") await onState();
-            return tx.meta.set(key, value);
-          },
+        updateGroup: async (update) => {
+          if (update.state) await onState();
+          return tx.updateGroup(update);
         },
       }),
     );
@@ -195,7 +203,7 @@ async function imageOwner(maxPendingImageMutations?: number) {
   });
   /** The group's canonical state record, if persisted. */
   const savedState = async () =>
-    (await storage.groups.open(group.idStr)).meta.get("state");
+    (await (await storage.groups.open(group.idStr)).group()).state;
   return { manager, group, storage, savedState, network };
 }
 
@@ -588,15 +596,14 @@ describe("MarmotGroup lifecycle (group-state.md)", () => {
     const impl = initial.ciphersuite;
     const state = initial.state;
     initial.dispose();
-    const hydration = deferred<Uint8Array | undefined>();
+    const hydration = deferred<void>();
     const shared = await storage.groups.open(initial.idStr);
-    // Every meta read of the old group's (shared) database waits on hydration.
+    // Every lifecycle-record read (group record and pending publication) of
+    // the old group's (shared) database waits on hydration and finds nothing.
     const deferredReads: MarmotGroupDatabase = {
-      meta: { get: () => hydration.promise },
-      treeNodes: shared.treeNodes,
-      wrappers: shared.wrappers,
-      messages: shared.messages,
-      deliveries: shared.deliveries,
+      ...shared,
+      group: () => hydration.promise.then(() => ({})),
+      publication: () => hydration.promise.then(() => undefined),
       transaction: (fn) => shared.transaction(fn),
       close: () => shared.close(),
     };
@@ -616,7 +623,7 @@ describe("MarmotGroup lifecycle (group-state.md)", () => {
     const stateWrites = () => stateWriteCount;
     const pending = old.save(true);
     old.dispose();
-    hydration.resolve(undefined);
+    hydration.resolve();
     await pending;
     const oldWrites = writes.mock.calls.length;
     const newer = new MarmotGroup(state, {
@@ -1231,7 +1238,7 @@ describe("MarmotGroup lifecycle (group-state.md)", () => {
     const result = await group.disband();
     expect(result).toMatchObject({ kind: "acknowledged" });
     expect(network.events).toHaveLength(1);
-    expect(await storage.meta.get("disband/request")).toBeDefined();
+    expect((await storage.group()).disbandRequest).toBeDefined();
 
     const repeated = await group.disband();
     expect(repeated.kind).toBe("pending");
@@ -1261,7 +1268,7 @@ describe("MarmotGroup lifecycle (group-state.md)", () => {
 
     expect(result.kind).toBe("publishFailed");
     expect(group.lifecycle).toBe("Stable");
-    expect(await storage.meta.get("disband/request")).toBeDefined();
+    expect((await storage.group()).disbandRequest).toBeDefined();
   });
 
   it("reports lifecycle enablement idempotently through the public facade", async () => {
@@ -1515,7 +1522,7 @@ describe("MarmotGroup admin verification (protocol-core/group-messaging.md)", ()
     // Set up MarmotGroup with admin state
     const storage = memoryGroupDatabase();
     await storage.transaction((tx) =>
-      tx.meta.set("state", serializeClientState(adminStateEpoch1)),
+      tx.updateGroup({ state: serializeClientState(adminStateEpoch1) }),
     );
 
     const network: NostrNetworkInterface = {
@@ -1783,7 +1790,7 @@ describe("MarmotGroup admin verification (protocol-core/group-messaging.md)", ()
     // Set up MarmotGroup with admin state and verify the admin will ACCEPT this commit
     const storage = memoryGroupDatabase();
     await storage.transaction((tx) =>
-      tx.meta.set("state", serializeClientState(adminStateEpoch1)),
+      tx.updateGroup({ state: serializeClientState(adminStateEpoch1) }),
     );
 
     const network: NostrNetworkInterface = {
@@ -1906,7 +1913,7 @@ describe("MarmotGroup admin verification (protocol-core/group-messaging.md)", ()
     // Set up MarmotGroup with the receiver state
     const storage = memoryGroupDatabase();
     await storage.transaction((tx) =>
-      tx.meta.set("state", serializeClientState(memberStateEpoch1)),
+      tx.updateGroup({ state: serializeClientState(memberStateEpoch1) }),
     );
 
     const network: NostrNetworkInterface = {

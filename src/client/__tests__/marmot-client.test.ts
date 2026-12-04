@@ -192,11 +192,11 @@ describe("MarmotClient lifecycle persistence", () => {
     database: MarmotDatabase,
   ) {
     const stored = await database.groups.open(group.idStr);
-    expect(await stored.meta.get("state")).toBeDefined();
-    const marker = new Uint8Array([1, 2, 3]);
-    await group.session.meta.set("removed", marker);
-    expect(await stored.meta.get("removed")).toEqual(marker);
-    await group.session.meta.delete("removed");
+    expect((await stored.group()).state).toBeDefined();
+    await group.session.records.update({ removed: true });
+    expect((await stored.group()).removed).toBe(true);
+    await group.session.records.update({ removed: null });
+    expect((await stored.group()).removed).toBeUndefined();
   }
 
   it("threads the client storage through create, import, and load", async () => {

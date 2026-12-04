@@ -10,9 +10,9 @@ import { BoundedIdCache, GroupsManager } from "../client/groups-manager.js";
 import { MarmotGroup } from "../client/group/marmot-group.js";
 import type { NostrNetworkInterface } from "../client/nostr-interface.js";
 import { fakeVerifyEvent, type VerifyEventMethod } from "../client/verify.js";
-import { groupMeta, memoryDatabase, openGroup } from "./helpers/database.js";
+import { groupRecord, memoryDatabase, openGroup } from "./helpers/database.js";
 import type {
-  GroupMetaKey,
+  GroupRecord,
   MarmotDatabase,
 } from "../client/storage/database/types.js";
 import { bytesToHex } from "@noble/hashes/utils.js";
@@ -36,30 +36,36 @@ import { generateKeyPackage } from "../core/key-package.js";
 import { createCredential } from "../core/credential.js";
 import { MockNetwork } from "./helpers/mock-network.js";
 import { testAccount } from "./helpers/test-accounts.js";
-import {
-  DISBAND_TOMBSTONE_KEY,
-  encodeDisbandTombstone,
-} from "../engine/disband-tombstone.js";
 
 /**
- * Routes a group's `meta` reads through `read` for every database handle the
- * client opens from now on.
+ * Routes a group's record reads through `read` for every database handle the
+ * client opens from now on. `index` counts the handle's record reads (0 for
+ * its first).
  */
-function interceptMetaReads(
+function interceptRecordReads(
   database: MarmotDatabase,
   read: (
-    key: GroupMetaKey,
-    get: () => Promise<Uint8Array | undefined>,
-  ) => Promise<Uint8Array | undefined>,
+    get: () => Promise<GroupRecord>,
+    index: number,
+  ) => Promise<GroupRecord>,
 ): void {
   const open = database.groups.open.bind(database.groups);
   database.groups.open = async (id) => {
     const db = await open(id);
-    const get = db.meta.get.bind(db.meta);
-    db.meta.get = (key) => read(key, () => get(key));
+    const get = db.group.bind(db);
+    let reads = 0;
+    db.group = () => read(get, reads++);
     return db;
   };
 }
+
+/**
+ * Whether the current call comes from the removal realization check: the
+ * one read of the group record's `removed` marker. It reads the record
+ * synchronously from that method, so the method is on the stack.
+ */
+const isRemovalMarkerRead = () =>
+  new Error().stack?.includes("performRemovalRealization") ?? false;
 
 // A real signer is required (not a getPublicKey-only stub): D-01 has every
 // client-built leaf/KeyPackage proven with the client's identity signer, so
@@ -702,12 +708,9 @@ describe("deferred group image authority", () => {
         let saving = false;
         const result = await fn({
           ...tx,
-          meta: {
-            ...tx.meta,
-            set: (key, value) => {
-              if (key === "state") saving = true;
-              return tx.meta.set(key, value);
-            },
+          updateGroup: (update) => {
+            if (update.state) saving = true;
+            return tx.updateGroup(update);
           },
         });
         if (saving) throw new Error("disk full");
@@ -975,27 +978,27 @@ describe("GroupsManager session/runtime helpers", () => {
     const group = await manager.create("Terminal", {
       relays: ["wss://relay.test"],
     });
-    const meta = await groupMeta(storage, group.idStr);
-    const stale = await meta.get("state");
+    const record = await groupRecord(storage, group.idStr);
+    const stale = (await record.get()).state;
     manager.unload(group.id);
-    await meta.set(
-      DISBAND_TOMBSTONE_KEY,
-      encodeDisbandTombstone({
-        groupId: group.id,
+    await record.update({
+      disbandTombstone: {
         selectedEpoch: Number(group.state.groupContext.epoch),
-        commitDigest: new Uint8Array(32).fill(7),
+        commitDigest: "07".repeat(32),
         actorPubkey: ADMIN,
         notificationState: "pending",
-      }),
-    );
-    await meta.set("state", stale!);
+      },
+      state: stale!,
+    });
 
     let release!: () => void;
     const gate = new Promise<void>((resolve) => {
       release = resolve;
     });
-    interceptMetaReads(storage, async (key, get) => {
-      if (key.startsWith("disband/")) await gate;
+    // The loader's first read finds the stale canonical state; every later
+    // read (terminal and lifecycle hydration) waits on the gate.
+    interceptRecordReads(storage, async (get, index) => {
+      if (index > 0) await gate;
       return get();
     });
     let loaded = false;
@@ -1008,7 +1011,7 @@ describe("GroupsManager session/runtime helpers", () => {
     release();
     const restarted = await loading;
     expect(await restarted.session.disbandTombstone()).toBeDefined();
-    expect(await meta.get("state")).toBeUndefined();
+    expect((await record.get()).state).toBeUndefined();
   });
 
   it("destroys only the destroyed group's database", async () => {
@@ -1025,23 +1028,23 @@ describe("GroupsManager session/runtime helpers", () => {
     const other = await manager.create("Other Group", {
       relays: ["wss://relay.test"],
     });
-    await (
-      await groupMeta(storage, group.idStr)
-    ).set("removed", Uint8Array.of(1));
-    const otherMeta = await groupMeta(storage, other.idStr);
-    await otherMeta.set("removed", Uint8Array.of(1));
-    const otherState = await otherMeta.get("state");
+    await (await groupRecord(storage, group.idStr)).update({ removed: true });
+    const otherRecord = await groupRecord(storage, other.idStr);
+    await otherRecord.update({ removed: true });
+    const otherState = (await otherRecord.get()).state;
     expect(otherState).toBeDefined();
 
     await group.session.destroyLocalState();
 
     const destroyed = await openGroup(storage, group.idStr);
-    expect(await destroyed.meta.get("state")).toBeUndefined();
-    expect(await destroyed.meta.get("removed")).toBeUndefined();
-    expect(await destroyed.meta.get("tree")).toBeUndefined();
+    const destroyedRecord = await destroyed.group();
+    expect(destroyedRecord.state).toBeUndefined();
+    expect(destroyedRecord.removed).toBeUndefined();
+    expect(destroyedRecord.historyRoot).toBeUndefined();
+    expect(await destroyed.historyNodes.all()).toEqual([]);
     expect(await storage.account.groups.get(group.idStr)).toBeUndefined();
-    expect(await otherMeta.get("state")).toEqual(otherState);
-    expect(await otherMeta.get("removed")).toEqual(Uint8Array.of(1));
+    expect((await otherRecord.get()).state).toEqual(otherState);
+    expect((await otherRecord.get()).removed).toBe(true);
     expect(await storage.account.groups.get(other.idStr)).toBeDefined();
   });
   function makeManager(network: NostrNetworkInterface) {
@@ -1154,8 +1157,8 @@ describe("GroupsManager session/runtime helpers", () => {
     expect(removed).toHaveLength(1);
     expect(removed[0]).toEqual(created.id);
     expect(
-      await (await groupMeta(storage, created.idStr)).get("removed"),
-    ).toEqual(Uint8Array.of(1));
+      (await (await groupRecord(storage, created.idStr)).get()).removed,
+    ).toBe(true);
 
     const restarted = new GroupsManager(options);
     const restartRemoved = vi.fn();
@@ -1235,11 +1238,12 @@ describe("GroupsManager session/runtime helpers", () => {
     };
     await created.save(true);
 
-    interceptMetaReads(stateStore, async (key, get) => {
-      if (key !== "removed") return get();
-      markerReads(key);
+    interceptRecordReads(stateStore, async (get) => {
+      if (!isRemovalMarkerRead()) return get();
+      markerReads("removed");
       if (markerReads.mock.calls.length === 1) throw markerError;
-      return undefined;
+      const { removed: _removed, ...record } = await get();
+      return record;
     });
     const dispose = vi.spyOn(MarmotGroup.prototype, "dispose");
     const reader = new GroupsManager({
@@ -1685,8 +1689,8 @@ describe("GroupsManager #connectGroup drain — trust boundary (SEC-01/WIRE-02)"
   });
 });
 
-describe("group history checkpoint", () => {
-  it("refuses to load a group whose tree nodes outlived their checkpoint", async () => {
+describe("group history root", () => {
+  it("refuses to load a group whose history nodes outlived their root", async () => {
     const database = memoryDatabase();
     const options = {
       database,
@@ -1695,11 +1699,12 @@ describe("group history checkpoint", () => {
     };
     const group = await new GroupsManager(options).create("Checkpoint");
     const db = await openGroup(database, group.id);
-    expect(await db.meta.get("tree")).toBeDefined();
-    await db.transaction((tx) => tx.meta.delete("tree"));
+    expect((await db.group()).historyRoot).toBeDefined();
+    expect(await db.historyNodes.all()).not.toEqual([]);
+    await db.transaction((tx) => tx.updateGroup({ historyRoot: null }));
 
     await expect(new GroupsManager(options).get(group.id)).rejects.toThrow(
-      "required checkpoint missing",
+      "required history root missing",
     );
   });
 });
@@ -1710,18 +1715,16 @@ describe("cross-database intents", () => {
     signer: ADMIN_ACCOUNT.signer,
     network: new MockNetwork(),
   });
-  const empty = new Uint8Array();
 
   it("rolls back a creation interrupted before its first save", async () => {
     const database = memoryDatabase();
     const id = "ab".repeat(32);
     await database.account.transaction(async (tx) => {
-      await tx.groups.put({ id, status: "active", value: empty });
+      await tx.groups.put({ id, status: "active" });
       await tx.intents.put({
         id: `create:${id}`,
         kind: "create",
         groupId: id,
-        value: empty,
       });
     });
     await (
@@ -1732,8 +1735,8 @@ describe("cross-database intents", () => {
         kind: 9,
         pubkey: "ef".repeat(32),
         createdAt: 1,
+        content: "",
         tags: [],
-        value: empty,
       }),
     );
 
@@ -1753,7 +1756,6 @@ describe("cross-database intents", () => {
         id: `create:${group.idStr}`,
         kind: "create",
         groupId: group.idStr,
-        value: empty,
       }),
     );
 
@@ -1770,7 +1772,6 @@ describe("cross-database intents", () => {
         id: `destroy:${group.idStr}`,
         kind: "destroy",
         groupId: group.idStr,
-        value: empty,
       }),
     );
 
@@ -1778,7 +1779,7 @@ describe("cross-database intents", () => {
     expect(await database.account.groups.all()).toEqual([]);
     expect(await database.account.intents.all()).toEqual([]);
     expect(
-      await (await openGroup(database, group.id)).meta.get("state"),
+      (await (await openGroup(database, group.id)).group()).state,
     ).toBeUndefined();
   });
 });

@@ -32,14 +32,14 @@ import { generateKeyPackage } from "../../core/key-package.js";
 import { testAccount } from "../helpers/test-accounts.js";
 import { GroupHistoryTree } from "../../engine/history-tree.js";
 import {
-  groupMeta,
+  groupRecord,
   memoryDatabase,
   memoryGroupDatabase,
   memoryTreeStore,
   openGroup,
 } from "../helpers/database.js";
 import type {
-  GroupMetaKey,
+  GroupRecord,
   MarmotDatabase,
   MarmotGroupDatabase,
 } from "../../client/storage/database/types.js";
@@ -86,31 +86,60 @@ function marmotGroup(
   });
 }
 
-const MARKER = Uint8Array.of(1);
+type GroupField = keyof GroupRecord;
 const isMarkerKey = (key: string) => key === "removed";
 
-/** Records every meta key a group database writes (and lets a test intercept). */
-function spyMetaWrites(
+/** The persisted removal-realized marker of a group database. */
+async function removalMarker(
   db: MarmotGroupDatabase,
-  before?: (key: GroupMetaKey) => Promise<void>,
-): GroupMetaKey[] {
-  const writes: GroupMetaKey[] = [];
+): Promise<boolean | undefined> {
+  return (await db.group()).removed;
+}
+
+/**
+ * Records every group-record field a group database sets (a non-null value;
+ * deletions are not recorded) and lets a test intercept each write.
+ */
+function spyRecordWrites(
+  db: MarmotGroupDatabase,
+  before?: (key: GroupField) => Promise<void>,
+): GroupField[] {
+  const writes: GroupField[] = [];
   const transaction = db.transaction.bind(db);
   db.transaction = (fn) =>
     transaction((tx) =>
       fn({
         ...tx,
-        meta: {
-          ...tx.meta,
-          set: async (key, value) => {
-            writes.push(key);
-            await before?.(key);
-            return tx.meta.set(key, value);
-          },
+        updateGroup: async (update) => {
+          for (const [key, value] of Object.entries(update))
+            if (value !== undefined && value !== null) {
+              writes.push(key as GroupField);
+              await before?.(key as GroupField);
+            }
+          return tx.updateGroup(update);
         },
       }),
     );
   return writes;
+}
+
+/**
+ * Routes a group's removal-marker read (the realization check) through
+ * `read`, keeping the rest of the stored record.
+ */
+function interceptMarkerReads(
+  group: MarmotGroup,
+  read: () => Promise<boolean | undefined>,
+): void {
+  const records = group.session.records;
+  const get = records.get.bind(records);
+  records.get = async () => {
+    const removed = await read();
+    const record = await get();
+    if (removed === undefined) delete record.removed;
+    else record.removed = removed;
+    return record;
+  };
 }
 
 /** Registers a group in a client database and seeds its canonical state. */
@@ -120,11 +149,11 @@ async function seedGroup(
   state: ClientState,
 ): Promise<MarmotGroupDatabase> {
   await database.account.transaction((tx) =>
-    tx.groups.put({ id: groupId, status: "active", value: new Uint8Array() }),
+    tx.groups.put({ id: groupId, status: "active" }),
   );
   const db = await openGroup(database, groupId);
   await db.transaction((tx) =>
-    tx.meta.set("state", serializeClientState(state)),
+    tx.updateGroup({ state: serializeClientState(state) }),
   );
   return db;
 }
@@ -312,12 +341,12 @@ describe("involuntary removal signal", () => {
 
     for await (const _ of group.ingest([removeCommitEvent])) void _;
 
-    const persisted = await storage.meta.get("state");
+    const persisted = (await storage.group()).state;
     expect(persisted).toBeDefined();
     expect(deserializeClientState(persisted!).groupActiveState.kind).toBe(
       "removedFromGroup",
     );
-    expect(await storage.meta.get("removed")).toEqual(MARKER);
+    expect(await removalMarker(storage)).toBe(true);
   });
 
   it("forwards persisted multi-tip removal before the public loaded event (CR-01)", async () => {
@@ -347,21 +376,19 @@ describe("involuntary removal signal", () => {
 
     expect(loaded.state.groupActiveState.kind).toBe("removedFromGroup");
     expect(removed).toHaveBeenCalledOnce();
-    expect(await db.meta.get("removed")).toEqual(MARKER);
+    expect(await removalMarker(db)).toBe(true);
     expect(events).toEqual(["removed", "loaded"]);
   });
 
   it("single-flights overlapping removal realization and emits once (WR-01)", async () => {
     const fixture = await buildPersistedRemovalForkFixture();
-    let releaseRead!: (value: Uint8Array | undefined) => void;
-    const read = new Promise<Uint8Array | undefined>(
+    let releaseRead!: (value: boolean | undefined) => void;
+    const read = new Promise<boolean | undefined>(
       (resolve) => (releaseRead = resolve),
     );
     const storage = memoryGroupDatabase();
-    const get = storage.meta.get.bind(storage.meta);
     const markerReads = vi.fn(async () => read);
-    storage.meta.get = (key) => (isMarkerKey(key) ? markerReads() : get(key));
-    const writes = spyMetaWrites(storage);
+    const writes = spyRecordWrites(storage);
     const group = marmotGroup(
       fixture.removedState,
       fixture.ePubkey,
@@ -369,6 +396,7 @@ describe("involuntary removal signal", () => {
       [],
       storage,
     );
+    interceptMarkerReads(group, markerReads);
     const removed = vi.fn();
     group.on("removed", removed);
 
@@ -386,13 +414,11 @@ describe("involuntary removal signal", () => {
   it("retries removal realization after an in-flight marker failure (WR-01)", async () => {
     const fixture = await buildPersistedRemovalForkFixture();
     const storage = memoryGroupDatabase();
-    const get = storage.meta.get.bind(storage.meta);
     const markerReads = vi
-      .fn<() => Promise<Uint8Array | undefined>>()
+      .fn<() => Promise<boolean | undefined>>()
       .mockRejectedValueOnce(new Error("marker unavailable"))
       .mockResolvedValueOnce(undefined);
-    storage.meta.get = (key) => (isMarkerKey(key) ? markerReads() : get(key));
-    const writes = spyMetaWrites(storage);
+    const writes = spyRecordWrites(storage);
     const group = marmotGroup(
       fixture.removedState,
       fixture.ePubkey,
@@ -400,6 +426,7 @@ describe("involuntary removal signal", () => {
       [],
       storage,
     );
+    interceptMarkerReads(group, markerReads);
     const removed = vi.fn();
     group.on("removed", removed);
 
@@ -416,7 +443,7 @@ describe("involuntary removal signal", () => {
   it("completes durable removal when an application listener throws", async () => {
     const fixture = await buildPersistedRemovalForkFixture();
     const storage = memoryGroupDatabase();
-    const writes = spyMetaWrites(storage);
+    const writes = spyRecordWrites(storage);
     const markerWrites = () => writes.filter(isMarkerKey);
     const group = marmotGroup(
       fixture.removedState,
@@ -448,7 +475,7 @@ describe("involuntary removal signal", () => {
     const queuedError = await queuedRejection;
     expect(queuedError).toBeInstanceOf(Error);
     expect((queuedError as Error).message).toMatch(/removed/i);
-    expect(await storage.meta.get("removed")).toEqual(MARKER);
+    expect(await removalMarker(storage)).toBe(true);
     expect(throwing).toHaveBeenCalledOnce();
     expect(observer).toHaveBeenCalledOnce();
 
@@ -500,7 +527,7 @@ describe("involuntary removal signal", () => {
 
     await expect(group.realizeRemovalIfNeeded()).resolves.toBeUndefined();
 
-    expect(await storage.meta.get("removed")).toEqual(MARKER);
+    expect(await removalMarker(storage)).toBe(true);
     expect(order).toEqual(["on", "once", "observer"]);
 
     group.off("removed", throwing, onContext);
@@ -532,7 +559,7 @@ describe("involuntary removal signal", () => {
     // State is the tombstone, and it was NOT auto-destroyed: the store still
     // holds the (now removed) group state.
     expect(eGroup.state.groupActiveState.kind).toBe("removedFromGroup");
-    expect(await storage.meta.get("state")).toBeDefined();
+    expect((await storage.group()).state).toBeDefined();
   });
 
   /**
@@ -556,9 +583,9 @@ describe("involuntary removal signal", () => {
     // Snapshots whatever the storage holds as canonical state at the exact
     // moment the marker is written.
     let persistedAtMarkerWrite: Uint8Array | undefined;
-    spyMetaWrites(storage, async (key) => {
+    spyRecordWrites(storage, async (key) => {
       if (isMarkerKey(key))
-        persistedAtMarkerWrite = await storage.meta.get("state");
+        persistedAtMarkerWrite = (await storage.group()).state;
     });
 
     const eGroup = marmotGroup(eEpoch1, ePubkey, impl, [], storage);
@@ -568,7 +595,7 @@ describe("involuntary removal signal", () => {
 
     for await (const _ of eGroup.ingest([removeCommitEvent])) void _;
 
-    expect(await storage.meta.get("removed")).toEqual(MARKER);
+    expect(await removalMarker(storage)).toBe(true);
     expect(persistedAtMarkerWrite).toBeTruthy();
     expect(
       deserializeClientState(persistedAtMarkerWrite!).groupActiveState.kind,
@@ -614,14 +641,13 @@ describe("involuntary removal signal", () => {
     for await (const _ of liveGroup.ingest([removeCommitEvent])) void _;
     await liveGroup.save(true);
     expect(liveGroup.state.groupActiveState.kind).toBe("removedFromGroup");
-    const markerKey = "removed";
-    expect(await storage.meta.get(markerKey)).toEqual(MARKER);
+    expect(await removalMarker(storage)).toBe(true);
     liveGroup.dispose();
 
     // Simulate a process that persisted the tombstone and then exited before
     // the marker write (a crash between commit-apply and notification —
     // D-12's motivating scenario; the tombstone always precedes the marker).
-    await storage.transaction((tx) => tx.meta.delete(markerKey));
+    await storage.transaction((tx) => tx.updateGroup({ removed: null }));
 
     // Construction is deliberately side-effect free. The owning registry
     // attaches its forwarding listener first, then invokes this explicit
@@ -636,7 +662,7 @@ describe("involuntary removal signal", () => {
     await firstLoad.realizeRemovalIfNeeded();
 
     expect(firstRemoved).toHaveBeenCalledOnce();
-    expect(await storage.meta.get(markerKey)).toEqual(MARKER);
+    expect(await removalMarker(storage)).toBe(true);
 
     // Second load, same marker store: marker is already set, so explicit
     // realization is a no-op — zero `removed` emissions.
@@ -680,7 +706,7 @@ describe("involuntary removal signal", () => {
     // A genuine removal: tombstone persisted, marker written, `removed` once.
     for await (const _ of eGroup.ingest([removeCommitEvent])) void _;
     expect(eGroup.state.groupActiveState.kind).toBe("removedFromGroup");
-    expect(await storage.meta.get("removed")).toEqual(MARKER);
+    expect(await removalMarker(storage)).toBe(true);
     expect(removedEmissions).toBe(1);
 
     // Now a rewind that withdraws that removal's `selfRemoved` notification
@@ -701,7 +727,7 @@ describe("involuntary removal signal", () => {
 
     // Membership was never restored, so the marker must survive...
     expect(eGroup.state.groupActiveState.kind).toBe("removedFromGroup");
-    expect(await storage.meta.get("removed")).toEqual(MARKER);
+    expect(await removalMarker(storage)).toBe(true);
     // ...and no duplicate `removed` is emitted for what is one removal.
     expect(removedEmissions).toBe(1);
   });
@@ -734,8 +760,8 @@ describe("involuntary removal signal", () => {
     const idHex = group.idStr;
 
     // Sanity: the group is live and unmarked before the removing commit.
-    const meta = await groupMeta(storage, idHex);
-    expect(await meta.get("removed")).toBeUndefined();
+    const record = await groupRecord(storage, idHex);
+    expect((await record.get()).removed).toBeUndefined();
 
     const kinds: string[] = [];
     for await (const r of manager1.ingest(group.id, [removeCommitEvent]))
@@ -745,7 +771,7 @@ describe("involuntary removal signal", () => {
 
     // The marker reached the durable store through the manager — this is the
     // durability CR-10 was about.
-    expect(await meta.get("removed")).toEqual(MARKER);
+    expect((await record.get()).removed).toBe(true);
 
     // --- process 2: a fresh manager over the same stores (a "restart").
     // `MarmotGroup.fromClientState` realizes internally before returning, so

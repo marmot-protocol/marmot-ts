@@ -81,23 +81,15 @@ function instrumentedDatabase(): InstrumentedDatabase {
         const inner = await base.groups.open(id);
         const instrumented: MarmotGroupDatabase = {
           ...inner,
-          meta: inner.meta,
-          treeNodes: inner.treeNodes,
-          wrappers: inner.wrappers,
-          messages: inner.messages,
-          deliveries: inner.deliveries,
           close: () => inner.close(),
           transaction: <T>(fn: (tx: GroupTransaction) => Promise<T>) => {
             database.groupTransactions();
             return inner.transaction((tx) =>
               fn({
                 ...tx,
-                meta: {
-                  ...tx.meta,
-                  set: async (key, value) => {
-                    if (key === "state") database.onState?.(value);
-                    return tx.meta.set(key, value);
-                  },
+                updateGroup: async (update) => {
+                  if (update.state) database.onState?.(update.state);
+                  return tx.updateGroup(update);
                 },
               }),
             );
@@ -112,10 +104,10 @@ function instrumentedDatabase(): InstrumentedDatabase {
 
 /** A group's stored canonical state. */
 async function storedState(database: MarmotDatabase, id: string) {
-  return (await database.groups.open(id)).meta.get("state");
+  return (await (await database.groups.open(id)).group()).state;
 }
 
-/** Every stored group (id, state, tree) or key package row, copied. */
+/** Every stored group (id, state, history root and nodes) or key package row, copied. */
 async function snapshot(
   storage: MarmotDatabase,
   table: "groups" | "keyPackages",
@@ -123,15 +115,17 @@ async function snapshot(
   if (table === "keyPackages")
     return (await storage.account.keyPackages.all()).map((row) => [
       row.ref,
-      row.value.slice(),
+      structuredClone(row),
     ]);
   const groups = [];
   for (const row of await storage.account.groups.all()) {
     const db = await storage.groups.open(row.id);
+    const record = await db.group();
     groups.push([
       row.id,
-      await db.meta.get("state"),
-      await db.meta.get("tree"),
+      record.state,
+      record.historyRoot,
+      await db.historyNodes.all(),
     ]);
   }
   return groups;

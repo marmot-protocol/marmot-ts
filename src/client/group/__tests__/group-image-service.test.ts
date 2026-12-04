@@ -207,7 +207,7 @@ describe("settled image retention", () => {
     const id = bytesToHex(group.id);
     group.dispose();
     const restarted = new MarmotGroup(
-      deserializeClientState((await storage.meta.get("state"))!),
+      deserializeClientState((await storage.group()).state!),
       {
         ...options,
         historyTree: (await GroupHistoryTree.load(
@@ -278,7 +278,7 @@ describe("settled image retention", () => {
     const id = bytesToHex(group.id);
     group.dispose();
     const restarted = new MarmotGroup(
-      deserializeClientState((await storage.meta.get("state"))!),
+      deserializeClientState((await storage.group()).state!),
       {
         ...options,
         historyTree: (await GroupHistoryTree.load(

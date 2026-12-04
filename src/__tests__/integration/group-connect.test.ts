@@ -42,6 +42,7 @@ import { unixNow } from "../../utils/nostr.js";
 import { MockNetwork } from "../helpers/mock-network.js";
 import { memoryDatabase, openGroup } from "../helpers/database.js";
 import type {
+  DeliveryRow,
   MarmotDatabase,
   MarmotGroupDatabase,
 } from "../../client/storage/database/types.js";
@@ -432,11 +433,13 @@ describe("GroupsManager.connect / connectAll (inbound transport)", () => {
   const groupIsGone = async (groupId: Uint8Array) => {
     const id = bytesToHex(groupId);
     const db = await openGroup(memberStorage, id);
+    const record = await db.group();
     return (
       (await memberStorage.account.groups.get(id)) === undefined &&
-      (await db.meta.get("state")) === undefined &&
+      record.state === undefined &&
       (await db.deliveries.withEvidence()).length === 0 &&
-      (await db.meta.get("tree")) === undefined &&
+      record.historyRoot === undefined &&
+      (await db.historyNodes.all()).length === 0 &&
       (await db.messages.query({})).length === 0
     );
   };
@@ -923,13 +926,26 @@ describe("GroupsManager.connect / connectAll (inbound transport)", () => {
       expect((await snapshot()).evidence).toHaveLength(1);
       expect((await snapshot()).messages).toHaveLength(1);
       const unrelated = await openGroup(memberStorage, "ff".repeat(32));
-      const foreign = {
+      const foreign: DeliveryRow = {
         id: "foreign",
         rumorId: "r",
+        stateTag: "aa".repeat(32),
         epoch: 0,
+        transportId: "bb".repeat(32),
         createdAt: 0,
-        value: new Uint8Array(),
-        evidence: new Uint8Array([42]),
+        evidence: {
+          envelope: {
+            id: "bb".repeat(32),
+            pubkey: "cc".repeat(32),
+            created_at: 0,
+            kind: 445,
+            tags: [],
+            content: "",
+            sig: "dd".repeat(64),
+          },
+          message: Uint8Array.of(42),
+          payload: Uint8Array.of(42),
+        },
       };
       await unrelated.transaction((tx) => tx.deliveries.put(foreign));
       if (path === "leave") await inviteeClient.groups.leave(receiver.id);

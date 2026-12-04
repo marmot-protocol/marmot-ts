@@ -21,6 +21,7 @@ import {
   memoryGroupDatabase,
 } from "../../../__tests__/helpers/database.js";
 import type {
+  GroupRecordUpdate,
   GroupTransaction,
   MarmotDatabase,
   MarmotGroupDatabase,
@@ -29,44 +30,35 @@ import { GroupTerminalError, MarmotGroup } from "../marmot-group.js";
 import { MockNetwork } from "../../../__tests__/helpers/mock-network.js";
 import { GroupRegistry } from "../../storage/group-registry.js";
 import {
-  decodeDisbandTombstone,
-  DISBAND_TOMBSTONE_KEY,
-  encodeDisbandTombstone,
+  fromStoredDisbandTombstone,
+  toStoredDisbandTombstone,
   type DisbandTombstone,
-  encodeDisbandTerminalIntent,
-  decodeDisbandTerminalIntent,
-  DISBAND_INTENT_KEY,
 } from "../../../engine/disband-tombstone.js";
 
-type MetaOp = { type: "set" | "delete"; key: string; value?: Uint8Array };
 const ROLLBACK = new Error("rollback");
 
 /**
- * Routes every transaction of `db` through `hook`, which sees the meta writes
- * the transaction would make (from a rolled-back dry run) and decides whether
- * to commit them via `write`. Returns a restore.
+ * Routes every transaction of `db` through `hook`, which sees the group
+ * record updates the transaction would make (from a rolled-back dry run) and
+ * decides whether to commit them via `write`. Returns a restore.
  */
-function interceptMeta(
+function interceptGroupUpdates(
   db: MarmotGroupDatabase,
-  hook: (ops: MetaOp[], write: () => Promise<void>) => Promise<void>,
+  hook: (
+    updates: GroupRecordUpdate[],
+    write: () => Promise<void>,
+  ) => Promise<void>,
 ): () => void {
   const transaction = db.transaction.bind(db);
   db.transaction = async <T>(fn: (tx: GroupTransaction) => Promise<T>) => {
-    const ops: MetaOp[] = [];
+    const updates: GroupRecordUpdate[] = [];
     try {
       await transaction(async (tx) => {
         await fn({
           ...tx,
-          meta: {
-            ...tx.meta,
-            set: async (key, value) => {
-              ops.push({ type: "set", key, value });
-              return tx.meta.set(key, value);
-            },
-            delete: async (key) => {
-              ops.push({ type: "delete", key });
-              return tx.meta.delete(key);
-            },
+          updateGroup: async (update) => {
+            updates.push(update);
+            return tx.updateGroup(update);
           },
         });
         throw ROLLBACK;
@@ -75,7 +67,7 @@ function interceptMeta(
       if (error !== ROLLBACK) throw error;
     }
     let result!: T;
-    await hook(ops, async () => {
+    await hook(updates, async () => {
       result = await transaction(fn);
     });
     return result;
@@ -91,9 +83,7 @@ async function clientDatabase(
   id: string,
 ): Promise<MarmotDatabase> {
   const { account } = memoryDatabase();
-  await account.transaction((tx) =>
-    tx.groups.put({ id, status: "active", value: new Uint8Array() }),
-  );
+  await account.transaction((tx) => tx.groups.put({ id, status: "active" }));
   return { account, groups: { open: async () => db, drop: async () => {} } };
 }
 import { testAccount } from "../../../__tests__/helpers/test-accounts.js";
@@ -162,62 +152,83 @@ describe("disband tombstone", () => {
     notificationState: "pending",
   };
 
-  it("uses a namespace distinct from the pending request", () => {
-    expect(DISBAND_TOMBSTONE_KEY).toBe("disband/terminal");
-  });
-
-  it("round-trips authenticated terminal evidence", () => {
-    expect(decodeDisbandTombstone(encodeDisbandTombstone(tombstone))).toEqual(
-      tombstone,
-    );
-  });
-
-  it("round-trips a versioned intent separately from legacy terminal evidence", () => {
-    const intent = { tombstone, registryState: new Uint8Array([1, 2, 3]) };
-    expect(DISBAND_INTENT_KEY).toBe("disband/intent");
-    expect(
-      decodeDisbandTerminalIntent(encodeDisbandTerminalIntent(intent)),
-    ).toEqual(intent);
-    expect(() =>
-      decodeDisbandTerminalIntent(new TextEncoder().encode('{"version":2}')),
-    ).toThrow();
-    expect(() =>
-      decodeDisbandTerminalIntent(
-        new TextEncoder().encode('{"version":1,"registryState":"xx"}'),
-      ),
-    ).toThrow();
+  it("round-trips authenticated terminal evidence through its stored form", () => {
+    const stored = toStoredDisbandTombstone(tombstone);
+    expect(stored).toEqual({
+      selectedEpoch: 7,
+      commitDigest: "04".repeat(32),
+      actorPubkey: "a".repeat(64),
+      notificationState: "pending",
+    });
+    expect(fromStoredDisbandTombstone(stored, GROUP_ID)).toEqual(tombstone);
   });
 
   it("fails closed on unknown, corrupt, and semantically invalid records", () => {
-    const encoder = new TextEncoder();
-    expect(() => decodeDisbandTombstone(encoder.encode("not-json"))).toThrow();
+    expect(() => fromStoredDisbandTombstone("not-json", GROUP_ID)).toThrow();
+    expect(() => fromStoredDisbandTombstone(undefined, GROUP_ID)).toThrow();
     expect(() =>
-      decodeDisbandTombstone(
-        encoder.encode(
-          JSON.stringify({
-            version: 2,
-            groupId: "010203",
-            selectedEpoch: 7,
-            commitDigest: "04".repeat(32),
-            actorPubkey: "a".repeat(64),
-            notificationState: "pending",
-          }),
-        ),
+      fromStoredDisbandTombstone(
+        {
+          selectedEpoch: "7",
+          commitDigest: "04".repeat(32),
+          actorPubkey: "a".repeat(64),
+          notificationState: "pending",
+        },
+        GROUP_ID,
       ),
     ).toThrow();
     expect(() =>
-      decodeDisbandTombstone(
-        encoder.encode(
-          JSON.stringify({
-            version: 1,
-            groupId: "010203",
-            selectedEpoch: -1,
-            commitDigest: "04",
-            actorPubkey: "not-a-pubkey",
-            notificationState: "pending",
-          }),
-        ),
+      fromStoredDisbandTombstone(
+        {
+          selectedEpoch: -1,
+          commitDigest: "04",
+          actorPubkey: "not-a-pubkey",
+          notificationState: "pending",
+        },
+        GROUP_ID,
       ),
+    ).toThrow();
+    expect(() =>
+      fromStoredDisbandTombstone(
+        {
+          selectedEpoch: -1,
+          commitDigest: "04".repeat(32),
+          actorPubkey: "a".repeat(64),
+          notificationState: "pending",
+        },
+        GROUP_ID,
+      ),
+    ).toThrow();
+    expect(() =>
+      fromStoredDisbandTombstone(
+        {
+          selectedEpoch: 7,
+          commitDigest: "04".repeat(32),
+          actorPubkey: "not-a-pubkey",
+          notificationState: "pending",
+        },
+        GROUP_ID,
+      ),
+    ).toThrow();
+    expect(() =>
+      fromStoredDisbandTombstone(
+        {
+          selectedEpoch: 7,
+          commitDigest: "04".repeat(32),
+          actorPubkey: "a".repeat(64),
+          notificationState: "unknown",
+        },
+        GROUP_ID,
+      ),
+    ).toThrow();
+    expect(() =>
+      fromStoredDisbandTombstone(
+        toStoredDisbandTombstone(tombstone),
+        new Uint8Array(),
+      ),
+    ).toThrow();
+    expect(() =>
+      toStoredDisbandTombstone({ ...tombstone, selectedEpoch: -1 }),
     ).toThrow();
   });
 });
@@ -262,15 +273,12 @@ describe("public disband terminal contract", () => {
         terminalOutcome: "disbanded",
       });
       let armed = true;
-      const restore = interceptMeta(storage, async (ops, write) => {
+      const restore = interceptGroupUpdates(storage, async (updates, write) => {
         const hit =
           armed &&
-          ops.some(
-            (op) =>
-              op.type === "set" &&
-              op.key === DISBAND_TOMBSTONE_KEY &&
-              decodeDisbandTombstone(op.value!).notificationState ===
-                "delivered",
+          updates.some(
+            (update) =>
+              update.disbandTombstone?.notificationState === "delivered",
           );
         if (hit && forwarding === "before") {
           armed = false;
@@ -323,9 +331,9 @@ describe("public disband terminal contract", () => {
     const candidate = await author.session.requestDisband();
     const storage = memoryGroupDatabase();
     let failures = 0;
-    interceptMeta(storage, async (ops, write) => {
+    interceptGroupUpdates(storage, async (updates, write) => {
       if (
-        ops.some((op) => op.key === DISBAND_TOMBSTONE_KEY) &&
+        updates.some((update) => "disbandTombstone" in update) &&
         failures++ === 0
       )
         throw new Error("first tombstone crash");
@@ -357,11 +365,11 @@ describe("public disband terminal contract", () => {
     await observer.driveConvergence();
     expect(observer.terminalTombstone?.actorPubkey).toBe(f.admin.pubkey);
     expect(observer.lifecycle).toBe("Disbanded");
-    expect(await storage.meta.get(DISBAND_TOMBSTONE_KEY)).toBeUndefined();
+    expect((await storage.group()).disbandTombstone).toBeUndefined();
     for await (const _ of observer.ingest([])) {
       /* fully drain retry */
     }
-    expect(await storage.meta.get(DISBAND_TOMBSTONE_KEY)).toBeDefined();
+    expect((await storage.group()).disbandTombstone).toBeDefined();
     for await (const _ of observedGroup.ingest([])) {
       /* fully drain terminal facade activation */
     }
@@ -458,9 +466,7 @@ describe("public disband terminal contract", () => {
       expect(results.some((r) => r.kind === "autoCommit")).toBe(
         !publishFailure,
       );
-      const durable = deserializeClientState(
-        (await storage.meta.get("state"))!,
-      );
+      const durable = deserializeClientState((await storage.group()).state!);
       expect(durable.groupContext.epoch).toBe(group.state.groupContext.epoch);
       if (publishFailure)
         expect(Object.keys(durable.unappliedProposals)).toHaveLength(1);
@@ -473,11 +479,8 @@ describe("public disband terminal contract", () => {
     const { group, network, pubkey, account } = await fixture();
     const storage = memoryGroupDatabase();
     let failCleanup = true;
-    interceptMeta(storage, async (ops, write) => {
-      if (
-        failCleanup &&
-        ops.some((op) => op.type === "delete" && op.key === "state")
-      ) {
+    interceptGroupUpdates(storage, async (updates, write) => {
+      if (failCleanup && updates.some((update) => update.state === null)) {
         failCleanup = false;
         throw new Error("injected cleanup crash");
       }
@@ -499,8 +502,10 @@ describe("public disband terminal contract", () => {
         terminalOutcome: "disbanded",
       }),
     ).rejects.toThrow("injected cleanup crash");
-    // The intent, tombstone and registry shell committed together.
-    expect(await storage.meta.get("disband/registry-state")).toBeDefined();
+    // The tombstone and registry shell committed together.
+    const record = await storage.group();
+    expect(record.disbandTombstone).toBeDefined();
+    expect(record.registryState).toBeDefined();
     crashing.dispose();
 
     const options = {
@@ -524,7 +529,7 @@ describe("public disband terminal contract", () => {
       sourceEpoch: 0,
       terminalOutcome: "disbanded",
     });
-    expect(await storage.meta.get("state")).toBeUndefined();
+    expect((await storage.group()).state).toBeUndefined();
 
     const registry = new GroupRegistry({
       database: await clientDatabase(storage, group.idStr),

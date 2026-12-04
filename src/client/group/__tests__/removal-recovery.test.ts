@@ -16,7 +16,6 @@ import { describe, expect, it, vi } from "vitest";
 import type { EventSigner } from "applesauce-core";
 import { GroupRegistry } from "../../storage/group-registry.js";
 import { MarmotGroup } from "../marmot-group.js";
-import { REMOVAL_EVIDENCE_KEY } from "../../session/group-session.js";
 import type { NostrNetworkInterface } from "../../nostr-interface.js";
 import { testAccount } from "../../../__tests__/helpers/test-accounts.js";
 import {
@@ -36,17 +35,17 @@ import {
   memoryDatabase,
   memoryGroupDatabase,
 } from "../../../__tests__/helpers/database.js";
-import { BinaryReader, BinaryWriter } from "../../../core/binary.js";
 import {
-  groupMetaStore,
+  groupRecordStore,
   groupTreeStore,
-  type GroupMetaStore,
+  type GroupRecordStore,
 } from "../../storage/database/group-batch.js";
 import type {
-  GroupMetaKey,
+  GroupRecordUpdate,
   GroupTransaction,
   MarmotDatabase,
   MarmotGroupDatabase,
+  RemovalRecord,
 } from "../../storage/database/types.js";
 import { GroupHistoryTree } from "../../../engine/history-tree.js";
 import { MarmotGroupEngine } from "../../../engine/group-engine.js";
@@ -79,61 +78,62 @@ const network: NostrNetworkInterface = {
 };
 /** One recorded write inside a group transaction. */
 type StorageOp = {
-  table: keyof GroupTransaction;
+  /** A table name, or `group` for the group record and publication. */
+  table: string;
   method: string;
   args: unknown[];
-  /** Meta writes only: `set`/`delete`, key and value. */
-  type?: "set" | "delete";
-  key?: GroupMetaKey;
-  value?: Uint8Array;
+  /** Group record updates only. */
+  update?: GroupRecordUpdate;
 };
 const ROLLBACK = new Error("rollback");
+const READS = new Set([
+  "get",
+  "all",
+  "query",
+  "byRumor",
+  "byState",
+  "countByRumor",
+  "withEvidence",
+  "getSyncPairs",
+  "group",
+  "publication",
+]);
+type Methods = Record<string, (...args: unknown[]) => Promise<unknown>>;
 /** Proxies a transaction, recording every write before forwarding it. */
 function recording(tx: GroupTransaction, ops: StorageOp[]): GroupTransaction {
-  const proxy = {} as Record<string, Record<string, unknown>>;
-  for (const table of [
-    "meta",
-    "treeNodes",
-    "wrappers",
-    "messages",
-    "deliveries",
-  ] as const) {
-    const target = tx[table] as unknown as Record<
-      string,
-      (...args: unknown[]) => Promise<unknown>
-    >;
-    proxy[table] = {};
-    for (const method of Object.keys(target))
-      proxy[table][method] = (...args: unknown[]) => {
-        if (
-          !["get", "query", "byRumor", "countByRumor", "withEvidence"].includes(
-            method,
-          )
-        ) {
-          const op: StorageOp = { table, method, args };
-          if (table === "meta") {
-            op.type = method === "set" ? "set" : "delete";
-            op.key = args[0] as GroupMetaKey;
-            op.value = args[1] as Uint8Array | undefined;
-          }
-          ops.push(op);
-        }
-        return target[method](...args);
-      };
+  const record =
+    (table: string, method: string, target: Methods) =>
+    (...args: unknown[]) => {
+      if (!READS.has(method)) {
+        const op: StorageOp = { table, method, args };
+        if (method === "updateGroup") op.update = args[0] as GroupRecordUpdate;
+        ops.push(op);
+      }
+      return target[method](...args);
+    };
+  const proxy: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(tx)) {
+    if (typeof value === "function")
+      proxy[key] = record("group", key, tx as unknown as Methods);
+    else {
+      const table: Record<string, unknown> = {};
+      for (const method of Object.keys(value as object))
+        table[method] = record(key, method, value as Methods);
+      proxy[key] = table;
+    }
   }
   return proxy as unknown as GroupTransaction;
 }
-/** Replays recorded writes, taking each meta value from the op itself. */
+/** Replays recorded writes, taking each group record update from the op itself. */
 async function replay(tx: GroupTransaction, ops: readonly StorageOp[]) {
   for (const op of ops) {
-    const args =
-      op.table === "meta" && op.type === "set" ? [op.key, op.value] : op.args;
-    await (
-      tx[op.table] as unknown as Record<
-        string,
-        (...args: unknown[]) => Promise<unknown>
-      >
-    )[op.method](...args);
+    if (op.table === "group") {
+      const args = op.update ? [op.update] : op.args;
+      await (tx as unknown as Methods)[op.method](...args);
+    } else
+      await (tx as unknown as Record<string, Methods>)[op.table][op.method](
+        ...op.args,
+      );
   }
 }
 type WriteHook = (
@@ -152,9 +152,14 @@ class InterceptedDatabase {
   constructor() {
     const inner = this.inner;
     this.database = {
-      meta: inner.meta,
-      treeNodes: inner.treeNodes,
+      group: () => inner.group(),
+      publication: () => inner.publication(),
+      historyNodes: inner.historyNodes,
+      historyStates: inner.historyStates,
+      disbandCandidates: inner.disbandCandidates,
       wrappers: inner.wrappers,
+      effects: inner.effects,
+      backfill: inner.backfill,
       messages: inner.messages,
       deliveries: inner.deliveries,
       close: async () => {},
@@ -183,25 +188,6 @@ class InterceptedDatabase {
     return this.inner.transaction((tx) => replay(tx, ops));
   }
 }
-/** A node record's fields (see history-tree.ts node record encoding). */
-function decodeNode(bytes: Uint8Array) {
-  const r = new BinaryReader(bytes);
-  const version = r.uint8();
-  const edge = r.opaque();
-  const snapshot = r.opaque();
-  const commit = r.uint8() ? r.opaque() : undefined;
-  r.end();
-  return { version, edge, snapshot, commit };
-}
-function encodeNode(node: ReturnType<typeof decodeNode>): Uint8Array {
-  const w = new BinaryWriter()
-    .uint8(node.version)
-    .opaque(node.edge)
-    .opaque(node.snapshot);
-  if (node.commit) w.uint8(1).opaque(node.commit);
-  else w.uint8(0);
-  return w.build();
-}
 function registry(f: Awaited<ReturnType<typeof fixture>>, horizon = 5) {
   return new GroupRegistry({
     database: f.database,
@@ -229,27 +215,17 @@ async function realize(f: Awaited<ReturnType<typeof fixture>>) {
 }
 type Fixture = Awaited<ReturnType<typeof fixture>>;
 type WriteKind = "authority" | "snapshot" | "release";
-const markerKey = (_f: Fixture): GroupMetaKey => "removed";
-const stateKey = (_f: Fixture): GroupMetaKey => "state";
-const removalEvidenceKey = (_id: string): GroupMetaKey => REMOVAL_EVIDENCE_KEY;
 /** Classifies a storage write by the removal-recovery step it commits. */
 function writeKind(
-  f: Fixture,
+  _f: Fixture,
   ops: readonly StorageOp[],
 ): WriteKind | undefined {
+  const updates = ops.flatMap((op) => (op.update ? [op.update] : []));
   // Marker and attribution are released together in one atomic batch.
-  if (ops.some((op) => op.type === "delete" && op.key === markerKey(f)))
-    return "release";
-  if (ops.some((op) => op.type === "set" && op.key === stateKey(f)))
+  if (updates.some((update) => update.removed === null)) return "release";
+  if (updates.some((update) => update.state instanceof Uint8Array))
     return "snapshot";
-  if (
-    ops.some(
-      (op) =>
-        op.type === "set" &&
-        op.key === removalEvidenceKey(f.id) &&
-        JSON.parse(new TextDecoder().decode(op.value)).recoveryPending,
-    )
-  )
+  if (updates.some((update) => update.removal?.recoveryPending))
     return "authority";
   return undefined;
 }
@@ -368,14 +344,12 @@ async function fixture(depth = 2, losing = false, highRemoval = false) {
   const id = bytesToHex(parent.groupContext.groupId);
   const db = new InterceptedDatabase();
   const account = memoryDatabase().account;
-  await account.transaction((tx) =>
-    tx.groups.put({ id, status: "active", value: new Uint8Array() }),
-  );
+  await account.transaction((tx) => tx.groups.put({ id, status: "active" }));
   const database: MarmotDatabase = {
     account,
     groups: { open: async () => db.database, drop: async () => {} },
   };
-  const storage: GroupMetaStore = groupMetaStore(db.database);
+  const storage: GroupRecordStore = groupRecordStore(db.database);
   const session = new GroupSession({
     state: copy(parent),
     ciphersuite: impl,
@@ -437,7 +411,7 @@ async function fixture(depth = 2, losing = false, highRemoval = false) {
     id,
   ))!;
   const engine = new MarmotGroupEngine({
-    state: deserializeClientState((await storage.get("state"))!),
+    state: deserializeClientState((await storage.get()).state!),
     ciphersuite: impl,
     peeler: new NostrGroupPeeler(impl),
     historyTree: restartedTree,
@@ -653,12 +627,9 @@ describe("authenticated retained-anchor removal recovery", () => {
     const one = await fixture(1);
     const legacy = { ...one.removed.removalAttribution!, version: 1 as const };
     delete legacy.removingCommitter;
-    await one.storage.set(
-      removalEvidenceKey(one.id),
-      new TextEncoder().encode(
-        JSON.stringify({ ...legacy, notificationState: "delivered" }),
-      ),
-    );
+    await one.storage.update({
+      removal: { ...legacy, notificationState: "delivered" },
+    });
     const loaded = registry(one);
     expect((await loaded.get(one.id)).status).toBe("removed");
     loaded.untrack(one.id);
@@ -772,7 +743,13 @@ describe("durable removal recovery activation", () => {
     restore();
     expect(loaded.session.removalBlocked).toBe(true);
     await loaded.session.save(true);
-    expect((await f.storage.get("tree"))![0] === 2).toBe(true);
+    // The exact pending lineage stays durable down to the removal parent.
+    const record = await f.storage.get();
+    expect(record.removed).toBe(true);
+    expect(record.removal?.recoveryPending).toBeDefined();
+    expect(
+      await f.db.inner.historyNodes.get(bytesToHex(f.parent.confirmationTag)),
+    ).toBeDefined();
     expect(
       await loaded.session.historyTree.stateAt(
         bytesToHex(f.parent.confirmationTag),
@@ -896,8 +873,8 @@ describe("durable removal recovery activation", () => {
               .retainedStates()
               .map((state) => Number(state.groupContext.epoch)),
           ).toEqual([8, 7, 6, 5, 4, 3]);
-          expect(await f.storage.get(removalEvidenceKey(f.id))).toBeUndefined();
-          expect(await f.storage.get(markerKey(f))).toBeUndefined();
+          expect((await f.storage.get()).removal).toBeUndefined();
+          expect((await f.storage.get()).removed).toBeUndefined();
           restored.dispose();
         }
         f.session.dispose();
@@ -983,7 +960,11 @@ describe("durable removal recovery activation", () => {
         .retainedStates()
         .map((state) => Number(state.groupContext.epoch)),
     ).toEqual([8, 7, 6, 5, 4, 3]);
-    expect((await f.storage.get("tree"))![0]).toBe(2);
+    // Retention pruned the released parent from durable history.
+    expect((await f.storage.get()).historyRoot).toBeDefined();
+    expect(
+      await f.db.inner.historyNodes.get(bytesToHex(f.parent.confirmationTag)),
+    ).toBeUndefined();
     expect(
       await recovered.session.historyTree.stateAt(
         bytesToHex(f.parent.confirmationTag),
@@ -1005,12 +986,15 @@ describe("durable removal recovery activation", () => {
           if (kind !== "snapshot") return write();
           await batch(
             ops.map((op) => {
-              if (op.type !== "set" || op.key !== stateKey(f)) return op;
-              const saved = deserializeClientState(op.value!);
+              if (!(op.update?.state instanceof Uint8Array)) return op;
+              const saved = deserializeClientState(op.update.state);
               if (saved.groupActiveState.kind === "active")
                 saved.privatePath.leafIndex =
                   0 as typeof saved.privatePath.leafIndex;
-              return { ...op, value: serializeClientState(saved) };
+              return {
+                ...op,
+                update: { ...op.update, state: serializeClientState(saved) },
+              };
             }),
           );
         });
@@ -1018,33 +1002,32 @@ describe("durable removal recovery activation", () => {
           loaded = await r.load(f.id);
         await r.track(loaded);
         expect(loaded.status).toBe("removed");
-        expect(await f.storage.get(markerKey(f))).toEqual(Uint8Array.of(1));
-        expect(await f.storage.get(removalEvidenceKey(f.id))).toBeDefined();
+        expect((await f.storage.get()).removed).toBe(true);
+        expect((await f.storage.get()).removal).toBeDefined();
         loaded.dispose();
         corrupt();
       } else {
         if (fault === "malformed")
-          await f.storage.set(
-            removalEvidenceKey(f.id),
-            new TextEncoder().encode("{invalid"),
-          );
+          await f.storage.update({
+            removal: { version: 3 } as unknown as RemovalRecord,
+          });
         else {
           await f.db.inner.transaction((tx) =>
-            tx.treeNodes.delete(bytesToHex(f.parent.confirmationTag)),
+            tx.historyNodes.delete(bytesToHex(f.parent.confirmationTag)),
           );
-          // Every persisted tree carries a checkpoint, so a missing member
-          // fails the load closed instead of loading a fenced group.
+          // The retained node rows must form a closed tree, so a missing
+          // anchor fails the load closed instead of loading a fenced group.
           await expect(registry(f).load(f.id)).rejects.toThrow(
-            "required edge missing",
+            "failed to restore required history",
           );
-          expect(await f.storage.get(markerKey(f))).toEqual(Uint8Array.of(1));
+          expect((await f.storage.get()).removed).toBe(true);
           return;
         }
         const r = registry(f),
           loaded = await r.load(f.id);
         await r.track(loaded);
         expect(loaded.status).toBe("removed");
-        expect(await f.storage.get(markerKey(f))).toEqual(Uint8Array.of(1));
+        expect((await f.storage.get()).removed).toBe(true);
         loaded.dispose();
       }
     },
@@ -1056,24 +1039,28 @@ describe("durable removal recovery activation", () => {
     const parentChild = f.tree.childrenOf(
       bytesToHex(f.parent.confirmationTag),
     )[0];
-    const node = decodeNode(
-      (await f.db.inner.treeNodes.get(parentChild))!.value,
-    );
+    const row = (await f.db.inner.historyStates.get(parentChild))!;
     await f.db.inner.transaction((tx) =>
-      tx.treeNodes.put({
-        tag: parentChild,
-        value: encodeNode({
-          ...node,
-          commit: encode(mlsMessageEncoder, f.removal.commit),
-        }),
+      tx.historyStates.put({
+        ...row,
+        commit: encode(mlsMessageEncoder, f.removal.commit),
       }),
     );
-    // The checkpoint validates every retained commit on load: a descendant
-    // whose commit does not match its edge fails the load closed.
-    await expect(registry(f).load(f.id)).rejects.toThrow(
-      "invalid retained commit",
-    );
-    expect(await f.storage.get(markerKey(f))).toEqual(Uint8Array.of(1));
+    // Retained commits are checked against their node's edge when read, so
+    // the fenced group loads but recovery through the forged descendant fails
+    // closed and leaves the removal durable.
+    const r = registry(f),
+      loaded = await r.load(f.id);
+    expect(loaded.status).toBe("removed");
+    await expect(r.track(loaded)).rejects.toThrow("invalid retained commit");
+    expect(loaded.status).toBe("removed");
+    expect((await f.storage.get()).removal).toBeDefined();
+    expect(
+      deserializeClientState((await f.storage.get()).state!).groupActiveState
+        .kind,
+    ).toBe("removedFromGroup");
+    loaded.dispose();
+    expect((await f.storage.get()).removed).toBe(true);
   });
   it.each([
     "snapshot before forwarding",
@@ -1097,9 +1084,7 @@ describe("durable removal recovery activation", () => {
       const loaded = await r.load(f.id);
       await expect(r.track(loaded)).rejects.toThrow(boundary);
       expect(loaded.status).toBe("removed");
-      const persisted = deserializeClientState(
-        (await f.storage.get(stateKey(f)))!,
-      );
+      const persisted = deserializeClientState((await f.storage.get()).state!);
       expect(persisted.groupActiveState.kind).toBe(
         boundary === "snapshot before forwarding"
           ? "removedFromGroup"
@@ -1108,8 +1093,8 @@ describe("durable removal recovery activation", () => {
       restore();
       if (released) {
         // The atomic release committed: nothing durable fences the group.
-        expect(await f.storage.get(removalEvidenceKey(f.id))).toBeUndefined();
-        expect(await f.storage.get(markerKey(f))).toBeUndefined();
+        expect((await f.storage.get()).removal).toBeUndefined();
+        expect((await f.storage.get()).removed).toBeUndefined();
         const restarted = registry(f),
           restartedRemoved = vi.fn();
         restarted.on("removed", restartedRemoved);
@@ -1121,11 +1106,7 @@ describe("durable removal recovery activation", () => {
         active.dispose();
         return;
       }
-      const authority = JSON.parse(
-        new TextDecoder().decode(
-          (await f.storage.get(removalEvidenceKey(f.id)))!,
-        ),
-      );
+      const authority = (await f.storage.get()).removal;
       expect(authority).toMatchObject({
         notificationState: "delivered",
         recoveryPending: {
@@ -1133,7 +1114,7 @@ describe("durable removal recovery activation", () => {
           selectedTip: bytesToHex(f.memberTip.confirmationTag),
         },
       });
-      expect(await f.storage.get(markerKey(f))).toEqual(Uint8Array.of(1));
+      expect((await f.storage.get()).removed).toBe(true);
       // Load without activating first: the durable authority fences a saved active projection.
       const restarted = registry(f),
         restartedRemoved = vi.fn();
@@ -1162,8 +1143,8 @@ describe("durable removal recovery activation", () => {
       untrace();
       expect(pending.status).toBe("active");
       expect(order.at(-1)).toBe("release");
-      expect(await f.storage.get(removalEvidenceKey(f.id))).toBeUndefined();
-      expect(await f.storage.get(markerKey(f))).toBeUndefined();
+      expect((await f.storage.get()).removal).toBeUndefined();
+      expect((await f.storage.get()).removed).toBeUndefined();
       expect(removed).not.toHaveBeenCalled();
       expect(restartedRemoved).not.toHaveBeenCalled();
       pending.dispose();
@@ -1181,8 +1162,8 @@ describe("durable removal recovery activation", () => {
       group = await first.load(f.id);
     await expect(first.track(group)).rejects.toThrow("authority write failed");
     expect(
-      deserializeClientState((await f.storage.get(stateKey(f)))!)
-        .groupActiveState.kind,
+      deserializeClientState((await f.storage.get()).state!).groupActiveState
+        .kind,
     ).toBe("removedFromGroup");
     restore();
     const restarted = registry(f),
@@ -1195,12 +1176,12 @@ describe("durable removal recovery activation", () => {
   it("keeps legacy boolean-only removal conservative even with a winning retained branch", async () => {
     const f = await fixture();
     await realize(f);
-    await f.storage.delete(removalEvidenceKey(f.id));
+    await f.storage.update({ removal: null });
     const r = registry(f),
       loaded = await r.load(f.id);
     await r.track(loaded);
     expect(loaded.status).toBe("removed");
-    expect(await f.storage.get(markerKey(f))).toEqual(Uint8Array.of(1));
+    expect((await f.storage.get()).removed).toBe(true);
     await expect(loaded.submitIntent({ kind: "selfUpdate" })).rejects.toThrow(
       /removed/i,
     );
@@ -1215,18 +1196,22 @@ describe("durable removal recovery activation", () => {
       group = await first.load(f.id);
     await expect(first.track(group)).rejects.toThrow();
     clear();
-    const key = removalEvidenceKey(f.id),
-      record = JSON.parse(
-        new TextDecoder().decode((await f.storage.get(key))!),
-      );
-    record.recoveryPending.selectedTip = bytesToHex(f.parent.confirmationTag);
-    await f.storage.set(key, new TextEncoder().encode(JSON.stringify(record)));
+    const record = (await f.storage.get()).removal!;
+    await f.storage.update({
+      removal: {
+        ...record,
+        recoveryPending: {
+          ...record.recoveryPending!,
+          selectedTip: bytesToHex(f.parent.confirmationTag),
+        },
+      },
+    });
     const r = registry(f),
       loaded = await r.load(f.id);
     await r.track(loaded);
     expect(loaded.status).toBe("removed");
-    expect(await f.storage.get(markerKey(f))).toEqual(Uint8Array.of(1));
-    expect(await f.storage.get(key)).toBeDefined();
+    expect((await f.storage.get()).removed).toBe(true);
+    expect((await f.storage.get()).removal).toBeDefined();
     loaded.dispose();
   });
 
@@ -1294,8 +1279,8 @@ describe("durable removal recovery activation", () => {
     expect(await r.get(f.id)).toBe(loaded);
     expect(loadedEvent).toHaveBeenCalledOnce();
     expect(loaded.status).toBe("active");
-    expect(await f.storage.get(markerKey(f))).toBeUndefined();
-    expect(await f.storage.get(removalEvidenceKey(f.id))).toBeUndefined();
+    expect((await f.storage.get()).removed).toBeUndefined();
+    expect((await f.storage.get()).removal).toBeUndefined();
     expect(removed).not.toHaveBeenCalled();
     loaded.dispose();
   });

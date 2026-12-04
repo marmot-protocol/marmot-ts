@@ -2,9 +2,9 @@ import { bytesToHex } from "@noble/hashes/utils.js";
 import type { ClientState } from "ts-mls";
 import type { HistoryTreeStore } from "../../engine/history-tree-store.js";
 import {
-  groupMetaStore,
+  groupRecordStore,
   groupTreeStore,
-  type GroupMetaStore,
+  type GroupRecordStore,
 } from "../../client/storage/database/group-batch.js";
 import {
   memoryDatabase,
@@ -38,10 +38,10 @@ export function openGroup(
   return database.groups.open(id);
 }
 
-/** The `meta` table of a group in a client database. */
-export async function groupMeta(
+/** The typed group record of a group in a client database. */
+export async function groupRecord(
   database: MarmotDatabase,
   group: Uint8Array | string | ClientState,
-): Promise<GroupMetaStore> {
-  return groupMetaStore(await openGroup(database, group));
+): Promise<GroupRecordStore> {
+  return groupRecordStore(await openGroup(database, group));
 }

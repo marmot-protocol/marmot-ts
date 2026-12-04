@@ -28,6 +28,7 @@ import * as utilsExports from "../utils/index.js";
 import * as auditExports from "../audit/index.js";
 import * as indexedDBExports from "../databases/indexeddb/index.js";
 import * as sqliteExports from "../databases/sqlite/index.js";
+import * as migrateV09Exports from "../databases/migrate-v0-9/index.js";
 import * as extraAuditNodeExports from "../extra/audit/node.js";
 import * as extraAuditBrowserExports from "../extra/audit/browser.js";
 
@@ -292,6 +293,7 @@ const PUBLIC_NAMESPACES: Record<string, Record<string, unknown>> = {
   "./audit": auditExports,
   "./databases/indexeddb": indexedDBExports,
   "./databases/sqlite": sqliteExports,
+  "./databases/migrate-v0.9": migrateV09Exports,
   "./extra/audit/node": extraAuditNodeExports,
   "./extra/audit/browser": extraAuditBrowserExports,
   "./utils": utilsExports,
@@ -306,6 +308,7 @@ const REPRESENTATIVE_EXPORTS: Record<string, string> = {
   "./audit": "noopAuditSink",
   "./databases/indexeddb": "indexedDBDatabase",
   "./databases/sqlite": "sqliteDatabase",
+  "./databases/migrate-v0.9": "migrateV09Database",
   "./extra/audit/node": "NodeJsonlAuditRecorder",
   "./extra/audit/browser": "AutoBrowserAuditWriter",
   "./utils": "normalizeRelayUrl",
@@ -369,6 +372,7 @@ describe("exports", () => {
       "./audit",
       "./databases/indexeddb",
       "./databases/sqlite",
+      "./databases/migrate-v0.9",
       "./extra/audit/node",
       "./extra/audit/browser",
       "./utils",
@@ -1408,6 +1412,19 @@ describe("./databases/sqlite exports", () => {
     expect(Object.keys(sqliteExports).sort()).toMatchInlineSnapshot(`
       [
         "sqliteDatabase",
+      ]
+    `);
+  });
+});
+
+describe("./databases/migrate-v0.9 exports", () => {
+  it("should export the expected members", () => {
+    expect(Object.keys(migrateV09Exports).sort()).toMatchInlineSnapshot(`
+      [
+        "legacyJsonReviver",
+        "legacyJsonStore",
+        "legacyKeyValueMessages",
+        "migrateV09Database",
       ]
     `);
   });

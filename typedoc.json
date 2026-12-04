@@ -12,6 +12,7 @@
     "src/audit/index.ts",
     "src/databases/indexeddb/index.ts",
     "src/databases/sqlite/index.ts",
+    "src/databases/migrate-v0-9/index.ts",
     "src/extra/audit/node.ts",
     "src/extra/audit/browser.ts",
     "src/utils/index.ts"

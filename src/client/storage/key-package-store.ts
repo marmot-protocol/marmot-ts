@@ -83,8 +83,14 @@ export function normalizeKeyPackageRelays(relays: readonly string[]): string[] {
   return [...new Set(relays.filter(isValidRelayUrl).map(normalizeRelayUrl))];
 }
 
-/** Maps a stored entry to its account-database row. */
-function keyPackageRow(ref: string, entry: StoredKeyPackage): KeyPackageRow {
+/**
+ * Maps a stored entry to its account-database row.
+ * @internal
+ */
+export function keyPackageRow(
+  ref: string,
+  entry: StoredKeyPackage,
+): KeyPackageRow {
   return {
     ref,
     publicPackage: encode(keyPackageEncoder, entry.publicPackage),

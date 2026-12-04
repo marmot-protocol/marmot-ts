@@ -110,8 +110,17 @@ it.skipIf(!relay)(
         "Team",
         "--description",
         "Planning",
+        "--avatar-url",
+        "https://example.org/team.png",
+        "--retention",
+        "3600",
       );
-      expect(edited).toMatchObject({ name: "Team", description: "Planning" });
+      expect(edited).toMatchObject({
+        name: "Team",
+        description: "Planning",
+        avatarUrl: "https://example.org/team.png",
+        retentionSeconds: "3600",
+      });
       expect(
         await alice.call("group", "update", groupId, "--description", ""),
       ).toMatchObject({ name: "Team", description: "" });

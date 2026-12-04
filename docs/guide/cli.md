@@ -59,7 +59,7 @@ A fresh cursor starts at the current local position. `ready` means the watch is 
 
 Use `marmots group members GROUP`, `admins GROUP`, or `relays GROUP` under the same `marmots group` prefix to inspect the current group. Admins can promote or demote a member with `group promote GROUP PUBKEY` and `group demote GROUP PUBKEY`. Use `group remove GROUP PUBKEY` to remove all of a member’s devices and their admin role. Use `group leave GROUP` to publish your own leave proposal and erase the local group after a relay acknowledges it.
 
-Edit a group with `marmots group update GROUP --name NAME --description TEXT`. Either flag can be used alone. Pass `--description ""` to clear the description. Use `group self-update GROUP` to rotate your MLS leaf. For groups supporting disbanding, use `group enable-disbanding GROUP`, then `group disband GROUP --confirm` to request permanent closure. Check progress with `group disband-status GROUP`.
+Edit a group with `marmots group update GROUP --name NAME --description TEXT`. Use `--avatar-url URL` to set the group avatar and `--retention SECONDS` to set the message retention policy (zero retains indefinitely). Each flag can be used alone. Pass `--description ""` to clear the description. Use `group self-update GROUP` to rotate your MLS leaf. For groups supporting disbanding, use `group enable-disbanding GROUP`, then `group disband GROUP --confirm` to request permanent closure. Check progress with `group disband-status GROUP`.
 
 A group admin can run `marmots group set-relays GROUP URL...` to replace the group’s relay list. An active `watch` follows the change.
 

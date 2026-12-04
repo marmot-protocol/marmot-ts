@@ -23,6 +23,8 @@ function groupDto(group: MarmotGroup) {
     groupId: group.idStr,
     name: snapshot.groupData?.name,
     description: snapshot.groupData?.description,
+    avatarUrl: snapshot.groupData?.avatarUrl,
+    retentionSeconds: snapshot.groupData?.messageRetention?.toString(),
     status: snapshot.status,
     members: snapshot.members,
     adminPubkeys: snapshot.groupData?.adminPubkeys,
@@ -203,17 +205,40 @@ export function protocolMethods(getLive: () => Promise<LiveSession>) {
       groupId,
       name,
       description,
+      avatarUrl,
+      retention,
     }: {
       groupId: string;
       name?: string;
       description?: string;
+      avatarUrl?: string;
+      retention?: string;
     }) => {
-      if (name === undefined && description === undefined)
-        throw new Error("Supply a name or description");
+      if (
+        name === undefined &&
+        description === undefined &&
+        avatarUrl === undefined &&
+        retention === undefined
+      )
+        throw new Error("Supply at least one group metadata field");
+      if (retention !== undefined && !/^\d{1,20}$/.test(retention))
+        throw new Error("Expected retention in whole seconds");
+      const messageRetention =
+        retention === undefined ? undefined : BigInt(retention);
+      if (
+        messageRetention !== undefined &&
+        messageRetention > 0xffffffffffffffffn
+      )
+        throw new Error("Retention exceeds the maximum duration");
       if (name !== undefined && !name.trim())
         throw new Error("Expected a group name");
       const { client, group, expectedParent } = await adminGroup(groupId);
       const matches = () =>
+        (messageRetention === undefined ||
+          messageRetention === group.snapshot.groupData?.messageRetention) &&
+        (avatarUrl === undefined ||
+          (avatarUrl ? new URL(avatarUrl).href : "") ===
+            group.snapshot.groupData?.avatarUrl) &&
         (name === undefined || group.snapshot.groupData?.name === name) &&
         (description === undefined ||
           group.snapshot.groupData?.description === description);
@@ -221,7 +246,12 @@ export function protocolMethods(getLive: () => Promise<LiveSession>) {
         const response = await client.groups.commit(groupId, {
           expectedParent,
           extraProposals: [
-            Proposals.proposeUpdateMetadata({ name, description }),
+            Proposals.proposeUpdateMetadata({
+              name,
+              description,
+              avatarUrl,
+              messageRetention,
+            }),
           ],
         });
         if (!Object.values(response).some((r) => r.ok) || !matches())

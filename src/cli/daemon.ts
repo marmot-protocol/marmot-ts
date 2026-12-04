@@ -41,9 +41,9 @@ function fingerprint() {
   return hash.digest("hex");
 }
 
-function stringParam(params: Params, key: string): string {
+function stringParam(params: Params, key: string, allowEmpty = false): string {
   const value = params[key];
-  if (typeof value !== "string" || !value.length)
+  if (typeof value !== "string" || (!allowEmpty && !value.length))
     throw new RpcError("BAD_REQUEST", "Expected " + key);
   return value;
 }
@@ -186,6 +186,14 @@ export async function runDaemon(dir: string) {
                   name:
                     p.name === undefined ? undefined : stringParam(p, "name"),
                   description: p.description,
+                  avatarUrl:
+                    p.avatarUrl === undefined
+                      ? undefined
+                      : stringParam(p, "avatarUrl", true),
+                  retention:
+                    p.retention === undefined
+                      ? undefined
+                      : stringParam(p, "retention"),
                 });
                 break;
               case "group.disband":

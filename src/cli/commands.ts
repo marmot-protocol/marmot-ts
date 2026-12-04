@@ -11,7 +11,7 @@ profile set --name NAME | get [PUBKEY]
 key-package ensure | list
 group create NAME | info GROUP | list | members GROUP | admins GROUP | relays GROUP
 group promote GROUP PUBKEY | demote GROUP PUBKEY | remove GROUP PUBKEY | leave GROUP
-group update GROUP [--name NAME] [--description TEXT] | set-relays GROUP URL...
+group update GROUP [--name NAME] [--description TEXT] [--avatar-url URL] [--retention SECONDS] | set-relays GROUP URL...
 group self-update GROUP | enable-disbanding GROUP | disband GROUP --confirm | disband-status GROUP
 invite send GROUP PUBKEY | list | preview INVITE | accept INVITE
 message send GROUP TEXT | send GROUP --stdin | list GROUP [--limit N]
@@ -109,6 +109,8 @@ export function args(argv: string[]) {
       help: { type: "boolean", short: "h" },
       "no-autostart": { type: "boolean" },
       name: { type: "string" },
+      "avatar-url": { type: "string" },
+      retention: { type: "string" },
       description: { type: "string" },
       stdin: { type: "boolean" },
       limit: { type: "string" },
@@ -146,6 +148,8 @@ export async function parseCommand(
   const switches: Record<string, Command[]> = {
     name: ["profile.set", "group.update"],
     description: ["group.update"],
+    "avatar-url": ["group.update"],
+    retention: ["group.update"],
     stdin: ["message.send"],
     limit: ["message.list"],
     cursor: ["watch"],
@@ -178,14 +182,21 @@ export async function parseCommand(
       return { command, params: { name: operands[0] } };
     case "group.update":
       arity(1);
-      if (values.name === undefined && values.description === undefined)
-        throw new Error("Pass --name or --description");
+      if (
+        values.name === undefined &&
+        values.description === undefined &&
+        values["avatar-url"] === undefined &&
+        values.retention === undefined
+      )
+        throw new Error("Supply at least one group metadata field");
       return {
         command,
         params: {
           groupId: operands[0],
           name: values.name,
           description: values.description,
+          avatarUrl: values["avatar-url"],
+          retention: values.retention,
         },
       };
     case "group.disband":

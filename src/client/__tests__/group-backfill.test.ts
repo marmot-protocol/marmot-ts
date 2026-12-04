@@ -1,14 +1,12 @@
 import type { NostrEvent } from "applesauce-core/helpers/event";
 import type { Filter } from "applesauce-core/helpers/filter";
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { MockNetwork } from "../../__tests__/helpers/mock-network.js";
 import { testAccount } from "../../__tests__/helpers/test-accounts.js";
 import { memoryDatabase } from "../../__tests__/helpers/database.js";
-import type {
-  GroupMetaKey,
-  MarmotDatabase,
-} from "../storage/database/types.js";
+import { memoryGroupDatabase } from "../storage/database/memory.js";
+import type { MarmotDatabase } from "../storage/database/types.js";
 import {
   BACKFILL_MAX_HOLD_BACK_SECONDS,
   fetchPagedBackfill,
@@ -16,11 +14,11 @@ import {
 } from "../group-backfill.js";
 import {
   BACKFILL_FUTURE_SKEW_SECONDS,
-  backfillCursorKey,
-  backfillProgressKey,
-  decodeBackfillCursor,
-  decodeBackfillProgress,
-  encodeBackfillCursor,
+  backfillRelayKey,
+  readBackfillCursor,
+  readBackfillProgress,
+  updateBackfillRecord,
+  type BackfillUpdate,
 } from "../storage/backfill-cursor.js";
 import { GroupsManager } from "../groups-manager.js";
 import type { NostrNetworkInterface } from "../nostr-interface.js";
@@ -29,6 +27,41 @@ import {
   type VerifiedEvent,
   type VerifyEventMethod,
 } from "../verify.js";
+
+/**
+ * Lets a test intercept every backfill-row write the groups manager makes
+ * (gating it, or observing when it happens) before it reaches the database.
+ */
+const backfillWrites = vi.hoisted(() => ({
+  hook: undefined as
+    | undefined
+    | ((
+        relay: string,
+        update: BackfillUpdate,
+        write: () => Promise<void>,
+      ) => Promise<void>),
+}));
+
+vi.mock("../storage/backfill-cursor.js", async (importOriginal) => {
+  const actual =
+    await importOriginal<typeof import("../storage/backfill-cursor.js")>();
+  return {
+    ...actual,
+    updateBackfillRecord: (
+      ...args: Parameters<typeof actual.updateBackfillRecord>
+    ) => {
+      const [, relay, update] = args;
+      const write = () => actual.updateBackfillRecord(...args);
+      return backfillWrites.hook
+        ? backfillWrites.hook(relay, update, write)
+        : write();
+    },
+  };
+});
+
+afterEach(() => {
+  backfillWrites.hook = undefined;
+});
 
 const RELAY = "wss://relay.test";
 const RELAY_B = "wss://relay-b.test";
@@ -102,13 +135,33 @@ function newStores() {
   return { database: memoryDatabase() };
 }
 
-/** Reads one meta record of a group from a client database. */
-async function readMeta(
+/** Reads a relay's stored backfill row of a group from a client database. */
+async function readBackfill(
   database: MarmotDatabase,
   group: { idStr: string },
-  key: GroupMetaKey,
+  relay: string,
 ) {
-  return (await database.groups.open(group.idStr)).meta.get(key);
+  return (await database.groups.open(group.idStr)).backfill.get(
+    backfillRelayKey(relay),
+  );
+}
+
+/** A relay's stored backfill cursor of a group, if any. */
+async function readCursor(
+  database: MarmotDatabase,
+  group: { idStr: string },
+  relay: string,
+) {
+  return (await readBackfill(database, group, relay))?.cursor;
+}
+
+/** A relay's stored backfill progress of a group, if any. */
+async function readProgress(
+  database: MarmotDatabase,
+  group: { idStr: string },
+  relay: string,
+) {
+  return (await readBackfill(database, group, relay))?.progress;
 }
 
 function makeManager(
@@ -635,22 +688,60 @@ describe("nextBackfillCursor", () => {
     expect(next).toBe(now - 10);
   });
 
-  it("keys a relay's records by its normalised URL", () => {
-    expect(backfillCursorKey("wss://relay.test")).toBe(
-      backfillCursorKey("wss://relay.test/"),
+  it("keys a relay's records by its normalised URL", async () => {
+    expect(backfillRelayKey("wss://relay.test")).toBe(
+      backfillRelayKey("wss://relay.test/"),
     );
-    expect(backfillProgressKey("wss://Relay.test")).toBe(
-      backfillProgressKey("wss://relay.test/"),
+    expect(backfillRelayKey("wss://Relay.test")).toBe(
+      backfillRelayKey("wss://relay.test/"),
     );
-    expect(backfillCursorKey(RELAY)).not.toBe(backfillCursorKey(RELAY_B));
+    expect(backfillRelayKey(RELAY)).not.toBe(backfillRelayKey(RELAY_B));
+
+    // `wss://r` and `wss://r/` share one row.
+    const db = memoryGroupDatabase();
+    await updateBackfillRecord(db, "wss://Relay.test/", {
+      cursor: now - 5,
+      progress: { from: now - 100, to: now - 50 },
+    });
+    expect(await readBackfillCursor(db, RELAY, now)).toBe(now - 5);
+    expect(await readBackfillProgress(db, RELAY, now)).toEqual({
+      from: now - 100,
+      to: now - 50,
+    });
+    expect(await readBackfillCursor(db, RELAY_B, now)).toBeUndefined();
+    expect(await db.backfill.all!()).toHaveLength(1);
   });
 
-  it("round-trips the stored encoding and rejects malformed bytes", () => {
-    expect(decodeBackfillCursor(encodeBackfillCursor(now))).toBe(now);
-    expect(decodeBackfillCursor(new Uint8Array([9, 0, 0, 0, 1]))).toBe(
-      undefined,
+  it("round-trips a stored record and ignores malformed ones", async () => {
+    const db = memoryGroupDatabase();
+    expect(await readBackfillCursor(db, RELAY, now)).toBe(undefined);
+    await updateBackfillRecord(db, RELAY, { cursor: now });
+    expect(await readBackfillCursor(db, RELAY, now)).toBe(now);
+
+    // Out-of-range or non-integer values are refused on write...
+    await expect(
+      updateBackfillRecord(db, RELAY, { cursor: -1 }),
+    ).rejects.toThrow("Invalid backfill cursor");
+    await expect(
+      updateBackfillRecord(db, RELAY, { progress: { from: 5, to: 4 } }),
+    ).rejects.toThrow("Invalid backfill progress");
+    expect(await readBackfillCursor(db, RELAY, now)).toBe(now);
+
+    // ...and ignored on read when stored anyway.
+    const relay = backfillRelayKey(RELAY);
+    for (const cursor of [-1, 1.5, 0x1_0000_0000, "1" as never]) {
+      await db.transaction((tx) => tx.backfill.put({ relay, cursor }));
+      expect(await readBackfillCursor(db, RELAY, now)).toBe(undefined);
+    }
+    await db.transaction((tx) =>
+      tx.backfill.put({ relay, progress: { from: 9, to: 1 } }),
     );
-    expect(decodeBackfillCursor(null)).toBe(undefined);
+    expect(await readBackfillProgress(db, RELAY, now)).toBe(undefined);
+
+    // A row holding neither a cursor nor progress is removed.
+    await updateBackfillRecord(db, RELAY, { cursor: now });
+    await updateBackfillRecord(db, RELAY, { cursor: null, progress: null });
+    expect(await db.backfill.get(relay)).toBeUndefined();
   });
 });
 
@@ -691,11 +782,7 @@ describe("GroupsManager.connect bounded, paged backfill (#106)", () => {
     );
 
     (await manager.connect(group.id, { backfillPageSize: 3 })).unsubscribe();
-    expect(
-      decodeBackfillCursor(
-        await readMeta(storage, group, backfillCursorKey(RELAY)),
-      ),
-    ).toBe(newest);
+    expect(await readCursor(storage, group, RELAY)).toBe(newest);
 
     network.requests.length = 0;
     (
@@ -728,11 +815,7 @@ describe("GroupsManager.connect bounded, paged backfill (#106)", () => {
 
     (await manager.connect(group.id)).unsubscribe();
 
-    expect(
-      decodeBackfillCursor(
-        await readMeta(storage, group, backfillCursorKey(RELAY)),
-      ),
-    ).toBe(newest);
+    expect(await readCursor(storage, group, RELAY)).toBe(newest);
   });
 
   it("does not advance the cursor from a forged copy of an admitted event", async () => {
@@ -755,11 +838,7 @@ describe("GroupsManager.connect bounded, paged backfill (#106)", () => {
     (await manager.connect(group.id)).unsubscribe();
     open.unsubscribe();
 
-    expect(
-      decodeBackfillCursor(
-        await readMeta(storage, group, backfillCursorKey(RELAY)),
-      ),
-    ).toBe(newest);
+    expect(await readCursor(storage, group, RELAY)).toBe(newest);
   });
 
   it("admits the genuine event when its relay returns a forged copy first", async () => {
@@ -808,9 +887,7 @@ describe("GroupsManager.connect bounded, paged backfill (#106)", () => {
     sub.unsubscribe();
 
     expect(network.requests).toHaveLength(1);
-    expect(
-      await readMeta(storage, group, backfillCursorKey(RELAY)),
-    ).toBeUndefined();
+    expect(await readCursor(storage, group, RELAY)).toBeUndefined();
   });
 
   it("keeps the cursor when the page cap leaves history unfetched", async () => {
@@ -828,9 +905,7 @@ describe("GroupsManager.connect bounded, paged backfill (#106)", () => {
       })
     ).unsubscribe();
 
-    expect(
-      await readMeta(storage, group, backfillCursorKey(RELAY)),
-    ).toBeUndefined();
+    expect(await readCursor(storage, group, RELAY)).toBeUndefined();
   });
 
   it("holds the cursor at an undecryptable event pooled without a result", async () => {
@@ -856,11 +931,7 @@ describe("GroupsManager.connect bounded, paged backfill (#106)", () => {
     (await manager.connect(group.id)).unsubscribe();
 
     expect(group.pendingEvents().map((e) => e.id)).toContain(foreign.id);
-    expect(
-      decodeBackfillCursor(
-        await readMeta(storage, group, backfillCursorKey(RELAY)),
-      ),
-    ).toBe(newest - 30);
+    expect(await readCursor(storage, group, RELAY)).toBe(newest - 30);
   });
 
   it("ends recorded progress strictly below an event still held", async () => {
@@ -892,9 +963,7 @@ describe("GroupsManager.connect bounded, paged backfill (#106)", () => {
     ).unsubscribe();
 
     expect(group.pendingEvents().map((e) => e.id)).toContain(foreign.id);
-    const progress = decodeBackfillProgress(
-      await readMeta(storage, group, backfillProgressKey(RELAY)),
-    );
+    const progress = await readProgress(storage, group, RELAY);
     // The held event's whole second must be re-read on the next connect, so
     // the range may not include it, even with zero slack.
     expect(progress).toBeDefined();
@@ -915,10 +984,7 @@ describe("GroupsManager.connect bounded, paged backfill (#106)", () => {
       backfillMaxPages: 3,
       backfillSlackSeconds: 0,
     };
-    const cursor = async () =>
-      decodeBackfillCursor(
-        await readMeta(storage, group, backfillCursorKey(RELAY)),
-      );
+    const cursor = async () => await readCursor(storage, group, RELAY);
 
     let connects = 0;
     while ((await cursor()) === undefined && connects < 6) {
@@ -935,9 +1001,7 @@ describe("GroupsManager.connect bounded, paged backfill (#106)", () => {
     );
     expect(backfilled).toEqual(new Set(groupEvents.map((e) => e.id)));
     // A completed relay drops its resumable progress.
-    expect(
-      await readMeta(storage, group, backfillProgressKey(RELAY)),
-    ).toBeUndefined();
+    expect(await readProgress(storage, group, RELAY)).toBeUndefined();
   });
 
   it("re-fetches input retained during a commit publication after a restart", async () => {
@@ -964,11 +1028,7 @@ describe("GroupsManager.connect bounded, paged backfill (#106)", () => {
     (await manager.connect(group.id)).unsubscribe();
 
     expect(group.session.retainedEvents().map((e) => e.id)).toContain(older.id);
-    expect(
-      decodeBackfillCursor(
-        await readMeta(storage, group, backfillCursorKey(RELAY)),
-      ),
-    ).toBe(newest - 30);
+    expect(await readCursor(storage, group, RELAY)).toBe(newest - 30);
 
     // Restart before the publication settles: a new manager over the same
     // stores re-fetches the retained event.
@@ -1010,11 +1070,7 @@ describe("GroupsManager.connect bounded, paged backfill (#106)", () => {
     (await manager.connect(group.id)).unsubscribe();
 
     expect(group.session.retainedEvents().map((e) => e.id)).toContain(older.id);
-    expect(
-      decodeBackfillCursor(
-        await readMeta(storage, group, backfillCursorKey(RELAY)),
-      ),
-    ).toBe(old);
+    expect(await readCursor(storage, group, RELAY)).toBe(old);
 
     // Restart before the publication settles: the old event is re-fetched.
     const restarted = makeManager(network, stores);
@@ -1046,9 +1102,7 @@ describe("GroupsManager.connect bounded, paged backfill (#106)", () => {
       backfillPageSize: 1,
       backfillMaxPages: 1,
     });
-    expect(
-      await readMeta(storage, group, backfillProgressKey(RELAY)),
-    ).toBeDefined();
+    expect(await readProgress(storage, group, RELAY)).toBeDefined();
 
     // The reconnect completes, so it first drops that progress record (held
     // here), then writes the cursor.
@@ -1060,25 +1114,20 @@ describe("GroupsManager.connect bounded, paged backfill (#106)", () => {
     const removeGate = new Promise<void>((resolve) => {
       releaseRemove = resolve;
     });
-    const meta = group.session.meta;
-    const removeItem = meta.delete.bind(meta);
-    meta.delete = async (key: GroupMetaKey) => {
-      reachedRemove();
-      await removeGate;
-      return removeItem(key);
-    };
     const ingestSpy = vi.spyOn(group, "ingest");
     const liveIngested = () =>
       ingestSpy.mock.calls.some((call) =>
         (call[0] as NostrEvent[]).some((e) => e.id === foreign.id),
       );
     let liveIngestedAtCursorWrite: boolean | undefined;
-    const setMeta = group.session.meta;
-    const setItem = setMeta.set.bind(setMeta);
-    setMeta.set = async (key: GroupMetaKey, value: Uint8Array) => {
-      if (key === backfillCursorKey(RELAY))
+    backfillWrites.hook = async (relay, update, write) => {
+      if (update.progress === null) {
+        reachedRemove();
+        await removeGate;
+      }
+      if (update.cursor != null && relay === RELAY)
         liveIngestedAtCursorWrite = liveIngested();
-      return setItem(key, value);
+      return write();
     };
 
     const reconnect = manager.connect(group.id);
@@ -1106,9 +1155,7 @@ describe("GroupsManager.connect bounded, paged backfill (#106)", () => {
       [RELAY, RELAY_B],
     );
     const cursor = async (relay: string) =>
-      decodeBackfillCursor(
-        await readMeta(storage, group, backfillCursorKey(relay)),
-      );
+      await readCursor(storage, group, relay);
     network.unreachable.add(RELAY_B);
 
     (await manager.connect(group.id)).unsubscribe();
@@ -1144,9 +1191,7 @@ describe("GroupsManager.connect bounded, paged backfill (#106)", () => {
 
     (await manager.connect(group.id, { backfillPageSize: 2 })).unsubscribe();
 
-    expect(
-      await readMeta(storage, group, backfillCursorKey(RELAY)),
-    ).toBeUndefined();
+    expect(await readCursor(storage, group, RELAY)).toBeUndefined();
   });
 
   it("keeps the cursor while an earlier batch for the group failed to ingest", async () => {
@@ -1157,10 +1202,7 @@ describe("GroupsManager.connect bounded, paged backfill (#106)", () => {
       3,
       newest,
     );
-    const cursor = async () =>
-      decodeBackfillCursor(
-        await readMeta(storage, group, backfillCursorKey(RELAY)),
-      );
+    const cursor = async () => await readCursor(storage, group, RELAY);
     vi.spyOn(group, "ingest").mockImplementationOnce(async function* () {
       throw new Error("ingest failed");
     });
@@ -1251,9 +1293,7 @@ describe("GroupsManager.connect bounded, paged backfill (#106)", () => {
     expect(group.session.retainedEvents().map((e) => e.id)).toContain(
       retained.id,
     );
-    const progress = decodeBackfillProgress(
-      await readMeta(storage, group, backfillProgressKey(RELAY)),
-    );
+    const progress = await readProgress(storage, group, RELAY);
     expect(progress).toBeDefined();
     expect(progress!.to).toBe(newest);
 
@@ -1283,16 +1323,15 @@ describe("GroupsManager.connect bounded, paged backfill (#106)", () => {
     const removeGate = new Promise<void>((resolve) => {
       releaseRemove = resolve;
     });
-    const meta = group.session.meta;
-    const removeItem = meta.delete.bind(meta);
     let gated = false;
-    meta.delete = async (key: GroupMetaKey) => {
-      if (!gated) {
+    backfillWrites.hook = async (_relay, update, write) => {
+      // Gate the first removal of a backfill field.
+      if (!gated && (update.cursor === null || update.progress === null)) {
         gated = true;
         reachedRemove();
         await removeGate;
       }
-      return removeItem(key);
+      return write();
     };
 
     const reconnect = manager.connect(group.id);
@@ -1301,12 +1340,8 @@ describe("GroupsManager.connect bounded, paged backfill (#106)", () => {
     releaseRemove();
     await reconnect.then((sub) => sub.unsubscribe());
 
-    expect(await readMeta(storage, group, backfillCursorKey(RELAY))).toBe(
-      undefined,
-    );
-    expect(await readMeta(storage, group, backfillProgressKey(RELAY))).toBe(
-      undefined,
-    );
+    expect(await readCursor(storage, group, RELAY)).toBe(undefined);
+    expect(await readProgress(storage, group, RELAY)).toBe(undefined);
   });
 
   it("removes a backfill record written as the group is destroyed", async () => {
@@ -1324,17 +1359,15 @@ describe("GroupsManager.connect bounded, paged backfill (#106)", () => {
     const writeGate = new Promise<void>((resolve) => {
       releaseWrite = resolve;
     });
-    const setMeta = group.session.meta;
-    const setItem = setMeta.set.bind(setMeta);
     let gated = false;
-    setMeta.set = async (key: GroupMetaKey, value: Uint8Array) => {
+    backfillWrites.hook = async (_relay, update, write) => {
       // Gate the first backfill record's write; the destroy lands before it.
-      if (!gated && key.startsWith("backfill-")) {
+      if (!gated && (update.cursor != null || update.progress != null)) {
         gated = true;
         reachedWrite();
         await writeGate;
       }
-      return setItem(key, value);
+      return write();
     };
 
     const connecting = manager.connect(group.id);
@@ -1346,11 +1379,7 @@ describe("GroupsManager.connect bounded, paged backfill (#106)", () => {
     // The destroy dropped the group's database before the write landed, so
     // no record survives in it.
     expect(gated).toBe(true);
-    expect(await readMeta(storage, group, backfillCursorKey(RELAY))).toBe(
-      undefined,
-    );
-    expect(await readMeta(storage, group, backfillProgressKey(RELAY))).toBe(
-      undefined,
-    );
+    expect(await readCursor(storage, group, RELAY)).toBe(undefined);
+    expect(await readProgress(storage, group, RELAY)).toBe(undefined);
   });
 });

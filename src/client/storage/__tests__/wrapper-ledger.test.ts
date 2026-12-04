@@ -2,8 +2,7 @@ import { bytesToHex } from "@noble/hashes/utils.js";
 import { describe, expect, it } from "vitest";
 import { GroupBatch } from "../database/group-batch.js";
 import { memoryGroupDatabase } from "../database/memory.js";
-import type { MarmotGroupDatabase } from "../database/types.js";
-import { decodeRecord, encodeRecord } from "../record-codec.js";
+import type { EffectRow, MarmotGroupDatabase } from "../database/types.js";
 import {
   ConvergenceEffectLedger,
   TerminalWrapperLedger,
@@ -52,8 +51,9 @@ function faultable(db: MarmotGroupDatabase) {
 }
 
 async function effects(db: MarmotGroupDatabase) {
-  const bytes = await db.meta.get("effects");
-  return bytes && decodeRecord<Record<string, unknown>>(bytes);
+  return Object.fromEntries(
+    (await db.effects.all!()).map((row) => [row.digest, row]),
+  );
 }
 
 describe("terminal wrapper ledger", () => {
@@ -63,7 +63,7 @@ describe("terminal wrapper ledger", () => {
     await ledger.record(id, "accepted", 1);
     const row = (await db.wrappers.get(id))!;
     expect(row.epoch).toBe(1);
-    expect(decodeRecord(row.value)).toBe("accepted");
+    expect(row.outcome).toBe("accepted");
     expect(await ledger.get(id)).toBe("accepted");
   });
 
@@ -95,7 +95,7 @@ describe("terminal wrapper ledger", () => {
       tx.wrappers.put({
         id: corrupt,
         epoch: 5,
-        value: encodeRecord("bogus"),
+        outcome: "bogus" as never,
       }),
     );
     expect(await ledger.get(corrupt)).toBeUndefined();
@@ -169,10 +169,17 @@ describe("convergence effect ledger", () => {
     expect((await effects(db))?.[bytesToHex(digest)]).toBeDefined();
     await compactEffects(ledger, new Set());
     expect((await effects(db))?.[bytesToHex(digest)]).toBeUndefined();
-    await db.transaction((tx) => tx.meta.set("effects", new Uint8Array([255])));
+    // A corrupt observed row is never retired by compaction.
+    const corrupt = {
+      digest: bytesToHex(digest),
+      state: "observed",
+      direction: "bogus",
+      notifications: [],
+    } as unknown as EffectRow;
+    await db.transaction((tx) => tx.effects.put(corrupt));
     await compactEffects(ledger, new Set());
     expect(await ledger.hasOpaqueDependency()).toBe(true);
-    expect(await db.meta.get("effects")).toEqual(new Uint8Array([255]));
+    expect(await db.effects.get(bytesToHex(digest))).toEqual(corrupt);
   });
 
   it("flags a malformed entry as an opaque dependency", async () => {
@@ -180,10 +187,12 @@ describe("convergence effect ledger", () => {
     const ledger = new ConvergenceEffectLedger(db);
     expect(await ledger.hasOpaqueDependency()).toBe(false);
     await db.transaction((tx) =>
-      tx.meta.set(
-        "effects",
-        encodeRecord({ [bytesToHex(digest)]: { state: "bogus" } }),
-      ),
+      tx.effects.put({
+        digest: bytesToHex(digest),
+        state: "pending",
+        direction: "bogus",
+        notifications: [],
+      } as unknown as EffectRow),
     );
     expect(await ledger.hasOpaqueDependency()).toBe(true);
     expect(await ledger.pending()).toEqual([]);

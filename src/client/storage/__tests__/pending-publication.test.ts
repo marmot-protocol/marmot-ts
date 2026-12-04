@@ -121,7 +121,7 @@ describe("exact pending publication recovery", () => {
       });
       sender.session.dispose();
       const prior = deserializeClientState(
-        (await options.database.meta.get("state"))!,
+        (await options.database.group()).state!,
       );
       restarted = await MarmotGroup.fromClientState(prior, options);
       expect(restarted.lifecycle).toBe("PendingPublish");
@@ -137,7 +137,7 @@ describe("exact pending publication recovery", () => {
       expect(bytesToHex(restarted.state.confirmationTag)).not.toBe(
         bytesToHex(prior.confirmationTag),
       );
-      expect(await options.database.meta.get("publication")).toBeUndefined();
+      expect(await options.database.publication()).toBeUndefined();
     } finally {
       sender.session.dispose();
       restarted?.session.dispose();
@@ -160,7 +160,7 @@ describe("exact pending publication recovery", () => {
       expect(Number(sender.state.groupContext.epoch)).toBe(1);
       sender.session.dispose();
       restarted = await MarmotGroup.fromClientState(
-        deserializeClientState((await options.database.meta.get("state"))!),
+        deserializeClientState((await options.database.group()).state!),
         options,
       );
       expect(restarted.lifecycle).toBe("PendingPublish");
@@ -216,14 +216,15 @@ describe("exact pending publication recovery", () => {
       await expect(sender.submitIntent(intent)).rejects.toMatchObject({
         name: "PublicationUncertainError",
       });
-      expect(await options.database.meta.get("publication")).toBeDefined();
+      const publication = await options.database.publication();
+      expect(publication).toBeDefined();
       await options.database.transaction((tx) =>
-        tx.meta.set("publication", new TextEncoder().encode('{"version":999}')),
+        tx.setPublication({ ...publication!, kind: "bogus" as never }),
       );
       sender.session.dispose();
       await expect(
         MarmotGroup.fromClientState(
-          deserializeClientState((await options.database.meta.get("state"))!),
+          deserializeClientState((await options.database.group()).state!),
           options,
         ),
       ).rejects.toThrow("Invalid pending publication record");
@@ -268,12 +269,9 @@ describe("exact pending publication recovery", () => {
       transaction((tx) =>
         fn({
           ...tx,
-          meta: {
-            ...tx.meta,
-            set: async (key, value) => {
-              if (key === "publication") throw new Error("disk full");
-              return tx.meta.set(key, value);
-            },
+          setPublication: async (row) => {
+            if (row) throw new Error("disk full");
+            return tx.setPublication(row);
           },
         }),
       );

@@ -9,7 +9,6 @@ import type { Rumor } from "applesauce-common/helpers/gift-wrap";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { InviteManager } from "../invite-manager.js";
 import type { ReceivedGiftWrap, UnreadInvite } from "../invite-manager.js";
-import { encodeRecord } from "../storage/record-codec.js";
 import { memoryDatabase } from "../../__tests__/helpers/database.js";
 import type { MarmotAccountDatabase } from "../storage/database/types.js";
 import { WELCOME_EVENT_KIND } from "../../core/protocol.js";
@@ -74,7 +73,7 @@ async function putUnread(
       state: "unread",
       rumorId: rumor.id,
       receivedAt: rumor.created_at,
-      value: encodeRecord(rumor),
+      rumor,
     }),
   );
 }

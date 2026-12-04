@@ -34,10 +34,6 @@ import {
 } from "../../core/components/index.js";
 import { createGroup, createSimpleGroup } from "../../core/group.js";
 import { generateKeyPackage } from "../../core/key-package.js";
-import {
-  DISBAND_REQUEST_KEY,
-  encodeDisbandRequest,
-} from "../../engine/disband-request.js";
 
 const SUITE = "MLS_128_DHKEMX25519_AES128GCM_SHA256_Ed25519" as const;
 // Legacy `marmot.account-identity-proof.v2` custom LeafNode extension
@@ -160,11 +156,11 @@ describe("stored groups outside the account identity proof profile (D-11, D-12)"
       [mixedId, mixedState],
     ] as const) {
       await storage.account.transaction((tx) =>
-        tx.groups.put({ id, status: "active", value: new Uint8Array() }),
+        tx.groups.put({ id, status: "active" }),
       );
       const db = await storage.groups.open(id);
       await db.transaction((tx) =>
-        tx.meta.set("state", serializeClientState(state)),
+        tx.updateGroup({ state: serializeClientState(state) }),
       );
     }
 
@@ -252,14 +248,14 @@ describe("stored groups outside the account identity proof profile (D-11, D-12)"
   it("destroy() removes an unsupported group's stored state, publishing/removing nothing beforehand", async () => {
     await client.groups.loadAll();
     expect(
-      await (await storage.groups.open(neitherId)).meta.get("state"),
+      (await (await storage.groups.open(neitherId)).group()).state,
     ).toBeDefined();
 
     await client.groups.destroy(neitherId);
 
     expect(await storage.account.groups.get(neitherId)).toBeUndefined();
     expect(
-      await (await storage.groups.open(neitherId)).meta.get("state"),
+      (await (await storage.groups.open(neitherId)).group()).state,
     ).toBeUndefined();
     expect(
       client.groups.loaded.some((g) => bytesToHex(g.id) === neitherId),
@@ -269,14 +265,13 @@ describe("stored groups outside the account identity proof profile (D-11, D-12)"
   it("does not disband an unsupported group with a persisted pending disband request during load", async () => {
     const neitherDb = await storage.groups.open(neitherId);
     await neitherDb.transaction(async (tx) =>
-      tx.meta.set(
-        DISBAND_REQUEST_KEY,
-        encodeDisbandRequest({
+      tx.updateGroup({
+        disbandRequest: {
           status: "pending",
           requestedAtMs: Date.now(),
           lastPreparedEpoch: null,
-        }),
-      ),
+        },
+      }),
     );
 
     await client.groups.loadAll();

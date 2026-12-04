@@ -3,7 +3,6 @@ import { giftWrap } from "applesauce-common/operations/gift-wrap";
 import type { NostrEvent } from "applesauce-core/helpers/event";
 import { describe, expect, it, vi } from "vitest";
 import { MockNetwork } from "../../__tests__/helpers/mock-network.js";
-import { decodeRecord } from "../storage/record-codec.js";
 import { memoryDatabase } from "../../__tests__/helpers/database.js";
 import type {
   AccountTransaction,
@@ -13,6 +12,7 @@ import type {
 } from "../storage/database/types.js";
 import {
   InviteManager,
+  type ReceivedGiftWrap,
   type ReceivedInviteRecord,
   type UnreadInvite,
 } from "../invite-manager.js";
@@ -23,15 +23,26 @@ const wire = <T>(value: T): T => JSON.parse(JSON.stringify(value)) as T;
 const RECEIVED = "invite/received/";
 const UNREAD = "invite/unread/";
 
-/** Decodes a received-invite record written under `invite/received/`. */
-const receivedRecord = (key: string, value: Uint8Array) =>
-  key.startsWith(RECEIVED)
-    ? decodeRecord<ReceivedInviteRecord>(value)
-    : undefined;
+type InviteValue = ReceivedInviteRecord | UnreadInvite;
+
+/** The received-invite record written under `invite/received/`. */
+const receivedRecord = (key: string, value: InviteValue) =>
+  key.startsWith(RECEIVED) ? (value as ReceivedInviteRecord) : undefined;
+
+/** The typed record an invite row holds (the inverse of `row`). */
+const recordOf = (row: InviteRow): InviteValue =>
+  row.state === "received"
+    ? {
+        giftwrap: row.giftwrap as ReceivedGiftWrap,
+        ...(row.rumor !== undefined ? { rumor: row.rumor } : {}),
+        ...(row.attempted !== undefined ? { attempted: row.attempted } : {}),
+        ...(row.invalid !== undefined ? { invalid: row.invalid } : {}),
+      }
+    : row.rumor!;
 
 /**
  * A key-addressed view of the account `invites` table: every single-row
- * invite transaction is routed through `set(key, value)` / `delete(key)`
+ * invite transaction is routed through `set(key, record)` / `delete(key)`
  * (`invite/received/<id>`, `invite/unread/<id>`), so tests can fault one
  * write the way the invite manager issues it. Deleting a received record
  * leaves a seen tombstone, as the invite manager does.
@@ -39,25 +50,35 @@ const receivedRecord = (key: string, value: Uint8Array) =>
 function inviteStore() {
   const base = memoryDatabase();
   const inner = base.account;
-  const row = (state: "received" | "unread", id: string, value: Uint8Array) => {
+  const row = (
+    state: "received" | "unread",
+    id: string,
+    value: InviteValue,
+  ): InviteRow => {
     if (state === "received") {
-      const record = decodeRecord<ReceivedInviteRecord>(value);
+      const record = value as ReceivedInviteRecord;
       return {
         id,
         state,
-        rumorId: record.rumor?.id,
         receivedAt: record.giftwrap.created_at,
-        value,
-      } satisfies InviteRow;
+        giftwrap: record.giftwrap,
+        ...(record.rumor !== undefined
+          ? { rumorId: record.rumor.id, rumor: record.rumor }
+          : {}),
+        ...(record.attempted !== undefined
+          ? { attempted: record.attempted }
+          : {}),
+        ...(record.invalid !== undefined ? { invalid: record.invalid } : {}),
+      };
     }
-    const rumor = decodeRecord<UnreadInvite>(value);
+    const rumor = value as UnreadInvite;
     return {
       id,
       state,
       rumorId: rumor.id,
       receivedAt: rumor.created_at,
-      value,
-    } satisfies InviteRow;
+      rumor,
+    };
   };
   const parse = (key: string) => {
     const state = key.startsWith(RECEIVED) ? "received" : "unread";
@@ -67,7 +88,7 @@ function inviteStore() {
     } as const;
   };
   const store = {
-    async set(key: string, value: Uint8Array): Promise<void> {
+    async set(key: string, value: InviteValue): Promise<void> {
       const { state, id } = parse(key);
       await inner.transaction((tx) => tx.invites.put(row(state, id, value)));
     },
@@ -81,7 +102,6 @@ function inviteStore() {
           id,
           state: "seen",
           receivedAt: existing.receivedAt,
-          value: new Uint8Array(),
         });
       });
     },
@@ -89,7 +109,6 @@ function inviteStore() {
   const ROLLBACK = new Error("rollback");
   const account: MarmotAccountDatabase = {
     ...inner,
-    meta: inner.meta,
     keyPackages: inner.keyPackages,
     invites: inner.invites,
     groups: inner.groups,
@@ -139,7 +158,7 @@ function inviteStore() {
       if (write?.state === "received" || write?.state === "unread")
         await store.set(
           (write.state === "received" ? RECEIVED : UNREAD) + write.id,
-          write.value,
+          recordOf(write),
         );
       else if (write?.state === "seen") await store.delete(RECEIVED + write.id);
       else await store.delete(UNREAD + deletes[0]);
@@ -154,7 +173,7 @@ async function fixture() {
   const network = new MockNetwork();
   const aliceAccount = PrivateKeyAccount.generateNew();
   const bobAccount = PrivateKeyAccount.generateNew();
-  // Byte storage also prevents Applesauce's same-object caches hiding prompts.
+  // Cloned storage rows also prevent Applesauce's same-object caches hiding prompts.
   const { store, database } = inviteStore();
   const alice = new MarmotClient({
     signer: aliceAccount.signer,

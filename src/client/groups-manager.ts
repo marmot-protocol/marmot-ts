@@ -1152,8 +1152,10 @@ export class GroupsManager extends EventEmitter<GroupsManagerEvents> {
       /** Whether this or an earlier admitted batch was not fully ingested. */
       failed: boolean;
     };
+    // Batches admitted before a disconnect still drain; only a retired
+    // session fences them.
     const drain = async (events: NostrEvent[]): Promise<DrainOutcome> => {
-      if (cancelled || !ownsSession()) return { trusted: [], failed: true };
+      if (!ownsSession()) return { trusted: [], failed: true };
       // `seen` is shared by every connection to this group, so a backfill can
       // re-fetch events an earlier batch already ingested. They count towards
       // the backfill cursor unless an admitted batch has failed. A same-id
@@ -1200,7 +1202,7 @@ export class GroupsManager extends EventEmitter<GroupsManagerEvents> {
       // Result delivery uses the facade event only; consuming yields as well
       // would duplicate live results and still miss timer-driven results.
       for await (const result of group.ingest(trusted)) void result;
-      if (cancelled || !ownsSession()) return { trusted: [], failed: true };
+      if (!ownsSession()) return { trusted: [], failed: true };
       return outcome;
     };
     /**

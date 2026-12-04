@@ -46,6 +46,10 @@
 
 ### Fixed
 
+- Destroying or leaving a group twice no longer fails with `Database is closed`; repeat calls share the first cleanup.
+
+- Events already queued for a group are still ingested after its `connect()` handle is unsubscribed, instead of being dropped.
+
 - Group clients can issue concurrent invites and self-updates. Each local commit waits for the preceding publication before preparing against the next epoch.
 
 - Two `marmots message send` calls with the same text in the same second now produce distinct chat messages.

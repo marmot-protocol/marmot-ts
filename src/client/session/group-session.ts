@@ -1260,7 +1260,21 @@ export class GroupSession {
     }
   }
 
-  async destroyLocalState(): Promise<void> {
+  /**
+   * Deletes this group's local state. Repeat calls share one cleanup; a
+   * failed cleanup can be retried.
+   */
+  destroyLocalState(): Promise<void> {
+    this.#destroyingLocal ??= this.#destroyLocalState().catch((error) => {
+      this.#destroyingLocal = undefined;
+      throw error;
+    });
+    return this.#destroyingLocal;
+  }
+
+  #destroyingLocal?: Promise<void>;
+
+  async #destroyLocalState(): Promise<void> {
     this.beginDestroy();
     // Hydration may already be reading the plaintext ledger. Let reads finish
     // before purge, and settle writes admitted before the destruction fence.

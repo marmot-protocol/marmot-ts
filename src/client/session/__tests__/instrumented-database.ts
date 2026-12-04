@@ -1,79 +1,121 @@
 import { memoryGroupDatabase } from "../../../__tests__/helpers/database.js";
 import type {
-  GroupMetaKey,
+  GroupRecord,
+  GroupRecordUpdate,
   GroupTransaction,
   MarmotGroupDatabase,
 } from "../../storage/database/types.js";
 
 /**
  * One write a group transaction performs. Keys are table-qualified:
- * `meta:<key>`, `tree:<tag>`, `wrapper:<id>` (or `wrapper:<<floor>` for a
- * compaction), `message:<id>`, `delivery:<id>`.
+ * `group:<field>` (one op per group-record field an update sets or deletes),
+ * `publication`, `historyNode:<tag>`, `historyState:<tag>`,
+ * `disbandCandidate:<digest>` (or `disbandCandidate:*` for a clear),
+ * `wrapper:<id>` (or `wrapper:<<floor>` for a compaction), `effect:<digest>`,
+ * `backfill:<relay>`, `message:<id>`, `delivery:<id>`.
  */
 export type WriteOp = {
   type: "set" | "delete";
   key: string;
-  value?: Uint8Array;
+  value?: unknown;
 };
 
 /**
  * An in-memory group database whose reads and writes can be observed, gated
- * or failed, for tests that used to wrap a key-value store.
+ * or failed.
  */
 export function instrumentedDatabase(base = memoryGroupDatabase()) {
   /** Called before each write is applied inside a transaction. */
   let onWrite: ((op: WriteOp) => Promise<void> | void) | undefined;
-  /** Called after each meta read (inside or outside a transaction). */
+  /** Called after each group-record read (inside or outside a transaction). */
   let onRead: ((key: string) => Promise<void> | void) | undefined;
   /** Called after a transaction commits; throwing simulates a lost ack. */
   let onCommit: ((ops: readonly WriteOp[]) => Promise<void> | void) | undefined;
   /** Every write applied by a committed transaction, in order. */
   const writes: WriteOp[] = [];
 
+  let pending: WriteOp[] | undefined;
   const write = async (op: WriteOp, apply: () => Promise<void>) => {
     await onWrite?.(op);
     await apply();
     pending?.push(op);
   };
-  let pending: WriteOp[] | undefined;
+  const writeAll = async (ops: WriteOp[], apply: () => Promise<void>) => {
+    for (const op of ops) await onWrite?.(op);
+    await apply();
+    pending?.push(...ops);
+  };
 
-  const readMeta =
-    (get: (key: GroupMetaKey) => Promise<Uint8Array | undefined>) =>
-    async (key: GroupMetaKey) => {
-      const value = await get(key);
-      await onRead?.(`meta:${key}`);
+  const readGroup =
+    (get: () => Promise<GroupRecord>) => async (): Promise<GroupRecord> => {
+      const value = await get();
+      await onRead?.("group");
       return value;
     };
 
   const wrap = (tx: GroupTransaction): GroupTransaction => ({
     ...tx,
-    meta: {
-      ...tx.meta,
-      get: readMeta(tx.meta.get),
-      set: (key, value) =>
-        write({ type: "set", key: `meta:${key}`, value }, () =>
-          tx.meta.set(key, value),
-        ),
-      delete: (key) =>
-        write({ type: "delete", key: `meta:${key}` }, () =>
-          tx.meta.delete(key),
-        ),
-    },
-    treeNodes: {
-      ...tx.treeNodes,
+    group: readGroup(() => tx.group()),
+    updateGroup: (update: GroupRecordUpdate) =>
+      writeAll(
+        Object.entries(update)
+          .filter(([, value]) => value !== undefined)
+          .map(([field, value]) =>
+            value === null
+              ? { type: "delete", key: `group:${field}` }
+              : { type: "set", key: `group:${field}`, value },
+          ),
+        () => tx.updateGroup(update),
+      ),
+    setPublication: (row) =>
+      write(
+        row === null
+          ? { type: "delete", key: "publication" }
+          : { type: "set", key: "publication", value: row },
+        () => tx.setPublication(row),
+      ),
+    historyNodes: {
+      ...tx.historyNodes,
       put: (row) =>
-        write({ type: "set", key: `tree:${row.tag}`, value: row.value }, () =>
-          tx.treeNodes.put(row),
+        write({ type: "set", key: `historyNode:${row.tag}`, value: row }, () =>
+          tx.historyNodes.put(row),
         ),
       delete: (tag) =>
-        write({ type: "delete", key: `tree:${tag}` }, () =>
-          tx.treeNodes.delete(tag),
+        write({ type: "delete", key: `historyNode:${tag}` }, () =>
+          tx.historyNodes.delete(tag),
+        ),
+    },
+    historyStates: {
+      ...tx.historyStates,
+      put: (row) =>
+        write({ type: "set", key: `historyState:${row.tag}`, value: row }, () =>
+          tx.historyStates.put(row),
+        ),
+      delete: (tag) =>
+        write({ type: "delete", key: `historyState:${tag}` }, () =>
+          tx.historyStates.delete(tag),
+        ),
+    },
+    disbandCandidates: {
+      ...tx.disbandCandidates,
+      put: (row) =>
+        write(
+          {
+            type: "set",
+            key: `disbandCandidate:${row.commitDigest}`,
+            value: row,
+          },
+          () => tx.disbandCandidates.put(row),
+        ),
+      clear: () =>
+        write({ type: "delete", key: "disbandCandidate:*" }, () =>
+          tx.disbandCandidates.clear(),
         ),
     },
     wrappers: {
       ...tx.wrappers,
       put: (row) =>
-        write({ type: "set", key: `wrapper:${row.id}`, value: row.value }, () =>
+        write({ type: "set", key: `wrapper:${row.id}`, value: row }, () =>
           tx.wrappers.put(row),
         ),
       deleteBelow: (floor, except) =>
@@ -81,10 +123,32 @@ export function instrumentedDatabase(base = memoryGroupDatabase()) {
           tx.wrappers.deleteBelow(floor, except),
         ),
     },
+    effects: {
+      ...tx.effects,
+      put: (row) =>
+        write({ type: "set", key: `effect:${row.digest}`, value: row }, () =>
+          tx.effects.put(row),
+        ),
+      delete: (digest) =>
+        write({ type: "delete", key: `effect:${digest}` }, () =>
+          tx.effects.delete(digest),
+        ),
+    },
+    backfill: {
+      ...tx.backfill,
+      put: (row) =>
+        write({ type: "set", key: `backfill:${row.relay}`, value: row }, () =>
+          tx.backfill.put(row),
+        ),
+      delete: (relay) =>
+        write({ type: "delete", key: `backfill:${relay}` }, () =>
+          tx.backfill.delete(relay),
+        ),
+    },
     messages: {
       ...tx.messages,
       put: (row) =>
-        write({ type: "set", key: `message:${row.id}`, value: row.value }, () =>
+        write({ type: "set", key: `message:${row.id}`, value: row }, () =>
           tx.messages.put(row),
         ),
       delete: (id) =>
@@ -95,9 +159,8 @@ export function instrumentedDatabase(base = memoryGroupDatabase()) {
     deliveries: {
       ...tx.deliveries,
       put: (row) =>
-        write(
-          { type: "set", key: `delivery:${row.id}`, value: row.value },
-          () => tx.deliveries.put(row),
+        write({ type: "set", key: `delivery:${row.id}`, value: row }, () =>
+          tx.deliveries.put(row),
         ),
       delete: (id) =>
         write({ type: "delete", key: `delivery:${id}` }, () =>
@@ -107,9 +170,14 @@ export function instrumentedDatabase(base = memoryGroupDatabase()) {
   });
 
   const db: MarmotGroupDatabase = {
-    meta: { get: readMeta((key) => base.meta.get(key)) },
-    treeNodes: base.treeNodes,
+    group: readGroup(() => base.group()),
+    publication: () => base.publication(),
+    historyNodes: base.historyNodes,
+    historyStates: base.historyStates,
+    disbandCandidates: base.disbandCandidates,
     wrappers: base.wrappers,
+    effects: base.effects,
+    backfill: base.backfill,
     messages: base.messages,
     deliveries: base.deliveries,
     transaction: async (fn) => {
@@ -141,15 +209,18 @@ export function instrumentedDatabase(base = memoryGroupDatabase()) {
     onCommit(handler: typeof onCommit) {
       onCommit = handler;
     },
-    /** Observes or gates each meta read after it resolves. */
+    /** Observes or gates each group-record read after it resolves. */
     onRead(handler: typeof onRead) {
       onRead = handler;
     },
-    /** Seeds a meta record outside the instrumentation. */
-    async seed(key: GroupMetaKey, value: Uint8Array) {
-      await base.transaction((tx) => tx.meta.set(key, value));
+    /** Seeds group-record fields outside the instrumentation. */
+    async seed(update: GroupRecordUpdate) {
+      await base.transaction((tx) => tx.updateGroup(update));
     },
-    /** Every stored record, as table-qualified keys. */
+    /**
+     * Every stored record, as table-qualified keys; group-record fields are
+     * listed as `group:<field>`.
+     */
     keys(): string[] {
       const tables = (
         base as unknown as {
@@ -157,15 +228,24 @@ export function instrumentedDatabase(base = memoryGroupDatabase()) {
         }
       ).store.committed;
       const prefix: Record<string, string> = {
-        meta: "meta",
-        treeNodes: "tree",
+        publication: "publication",
+        historyNodes: "historyNode",
+        historyStates: "historyState",
+        disbandCandidates: "disbandCandidate",
         wrappers: "wrapper",
+        effects: "effect",
+        backfill: "backfill",
         messages: "message",
         deliveries: "delivery",
       };
       return Object.entries(tables)
         .flatMap(([table, rows]) =>
-          [...rows.keys()].map((key) => `${prefix[table]}:${key}`),
+          table === "group"
+            ? Object.keys(
+                (rows.get("group") as Record<string, unknown> | undefined) ??
+                  {},
+              ).map((field) => `group:${field}`)
+            : [...rows.keys()].map((key) => `${prefix[table]}:${key}`),
         )
         .sort();
     },

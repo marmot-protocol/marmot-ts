@@ -23,10 +23,13 @@ import { GroupSession } from "../group-session.js";
 import type { UnreadableIngestResult } from "../group-session.js";
 import type { IngestResult as EngineIngestResult } from "../../../engine/types.js";
 import { MarmotRumorStore } from "../../storage/rumor-store.js";
-import { encodeDisbandTombstone } from "../../../engine/disband-tombstone.js";
-import { encodeDisbandRequest } from "../../../engine/disband-request.js";
 import { testAccount } from "../../../__tests__/helpers/test-accounts.js";
-import { decodeDeliveryEvidence } from "../../storage/delivered-payload-store.js";
+import { fromDeliveryRow } from "../../storage/delivered-payload-store.js";
+import type {
+  DeliveryRow,
+  DisbandRequestRecord,
+  DisbandTombstoneRecord,
+} from "../../storage/database/types.js";
 import { GROUP_BLOSSOM_IMAGE_COMPONENT_ID } from "../../../core/components/ids.js";
 import { NostrGroupPeeler } from "../../group/nostr-peeler.js";
 import { serializeClientState } from "../../../core/client-state.js";
@@ -230,56 +233,56 @@ describe("durable delivered evidence validation", () => {
     });
     const rows = await database.deliveries.withEvidence();
     expect(rows).toHaveLength(1);
-    const bytes = rows[0].evidence!;
-    const entry = decodeDeliveryEvidence(bytes, session.historyTree);
-    expect(rows[0]).toMatchObject({
+    const row = rows[0];
+    expect(row.evidence).toBeDefined();
+    const entry = fromDeliveryRow(row, session.historyTree);
+    expect(row).toMatchObject({
       id: `${entry.stateTag}:${entry.transportId}`,
       rumorId: entry.rumorId,
       epoch: entry.epoch,
     });
     expect(entry.commitDigest).toBeUndefined();
-    const mutate = (change: (entry: any) => void) => {
-      const value = JSON.parse(new TextDecoder().decode(bytes));
+    expect(row.evidence!.commitDigest).toBeUndefined();
+    const mutate = (change: (row: DeliveryRow) => void) => {
+      const value = structuredClone(row);
       change(value);
-      return new TextEncoder().encode(JSON.stringify(value));
+      return value;
     };
     for (const change of [
-      (entry: any) => {
-        entry.commitDigest = "ff".repeat(32);
+      (row: DeliveryRow) => {
+        row.evidence!.commitDigest = "ff".repeat(32);
       },
-      (entry: any) => {
-        entry.transportId = "ff".repeat(32);
+      (row: DeliveryRow) => {
+        row.transportId = "ff".repeat(32);
       },
-      (entry: any) => {
-        entry.epoch++;
+      (row: DeliveryRow) => {
+        row.epoch++;
       },
-      (entry: any) => {
-        entry.stateTag = "ff".repeat(32);
+      (row: DeliveryRow) => {
+        row.stateTag = "ff".repeat(32);
       },
-      (entry: any) => {
-        entry.rumorId = "ff".repeat(32);
+      (row: DeliveryRow) => {
+        row.rumorId = "ff".repeat(32);
       },
-      (entry: any) => {
-        entry.message += "00";
+      (row: DeliveryRow) => {
+        const message = row.evidence!.message;
+        const extended = new Uint8Array(message.length + 1);
+        extended.set(message);
+        row.evidence!.message = extended;
       },
-      (entry: any) => {
+      (row: DeliveryRow) => {
         const rumor = JSON.parse(
-          new TextDecoder().decode(
-            new Uint8Array(
-              entry.payload
-                .match(/../g)
-                .map((byte: string) => parseInt(byte, 16)),
-            ),
-          ),
+          new TextDecoder().decode(row.evidence!.payload),
         );
         rumor.sig = "forged";
-        entry.payload = bytesToHex(
-          new TextEncoder().encode(JSON.stringify(rumor)),
-        );
+        row.evidence!.payload = new TextEncoder().encode(JSON.stringify(rumor));
+      },
+      (row: DeliveryRow) => {
+        row.evidence = undefined;
       },
     ])
       expect(() =>
-        decodeDeliveryEvidence(mutate(change), session.historyTree),
+        fromDeliveryRow(mutate(change), session.historyTree),
       ).toThrow();
     session.dispose();
   });
@@ -408,13 +411,18 @@ describe("GroupSession send intent effects", () => {
     const other = memoryGroupDatabase();
     const session = makeSession(state, impl, { database: store.db });
     await session.hydrateLifecycleEvidence();
+    const otherRequest: DisbandRequestRecord = {
+      status: "pending",
+      requestedAtMs: 1,
+      lastPreparedEpoch: null,
+    };
     await other.transaction((tx) =>
-      tx.meta.set("disband/request", new Uint8Array([1])),
+      tx.updateGroup({ disbandRequest: otherRequest }),
     );
     const entered = deferred();
     const release = deferred();
     store.onWrite(async (op) => {
-      if (op.key === "meta:disband/request") {
+      if (op.key === "group:disbandRequest") {
         entered.resolve();
         await release.promise;
       }
@@ -431,9 +439,7 @@ describe("GroupSession send intent effects", () => {
     release.resolve();
     await Promise.all([destruction, rejected]);
     expect(store.keys()).toEqual([]);
-    expect(await other.meta.get("disband/request")).toEqual(
-      new Uint8Array([1]),
-    );
+    expect((await other.group()).disbandRequest).toEqual(otherRequest);
     for (const call of [
       () => session.requestDisband(),
       () => session.disbandRequest(),
@@ -445,7 +451,7 @@ describe("GroupSession send intent effects", () => {
     await session.hydrateLifecycleEvidence();
     expect(await session.markDisbandNotificationDelivered()).toBeUndefined();
     expect(store.keys()).toEqual([]);
-    expect(await other.meta.get("disband/request")).toBeDefined();
+    expect((await other.group()).disbandRequest).toEqual(otherRequest);
   });
 
   it.each(["selection", "notification"] as const)(
@@ -502,21 +508,20 @@ describe("GroupSession send intent effects", () => {
     const impl = await getImpl();
     const state = await createAdminState(impl);
     const store = instrumentedDatabase();
-    const key = "meta:disband/terminal";
-    await store.seed(
-      "disband/terminal",
-      encodeDisbandTombstone({
-        groupId: state.groupContext.groupId,
+    await store.seed({
+      disbandTombstone: {
         selectedEpoch: Number(state.groupContext.epoch),
-        commitDigest: new Uint8Array(32).fill(9),
+        commitDigest: "09".repeat(32),
         actorPubkey: ADMIN,
         notificationState: "pending",
-      }),
-    );
+      },
+    });
     const entered = deferred();
     const release = deferred();
+    // Every lifecycle hydration reads the one group record, terminal
+    // hydration included: hold them all open until destruction starts.
     store.onRead(async (itemKey) => {
-      if (itemKey === key) {
+      if (itemKey === "group") {
         entered.resolve();
         await release.promise;
       }
@@ -535,16 +540,21 @@ describe("GroupSession send intent effects", () => {
     const state = await createAdminState(impl);
     const operations: string[] = [];
     const store = instrumentedDatabase();
-    await store.seed("state", new Uint8Array([1]));
-    await store.seed(
-      "disband/request",
-      encodeDisbandRequest({
+    await store.seed({
+      state: serializeClientState(state),
+      disbandRequest: {
         status: "pending",
         requestedAtMs: 1,
         lastPreparedEpoch: null,
-      }),
-    );
-    await store.seed("effects", new Uint8Array([1]));
+      },
+    });
+    const effect = {
+      digest: "05".repeat(32),
+      state: "pending" as const,
+      direction: "withdrawal" as const,
+      notifications: [],
+    };
+    await store.base.transaction((tx) => tx.effects.put(effect));
     store.onWrite((op) => {
       operations.push(`${op.type}:${op.key}`);
     });
@@ -558,10 +568,14 @@ describe("GroupSession send intent effects", () => {
       terminalOutcome: "disbanded",
     });
 
-    expect(operations[0]).toBe("set:meta:disband/intent");
-    expect(await store.db.meta.get("disband/request")).toBeUndefined();
-    expect(await store.db.meta.get("effects")).toEqual(new Uint8Array([1]));
-    expect(operations.indexOf("delete:meta:state")).toBeGreaterThan(0);
+    expect(operations[0]).toBe("set:group:disbandTombstone");
+    const record = await store.db.group();
+    expect(record.disbandTombstone).toBeDefined();
+    expect(record.registryState).toBeDefined();
+    expect(record.disbandRequest).toBeUndefined();
+    expect(record.state).toBeUndefined();
+    expect(await store.db.effects.get(effect.digest)).toEqual(effect);
+    expect(operations.indexOf("delete:group:state")).toBeGreaterThan(0);
   });
 
   it("hydrates terminal authority over stale live state and rejects corrupt evidence", async () => {
@@ -581,10 +595,9 @@ describe("GroupSession send intent effects", () => {
     expect((await restarted.disbandTombstone())?.actorPubkey).toBe(ADMIN);
 
     await database.transaction((tx) =>
-      tx.meta.set(
-        "disband/terminal",
-        new TextEncoder().encode('{"version":99}'),
-      ),
+      tx.updateGroup({
+        disbandTombstone: { version: 99 } as unknown as DisbandTombstoneRecord,
+      }),
     );
     const corrupt = makeSession(state, impl, { database });
     await expect(corrupt.disbandTombstone()).rejects.toThrow(
@@ -601,7 +614,9 @@ describe("GroupSession send intent effects", () => {
 
     const effects = await session.requestDisband();
     expect(effects.publish).toHaveLength(1);
-    expect(await database.meta.get("disband/request")).toBeDefined();
+    expect((await database.group()).disbandRequest).toMatchObject({
+      status: "pending",
+    });
     await expect(
       session.send({
         kind: "applicationMessage",
@@ -898,13 +913,13 @@ describe("GroupSession save lifecycle", () => {
       database: store.db,
       onStateSaved,
     });
-    const key = "meta:state";
+    const key = "group:state";
 
     // The fork-history tree is always persisted now: a fresh session's seeded
     // root is unflushed, so the first save commits it with the canonical state.
     expect(session.historyTree.isDirty).toBe(true);
     await session.save();
-    expect(await store.db.meta.get("state")).toBeDefined();
+    expect((await store.db.group()).state).toBeDefined();
     expect(onStateSaved).toHaveBeenCalledOnce();
 
     // Clean session: a plain save does not rewrite the canonical state (only

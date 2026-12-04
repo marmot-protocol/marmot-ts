@@ -2,7 +2,7 @@ import { bytesToHex } from "@noble/hashes/utils.js";
 import { getEventHash } from "applesauce-core/helpers/event";
 import type { NostrEvent } from "applesauce-core/helpers/event";
 import { serializeApplicationRumor } from "../../../core/group-message.js";
-import { decodeDeliveryEvidence } from "../../storage/delivered-payload-store.js";
+import { fromDeliveryRow } from "../../storage/delivered-payload-store.js";
 import {
   appDataUpdateProposalType,
   defaultCryptoProvider,
@@ -167,44 +167,66 @@ async function handOffAdmin(f: Awaited<ReturnType<typeof fixture>>) {
   return { context, peerState };
 }
 
-/** One write a group transaction performed: meta keys by name, rows by table. */
-type WriteOp = { type: "set" | "delete"; key: string; value?: Uint8Array };
+/**
+ * One write a group transaction performed: `group:<field>` per group-record
+ * field an update sets (or `null`-deletes), rows as `<table>:<key>`.
+ */
+type WriteOp = { type: "set" | "delete"; key: string; value?: unknown };
 
 /** Wraps a transaction so every write it performs is also recorded. */
 function recording(tx: GroupTransaction, ops: WriteOp[]): GroupTransaction {
+  const record = (type: WriteOp["type"], key: string, value?: unknown) =>
+    ops.push({ type, key, value });
   return {
     ...tx,
-    meta: {
-      ...tx.meta,
-      set: async (key, value) => {
-        ops.push({ type: "set", key, value });
-        return tx.meta.set(key, value);
-      },
-      delete: async (key) => {
-        ops.push({ type: "delete", key });
-        return tx.meta.delete(key);
-      },
+    updateGroup: async (update) => {
+      for (const [field, value] of Object.entries(update))
+        if (value === null) record("delete", `group:${field}`);
+        else if (value !== undefined) record("set", `group:${field}`, value);
+      return tx.updateGroup(update);
     },
-    treeNodes: {
-      ...tx.treeNodes,
+    historyNodes: {
+      ...tx.historyNodes,
       put: async (row) => {
-        ops.push({ type: "set", key: `tree:${row.tag}`, value: row.value });
-        return tx.treeNodes.put(row);
+        record("set", `historyNode:${row.tag}`, row);
+        return tx.historyNodes.put(row);
       },
       delete: async (tag) => {
-        ops.push({ type: "delete", key: `tree:${tag}` });
-        return tx.treeNodes.delete(tag);
+        record("delete", `historyNode:${tag}`);
+        return tx.historyNodes.delete(tag);
+      },
+    },
+    historyStates: {
+      ...tx.historyStates,
+      put: async (row) => {
+        record("set", `historyState:${row.tag}`, row);
+        return tx.historyStates.put(row);
+      },
+      delete: async (tag) => {
+        record("delete", `historyState:${tag}`);
+        return tx.historyStates.delete(tag);
       },
     },
     wrappers: {
       ...tx.wrappers,
       put: async (row) => {
-        ops.push({ type: "set", key: `wrapper:${row.id}`, value: row.value });
+        record("set", `wrapper:${row.id}`, row);
         return tx.wrappers.put(row);
       },
       deleteBelow: async (floor, except) => {
-        ops.push({ type: "delete", key: `wrapper:<${floor}` });
+        record("delete", `wrapper:<${floor}`);
         return tx.wrappers.deleteBelow(floor, except);
+      },
+    },
+    deliveries: {
+      ...tx.deliveries,
+      put: async (row) => {
+        record("set", `delivery:${row.id}`, row);
+        return tx.deliveries.put(row);
+      },
+      delete: async (id) => {
+        record("delete", `delivery:${id}`);
+        return tx.deliveries.delete(id);
       },
     },
   };
@@ -250,29 +272,22 @@ function interceptWrites(
   };
 }
 
-/** A tree checkpoint (`tree` meta, version 2) and how much garbage it names. */
-function checkpointGarbage(op: WriteOp): number | undefined {
-  if (op.type !== "set" || op.key !== "tree" || op.value![0] !== 2)
-    return undefined;
-  return JSON.parse(new TextDecoder().decode(op.value!.slice(1))).garbage
-    .length;
-}
-
 /**
  * Classifies one atomic write of a session save/retention pass:
  * - `commit`: tree nodes + canonical state + delivered evidence (one batch);
- * - `checkpoint`: the retention authority naming garbage to remove;
- * - `cleanup`: garbage deletion + the clean checkpoint (one batch).
+ * - `prune`: the settled retention plan — retained snapshots rewritten,
+ *   excluded history nodes deleted and the root moved (one batch).
  * Other writes (e.g. a bare tree flush) are not classified.
  */
 function classifyWrite(
   ops: readonly WriteOp[],
-): "commit" | "checkpoint" | "cleanup" | undefined {
-  if (ops.some((op) => op.type === "set" && op.key === "state"))
+): "commit" | "prune" | undefined {
+  if (ops.some((op) => op.type === "set" && op.key === "group:state"))
     return "commit";
-  if (ops.some((op) => op.type === "delete" && op.key.startsWith("tree:")))
-    return "cleanup";
-  if (ops.some((op) => (checkpointGarbage(op) ?? 0) > 0)) return "checkpoint";
+  if (
+    ops.some((op) => op.type === "delete" && op.key.startsWith("historyNode:"))
+  )
+    return "prune";
   return undefined;
 }
 
@@ -289,7 +304,7 @@ describe("settled session retention", () => {
     let failed = false;
     const failure = {
       mockRestore: interceptWrites(f.db, async (ops, write) => {
-        if (!failed && ops.some((op) => op.key === "state")) {
+        if (!failed && ops.some((op) => op.key === "group:state")) {
           failed = true;
           throw new Error("send persistence failed");
         }
@@ -664,8 +679,7 @@ describe("settled session retention", () => {
     const evidence = await f.db.deliveries.withEvidence();
     expect(evidence).toHaveLength(1);
     expect(
-      decodeDeliveryEvidence(evidence[0]!.evidence!, f.session.historyTree)
-        .payload,
+      fromDeliveryRow(evidence[0]!, f.session.historyTree).payload,
     ).toEqual(rumorPayload);
     expect((await f.db.messages.query({})).map((row) => row.id)).toEqual([
       rumor.id,
@@ -686,7 +700,7 @@ describe("settled session retention", () => {
     f.session.dispose();
     const restarted = new GroupSession({
       ...f.options,
-      state: deserializeClientState((await f.db.meta.get("state"))!),
+      state: deserializeClientState((await f.db.group()).state!),
       historyTree: (await GroupHistoryTree.load(groupTreeStore(f.db), id))!,
     });
     await restarted.save(true);
@@ -787,11 +801,8 @@ describe("settled session retention", () => {
       const restoreWrites =
         mode === "failure"
           ? interceptWrites(f.db, async (ops, write) => {
-              if (
-                ops.some((op) => checkpointGarbage(op) !== undefined) &&
-                failures++ === 0
-              )
-                throw new Error("automatic checkpoint failed");
+              if (classifyWrite(ops) === "prune" && failures++ === 0)
+                throw new Error("automatic retention prune failed");
               return write();
             })
           : () => {};
@@ -1104,7 +1115,7 @@ describe("settled session retention", () => {
       const restore = async () =>
         new GroupSession({
           ...f.options,
-          state: deserializeClientState((await f.db.meta.get("state"))!),
+          state: deserializeClientState((await f.db.group()).state!),
           historyTree: (await GroupHistoryTree.load(groupTreeStore(f.db), id))!,
         });
       for (let restart = 0; restart < 2; restart++) {
@@ -1114,9 +1125,9 @@ describe("settled session retention", () => {
         const evidence = await f.db.deliveries.withEvidence();
         expect(evidence).toHaveLength(2);
         for (const row of evidence)
-          expect(
-            decodeDeliveryEvidence(row.evidence!, session.historyTree).payload,
-          ).toEqual(payload);
+          expect(fromDeliveryRow(row, session.historyTree).payload).toEqual(
+            payload,
+          );
         session.dispose();
       }
       const session = await restore();
@@ -1165,10 +1176,11 @@ describe("settled session retention", () => {
       f.session.dispose();
     });
 
-  // Tree nodes, canonical state and delivered evidence now commit in one
-  // atomic batch ("commit"), and garbage deletion commits with the clean
-  // checkpoint ("cleanup"); the windows between them no longer exist.
-  for (const boundary of ["commit", "checkpoint", "cleanup"] as const)
+  // Tree nodes, canonical state and delivered evidence commit in one atomic
+  // batch ("commit"); the settled plan (rewritten snapshots, pruned nodes and
+  // the new root) commits in one later batch ("prune"). There is no separate
+  // checkpoint or resumable cleanup phase between them.
+  for (const boundary of ["commit", "prune"] as const)
     for (const forwarding of ["before", "after"] as const)
       it(`recovers through two restarts after ${forwarding} ${boundary}`, async () => {
         const f = await fixture();
@@ -1195,14 +1207,12 @@ describe("settled session retention", () => {
         });
         await expect(f.session.save(true)).rejects.toThrow("crash");
         expect(armed).toBe(false);
-        if (boundary !== "cleanup")
-          expect(writes.includes("cleanup")).toBe(false);
+        if (boundary !== "prune") expect(writes.includes("prune")).toBe(false);
         f.session.dispose();
         for (let restart = 0; restart < 2; restart++) {
           const tree = (await GroupHistoryTree.load(groupTreeStore(f.db), id))!;
-          const state = deserializeClientState((await f.db.meta.get("state"))!);
+          const state = deserializeClientState((await f.db.group()).state!);
           expect(tree.hasNode(bytesToHex(state.confirmationTag))).toBe(true);
-          await tree.resumeRetentionCleanup();
           const restored = new GroupSession({
             ...f.options,
             state,
@@ -1220,8 +1230,12 @@ describe("settled session retention", () => {
     interceptWrites(f.db, async (ops, write) => {
       const kind = classifyWrite(ops);
       if (kind === "commit") {
-        // Canonical state and the tree checkpoint are one atomic write.
-        expect(ops.some((op) => op.key === "tree")).toBe(true);
+        // Canonical state and its history node are one atomic write.
+        const state = ops.find((op) => op.key === "group:state")!;
+        const tag = bytesToHex(
+          deserializeClientState(state.value as Uint8Array).confirmationTag,
+        );
+        expect(ops.map((op) => op.key)).toContain(`historyNode:${tag}`);
       }
       if (kind) writes.push(kind);
       return write();
@@ -1236,15 +1250,13 @@ describe("settled session retention", () => {
         .map((tag) => f.session.historyTree.epochOf(tag))
         .join() === "2,3",
     ).toBe(true);
-    const checkpoint = writes.indexOf("checkpoint");
-    expect(checkpoint).toBeGreaterThan(-1);
-    expect(writes.lastIndexOf("commit", checkpoint)).toBeGreaterThan(-1);
-    expect(writes.indexOf("cleanup", checkpoint)).toBeGreaterThan(checkpoint);
-    expect(writes.slice(0, checkpoint)).not.toContain("cleanup");
+    const prune = writes.indexOf("prune");
+    expect(prune).toBeGreaterThan(-1);
+    expect(writes.lastIndexOf("commit", prune)).toBeGreaterThan(-1);
     for (let restart = 0; restart < 2; restart++) {
       const restored = await GroupHistoryTree.load(groupTreeStore(f.db), id);
       expect(restored?.size).toBe(2);
-      const state = deserializeClientState((await f.db.meta.get("state"))!);
+      const state = deserializeClientState((await f.db.group()).state!);
       expect(restored?.hasNode(bytesToHex(state.confirmationTag))).toBe(true);
     }
     f.session.dispose();

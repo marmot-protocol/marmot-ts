@@ -20,6 +20,8 @@ import { getEventHash } from "applesauce-core/helpers/event";
 import { serializeApplicationRumor } from "../../../core/group-message.js";
 import { MarmotRumorStore } from "../../storage/rumor-store.js";
 
+const ADMIN_PUBKEY = testAccount(6).pubkey;
+
 async function fixture() {
   const account = testAccount(6);
   const ciphersuite = await getCiphersuiteImpl(
@@ -64,7 +66,7 @@ async function fixture() {
 }
 
 describe("terminal persistence interruption", () => {
-  // The intent, tombstone and registry shell commit in one atomic batch;
+  // The tombstone and registry shell commit in one group-record update;
   // cleanup (dropping live state) is a separate, repeatable batch.
   for (const boundary of ["projection", "cleanup"] as const)
     for (const forwarding of ["before", "after"] as const)
@@ -75,8 +77,8 @@ describe("terminal persistence interruption", () => {
         const writes: string[] = [];
         const isBoundary = (op: WriteOp) =>
           boundary === "projection"
-            ? op.key === "meta:disband/intent"
-            : op.type === "delete" && op.key === "meta:state";
+            ? op.key === "group:disbandTombstone"
+            : op.type === "delete" && op.key === "group:state";
         const crashing = new MarmotGroup(group.state, options);
         store.onWrite((op) => {
           // The live fence precedes even the first adapter call.
@@ -100,7 +102,7 @@ describe("terminal persistence interruption", () => {
         await expect(crashing.selfUpdate()).rejects.toBeInstanceOf(
           GroupTerminalError,
         );
-        expect(writes[0]).toBe("meta:disband/intent");
+        expect(writes[0]).toBe("group:disbandTombstone");
         store.onWrite(undefined);
         store.onCommit(undefined);
         crashing.dispose();
@@ -250,8 +252,9 @@ describe("terminal work ownership", () => {
       }
       expect(await shared.deliveries.withEvidence()).toEqual([]);
       expect(await shared.messages.query({})).toEqual([]);
-      expect(await shared.meta.get("tree")).toBeUndefined();
-      expect(await shared.meta.get("disband/terminal")).toBeDefined();
+      expect((await shared.group()).historyRoot).toBeUndefined();
+      expect(await shared.historyNodes.all()).toEqual([]);
+      expect((await shared.group()).disbandTombstone).toBeDefined();
       group.dispose();
     },
   );
@@ -272,9 +275,10 @@ describe("terminal work ownership", () => {
     const completed = "cd".repeat(32);
     await wrappers.record(completed, "accepted", 0);
     await session.persistSelectedDisband(evidence);
-    expect(await shared.meta.get("disband/intent")).toBeDefined();
-    expect(await shared.meta.get("disband/terminal")).toBeDefined();
-    expect(await shared.meta.get("disband/registry-state")).toBeDefined();
+    const record = await shared.group();
+    expect(record.disbandTombstone).toBeDefined();
+    expect(record.registryState).toBeDefined();
+    expect(record.state).toBeUndefined();
     expect(await shared.wrappers.get(completed)).toBeUndefined();
     const results = [];
     for await (const result of session.ingest([])) results.push(result);
@@ -298,7 +302,7 @@ describe("terminal work ownership", () => {
     }
     let failAck = true;
     store.onWrite((op) => {
-      if (failAck && op.key === "meta:effects") {
+      if (failAck && op.key.startsWith("effect:")) {
         failAck = false;
         throw new Error("ack crash");
       }
@@ -329,25 +333,40 @@ describe("terminal work ownership", () => {
     group.dispose();
   });
 
-  it("purges only the records its checkpoint names", async () => {
+  it("purges every history node and state but no other group records", async () => {
     const { group, store } = await fixture();
     const shared = store.db;
     const tree = group.session.historyTree;
-    expect(await shared.meta.get("tree")).toBeDefined();
+    expect((await shared.group()).historyRoot).toBeDefined();
+    expect(tree.tags().length).toBeGreaterThan(0);
     await shared.transaction(async (tx) => {
-      await tx.treeNodes.put({ tag: "unrelated", value: new Uint8Array([1]) });
-      await tx.meta.set("disband/terminal", new Uint8Array([1]));
-      await tx.meta.set("effects", new Uint8Array([1]));
+      await tx.updateGroup({
+        disbandTombstone: {
+          selectedEpoch: 1,
+          commitDigest: "04".repeat(32),
+          actorPubkey: ADMIN_PUBKEY,
+          notificationState: "pending",
+        },
+      });
+      await tx.effects.put({
+        digest: "05".repeat(32),
+        state: "pending",
+        direction: "withdrawal",
+        notifications: [],
+      });
     });
     const treeStore = groupTreeStore(shared);
     await treeStore.commit(await GroupHistoryTree.stagePurge(treeStore));
-    expect(await shared.meta.get("tree")).toBeUndefined();
-    for (const tag of tree.tags())
-      expect(await shared.treeNodes.get(tag)).toBeUndefined();
-    expect(await shared.treeNodes.get("unrelated")).toBeDefined();
-    expect(await shared.meta.get("disband/terminal")).toBeDefined();
-    expect(await shared.meta.get("effects")).toBeDefined();
-    expect(await shared.meta.get("state")).toBeDefined();
+    const record = await shared.group();
+    expect(record.historyRoot).toBeUndefined();
+    expect(await shared.historyNodes.all()).toEqual([]);
+    for (const tag of tree.tags()) {
+      expect(await shared.historyNodes.get(tag)).toBeUndefined();
+      expect(await shared.historyStates.get(tag)).toBeUndefined();
+    }
+    expect(record.disbandTombstone).toBeDefined();
+    expect(await shared.effects.get("05".repeat(32))).toBeDefined();
+    expect(record.state).toBeDefined();
     group.dispose();
   });
 });

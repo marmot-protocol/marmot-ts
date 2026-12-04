@@ -2,6 +2,7 @@
 import { bytesToHex } from "@noble/hashes/utils.js";
 import { EventTemplate } from "applesauce-core/helpers/event";
 import {
+  type CryptoProvider,
   CustomExtension,
   type GroupContextExtension,
   encode,
@@ -45,6 +46,8 @@ export type CreateKeyPackageEventOptions = {
    * include it, so it is omitted by default; many relays also reject protected events.
    */
   protected?: boolean;
+  /** The crypto provider that computes the KeyPackageRef (`i` tag); defaults to ts-mls's. */
+  cryptoProvider?: CryptoProvider;
 };
 
 /** Require a stable publication slot generated once from 32 random bytes. */
@@ -131,7 +134,10 @@ async function createKeyPackageEventInternal(
   ).find((k) => protocolVersions[k] === keyPackage.version);
   const version = versionName === "mls10" ? "1.0" : String(keyPackage.version);
 
-  const keyPackageRef = await calculateKeyPackageRef(keyPackage);
+  const keyPackageRef = await calculateKeyPackageRef(
+    keyPackage,
+    options.cryptoProvider,
+  );
 
   // Build tags in the canonical MDK publisher order.
   const tags: string[][] = [];

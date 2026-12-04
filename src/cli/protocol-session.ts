@@ -220,7 +220,12 @@ export function protocolMethods(getLive: () => Promise<LiveSession>) {
       if (typeof content !== "string" || !content.length)
         throw new Error("Expected a message");
       const { client, pubkey } = await getLive();
-      const rumor = createChatRumor({ pubkey, content });
+      const rumor = createChatRumor({
+        pubkey,
+        content,
+        // Separate authoring actions can share the same text and Unix second.
+        tags: [["client-message-id", crypto.randomUUID()]],
+      });
       const results = await client.groups.send(
         groupId,
         createApplicationMessageIntent(rumor),

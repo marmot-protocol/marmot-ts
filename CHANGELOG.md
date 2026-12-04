@@ -40,6 +40,8 @@
 
 ### Fixed
 
+- Two `marmots message send` calls with the same text in the same second now produce distinct chat messages.
+
 - Concurrent sends and receives in one group now preserve MLS ratchet updates, so peers can decrypt messages exchanged during a burst.
 
 - `ensurePublished()` retries a failed advertisement with the existing private key package and republishes the signed event when relay destinations change. Concurrent startup calls can share the same published package.

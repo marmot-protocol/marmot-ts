@@ -127,7 +127,7 @@ it.skipIf(!relay)(
               "message",
               "send",
               groupId,
-              "burst " + i,
+              "identical burst text",
             ),
           ),
         );

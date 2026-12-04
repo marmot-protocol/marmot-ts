@@ -59,6 +59,8 @@ export interface WelcomePreview {
   cipherSuite?: number;
   /** Number of recipients the Welcome targets. */
   recipientCount?: number;
+  /** Hex MLS group ID from the decrypted GroupInfo. */
+  groupId?: string;
   /** Group epoch from the previewed GroupInfo. */
   epoch?: bigint;
   /** Decrypted group metadata, or null when unavailable. */
@@ -307,6 +309,7 @@ export class MarmotClient {
     try {
       const groupInfo = await this.readInviteGroupInfo(invite);
       if (groupInfo) {
+        preview.groupId = bytesToHex(groupInfo.groupContext.groupId);
         preview.epoch = groupInfo.groupContext.epoch;
         const view = getMarmotGroupView(groupInfo);
         if (view) {

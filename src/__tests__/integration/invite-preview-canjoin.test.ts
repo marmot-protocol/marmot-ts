@@ -90,6 +90,10 @@ describe("invite preview + canJoin (MarmotClient)", () => {
     expect(preview.recipientCount).toBe(1);
     expect(typeof preview.cipherSuite).toBe("number");
     expect(preview.epoch).toBeTypeOf("bigint");
+    const { group } = await inviteeClient.joinGroupFromWelcome({
+      welcomeRumor: welcome,
+    });
+    expect(preview.groupId).toBe(group.idStr);
     expect(preview.group?.name).toBe("Preview Group");
     expect(preview.group?.adminPubkeys).toContain(
       await adminAccount.signer.getPublicKey(),
@@ -105,6 +109,7 @@ describe("invite preview + canJoin (MarmotClient)", () => {
     expect(preview.relays).toContain("wss://mock-relay.test");
     expect(preview.recipientCount).toBe(1);
     // …but the group block requires decrypting with our held KeyPackage.
+    expect(preview.groupId).toBeUndefined();
     expect(preview.group).toBeNull();
   });
 

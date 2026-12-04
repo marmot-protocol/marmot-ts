@@ -18,6 +18,8 @@
 
 ### Added
 
+- Inspect the MLS group ID before joining with `marmots invite preview` or `MarmotClient.previewWelcome()` when the Welcome can be decrypted.
+
 - Change a group’s relay list with `marmots group set-relays GROUP URL...`. Connected clients using `connectAll()` follow group routing changes and continue receiving messages on the new relays.
 
 - Group admins can grant admin rights to an existing member with `marmots group promote GROUP PUBKEY`.

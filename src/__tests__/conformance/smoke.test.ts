@@ -3,6 +3,9 @@ import { readFileSync } from "node:fs";
 import { hexToBytes } from "@noble/hashes/utils.js";
 import { describe, expect, it } from "vitest";
 import { defaultCryptoProvider, getCiphersuiteImpl } from "ts-mls";
+import { PrivateKeyAccount } from "applesauce-accounts/accounts";
+import type { NostrEvent } from "applesauce-core/helpers/event";
+import { unlockGiftWrap } from "applesauce-common/helpers/gift-wrap";
 
 import { decodeNostrRoutingV1 } from "../../core/components/nostr-routing.js";
 import {
@@ -76,6 +79,36 @@ describe("portable MDK conformance smoke corpus", () => {
         expect(fixture.fixture_name).toMatch(
           /^marmot\.transport\.nostr\.routing\.v1\//,
         );
+      } else if (fixture.vector_type === "wire_format") {
+        const expected = requireRecord(fixture.expected);
+
+        if (typeof expected.valid !== "boolean") {
+          throw new Error("Expected fixture validity");
+        }
+
+        expect(expected.valid).toBe(true);
+
+        const fields = requireRecord(expected.fields);
+
+        const recipientSecretKey = requireText(
+          fixture.recipient_secret_key_hex,
+        );
+
+        if (typeof fields.seal_plaintext_len !== "number") {
+          throw new Error("Expected seal plaintext length");
+        }
+
+        expect(fields.seal_plaintext_len).toBeGreaterThanOrEqual(65536);
+
+        const recipientAccount = PrivateKeyAccount.fromKey(recipientSecretKey);
+
+        const rumor = await unlockGiftWrap(
+          requireRecord(fixture.nostr_event) as NostrEvent,
+          recipientAccount.signer,
+        );
+
+        expect(rumor.kind).toBe(fields.rumor_kind);
+        expect(rumor.id).toBe(fields.rumor_id);
       } else {
         const scenario = requireRecord(fixture.scenario);
         expect(scenario.name).toBe(entry.id);

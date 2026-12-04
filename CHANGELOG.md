@@ -40,6 +40,8 @@
 
 ### Fixed
 
+- Group clients can issue concurrent invites and self-updates. Each local commit waits for the preceding publication before preparing against the next epoch.
+
 - Two `marmots message send` calls with the same text in the same second now produce distinct chat messages.
 
 - Concurrent sends and receives in one group now preserve MLS ratchet updates, so peers can decrypt messages exchanged during a burst.

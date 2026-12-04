@@ -115,8 +115,15 @@ describe("selfUpdate commit persistence (CR-09)", () => {
     expect(sizes).toEqual([beforeSelfUpdate + 1]);
 
     const beforeCommit = group.session.historyTree.size;
-    await group.submitIntent({ kind: "commit", actorPubkey: MEMBER });
-    expect(sizes).toEqual([beforeSelfUpdate + 1, beforeCommit + 1]);
+    await Promise.all([
+      group.submitIntent({ kind: "commit", actorPubkey: MEMBER }),
+      group.submitIntent({ kind: "commit", actorPubkey: MEMBER }),
+    ]);
+    expect(sizes).toEqual([
+      beforeSelfUpdate + 1,
+      beforeCommit + 1,
+      beforeCommit + 2,
+    ]);
   });
   /**
    * A selfUpdate IS a commit: it advances the epoch and produces a new

@@ -492,6 +492,8 @@ export class MarmotGroup extends EventEmitter<MarmotGroupEvents> {
     reject: (error: unknown) => void;
   }> = [];
 
+  #localCommit?: Promise<GroupPublishResult[]>;
+
   /** Same-instance serialization for the marker transaction and public event. */
   #removalRealizationInFlight?: Promise<void>;
   /** Project-owned metadata for safe `removed` dispatch; never reads emitter internals. */
@@ -1650,6 +1652,28 @@ export class MarmotGroup extends EventEmitter<MarmotGroupEvents> {
 
   /** Builds + publishes an intent's effects immediately (no gating). */
   async #sendNow(
+    intent: GroupSessionSendIntent,
+  ): Promise<GroupPublishResult[]> {
+    if (intent.kind !== "commit" && intent.kind !== "selfUpdate")
+      return this.#publishIntent(intent);
+    const session = this.session;
+    if (this.#localCommit) {
+      // The preceding publication may select a new epoch or change convergence.
+      // Re-enter admission before preparing another commit against that state.
+      await this.#localCommit.catch(() => {});
+      this.#assertCurrent(session);
+      return this.submitIntent(intent);
+    }
+    const publication = this.#publishIntent(intent);
+    this.#localCommit = publication;
+    try {
+      return await publication;
+    } finally {
+      this.#localCommit = undefined;
+    }
+  }
+
+  async #publishIntent(
     intent: GroupSessionSendIntent,
   ): Promise<GroupPublishResult[]> {
     const session = this.session;

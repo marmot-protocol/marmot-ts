@@ -7,6 +7,7 @@ import {
   type MarmotGroup,
 } from "@internet-privacy/marmot-ts/client";
 import { bytesToHex } from "@noble/hashes/utils.js";
+import { chatTimeMs } from "./chat-time.js";
 import type { CliNetwork } from "./network.js";
 
 export interface LiveSession {
@@ -220,11 +221,16 @@ export function protocolMethods(getLive: () => Promise<LiveSession>) {
       if (typeof content !== "string" || !content.length)
         throw new Error("Expected a message");
       const { client, pubkey } = await getLive();
+      const now = Date.now();
       const rumor = createChatRumor({
         pubkey,
         content,
-        // Separate authoring actions can share the same text and Unix second.
-        tags: [["client-message-id", crypto.randomUUID()]],
+        // Separate authoring actions can share the same text and millisecond.
+        created_at: Math.floor(now / 1000),
+        tags: [
+          ["ms", String(now % 1000)],
+          ["client-message-id", crypto.randomUUID()],
+        ],
       });
       const results = await client.groups.send(
         groupId,
@@ -249,15 +255,31 @@ export function protocolMethods(getLive: () => Promise<LiveSession>) {
         throw new Error("Expected a limit between 1 and 1000");
       const { client } = await getLive();
       const group = await client.groups.get(groupId);
-      return (await group.database.messages.query({ kinds: [9], limit })).map(
-        (row) => ({
+      const messages = group.database.messages;
+      let rows = await messages.query({ kinds: [9], limit });
+      if (rows.length === limit) {
+        // The storage limit breaks same-second ties by ID. Include the complete boundary second.
+        const second = rows[rows.length - 1].createdAt;
+        const boundary = await messages.query({
+          kinds: [9],
+          since: second,
+          until: second,
+        });
+        rows = rows.filter((row) => row.createdAt > second).concat(boundary);
+      }
+      return rows
+        .sort(
+          (a, b) => chatTimeMs(b) - chatTimeMs(a) || a.id.localeCompare(b.id),
+        )
+        .slice(0, limit)
+        .map((row) => ({
           groupId,
           messageId: row.id,
           author: row.pubkey,
           createdAt: row.createdAt,
+          createdAtMs: chatTimeMs(row),
           content: row.content,
-        }),
-      );
+        }));
     },
   };
 }

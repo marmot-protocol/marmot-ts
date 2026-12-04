@@ -1,3 +1,4 @@
+import { chatTimeMs } from "./chat-time.js";
 import type { Observable } from "rxjs";
 import type { SQLiteMessageFeed } from "@internet-privacy/marmot-ts/databases/sqlite";
 
@@ -20,6 +21,7 @@ export type WatchRecord =
       messageId: string;
       author: string;
       createdAt: number;
+      createdAtMs: number;
       content: string;
     });
 
@@ -131,6 +133,7 @@ export async function watchMessages(
             messageId: m.id,
             author: m.pubkey,
             createdAt: m.createdAt,
+            createdAtMs: chatTimeMs(m),
             content: m.content,
           });
         position = row.position;

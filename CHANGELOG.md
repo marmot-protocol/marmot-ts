@@ -18,6 +18,8 @@
 
 ### Added
 
+- CLI chat rumors carry a sub-second `ms` tag. Message lists sort by millisecond and watch records expose `createdAtMs` for display.
+
 - Inspect the MLS group ID before joining with `marmots invite preview` or `MarmotClient.previewWelcome()` when the Welcome can be decrypted.
 
 - Change a group’s relay list with `marmots group set-relays GROUP URL...`. Connected clients using `connectAll()` follow group routing changes and continue receiving messages on the new relays.

@@ -18,6 +18,8 @@
 
 ### Added
 
+- Manage membership, admin roles, group names and descriptions from the CLI. Members can leave or rotate their MLS leaf, and admins can enable, request and monitor group disbanding.
+
 - `migrateV09Database()` (from `@internet-privacy/marmot-ts/databases/migrate-v0.9`) copies a v0.9 account into any v0.10 database: groups with their MLS state, fork history, disband and removal records, pending commits, replay protection, backfill cursors, delivery evidence and messages, plus key packages and invites. Groups keep working with no re-join, and a report lists anything that could not be carried over. Re-running it skips what was already migrated.
 
 - CLI chat rumors carry a sub-second `ms` tag. Message lists sort by millisecond and watch records expose `createdAtMs` for display.

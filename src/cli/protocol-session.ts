@@ -46,6 +46,66 @@ export function protocolMethods(getLive: () => Promise<LiveSession>) {
     if (!invite) throw new Error("Unread invite not found");
     return invite;
   }
+  async function getGroup({ groupId }: { groupId: string }) {
+    return (await getLive()).client.groups.get(groupId);
+  }
+  async function adminGroup(groupId: string) {
+    const { client, pubkey: actor } = await getLive();
+    const group = await client.groups.get(groupId);
+    const data = group.snapshot.groupData;
+    if (!data?.adminPubkeys.includes(actor))
+      throw new Error(
+        "Only group admins can change group settings or membership",
+      );
+    return {
+      client,
+      group,
+      actor,
+      data,
+      expectedParent: group.session.parentToken,
+    };
+  }
+  type MemberParams = { groupId: string; pubkey: string };
+  async function changeMember(
+    { groupId, pubkey }: MemberParams,
+    action: "promote" | "demote" | "remove",
+  ) {
+    requirePubkey(pubkey);
+    const { client, group, actor, data, expectedParent } =
+      await adminGroup(groupId);
+    if (action === "remove" && actor === pubkey)
+      throw new Error("Use group leave to leave your own group");
+    if (!group.snapshot.members.includes(pubkey))
+      throw new Error("The recipient is not a group member");
+    const wasAdmin = data.adminPubkeys.includes(pubkey);
+    const wantAdmin = action === "promote";
+    const proposals = [];
+    if (action === "remove")
+      proposals.push(Proposals.proposeRemoveUser(pubkey));
+    // The library reconciles the admin policy when it commits a removal.
+    if (action !== "remove" && wasAdmin !== wantAdmin) {
+      const adminPubkeys = wantAdmin
+        ? [...data.adminPubkeys, pubkey]
+        : data.adminPubkeys.filter((key) => key !== pubkey);
+      if (!adminPubkeys.length) throw new Error("Promote another admin first");
+      proposals.push(Proposals.proposeUpdateMetadata({ adminPubkeys }));
+    }
+    if (proposals.length) {
+      const response = await client.groups.commit(groupId, {
+        expectedParent,
+        extraProposals: proposals,
+      });
+      if (
+        !Object.values(response).some((r) => r.ok) ||
+        group.snapshot.groupData?.adminPubkeys.includes(pubkey) !== wantAdmin ||
+        (action === "remove" && group.snapshot.members.includes(pubkey))
+      )
+        throw new Error(
+          "Membership change is pending. Check group info before retrying",
+        );
+    }
+    return groupDto(group);
+  }
   return {
     "key-package.ensure": async () => {
       const { client, network, relays } = await getLive();
@@ -99,37 +159,74 @@ export function protocolMethods(getLive: () => Promise<LiveSession>) {
       }
       return groupDto(group);
     },
-    "group.promote": async ({
+    "group.promote": (params: MemberParams) => changeMember(params, "promote"),
+    "group.demote": (params: MemberParams) => changeMember(params, "demote"),
+    "group.remove": (params: MemberParams) => changeMember(params, "remove"),
+    "group.members": async (params: { groupId: string }) =>
+      (await getGroup(params)).snapshot.members,
+    "group.admins": async (params: { groupId: string }) =>
+      (await getGroup(params)).snapshot.groupData?.adminPubkeys ?? [],
+    "group.relays": async (params: { groupId: string }) =>
+      (await getGroup(params)).relays ?? [],
+    "group.self-update": async (params: { groupId: string }) =>
+      (await getGroup(params)).selfUpdate(),
+    "group.enable-disbanding": async (params: { groupId: string }) => {
+      const result = await (await getGroup(params)).enableDisbanding();
+      if ("error" in result) throw new Error(result.error);
+      return { kind: result.kind };
+    },
+    "group.disband": async ({
       groupId,
-      pubkey,
+      confirm,
     }: {
       groupId: string;
-      pubkey: string;
+      confirm: boolean;
     }) => {
-      requirePubkey(pubkey);
-      const { client, pubkey: actor } = await getLive();
-      const group = await client.groups.get(groupId);
-      const expectedParent = group.session.parentToken;
-      const { groupData, members } = group.snapshot;
-      if (!groupData?.adminPubkeys.includes(actor))
-        throw new Error("Only group admins can promote members");
-      if (!members.includes(pubkey))
-        throw new Error("The recipient is not a group member");
-      if (!groupData.adminPubkeys.includes(pubkey)) {
+      if (!confirm) throw new Error("Pass --confirm to disband permanently");
+      const result = await (await getGroup({ groupId })).disband();
+      if ("error" in result) throw new Error(result.error);
+      if (result.kind === "failed") throw new Error(result.reason);
+      return { kind: result.kind, request: result.request };
+    },
+    "group.disband-status": async (params: { groupId: string }) => {
+      const group = await getGroup(params);
+      return {
+        status: group.status,
+        request: (await group.session.disbandRequest()) ?? null,
+      };
+    },
+    "group.leave": async ({ groupId }: { groupId: string }) => {
+      const { client } = await getLive();
+      return client.groups.leave(groupId);
+    },
+    "group.update": async ({
+      groupId,
+      name,
+      description,
+    }: {
+      groupId: string;
+      name?: string;
+      description?: string;
+    }) => {
+      if (name === undefined && description === undefined)
+        throw new Error("Supply a name or description");
+      if (name !== undefined && !name.trim())
+        throw new Error("Expected a group name");
+      const { client, group, expectedParent } = await adminGroup(groupId);
+      const matches = () =>
+        (name === undefined || group.snapshot.groupData?.name === name) &&
+        (description === undefined ||
+          group.snapshot.groupData?.description === description);
+      if (!matches()) {
         const response = await client.groups.commit(groupId, {
           expectedParent,
           extraProposals: [
-            Proposals.proposeUpdateMetadata({
-              adminPubkeys: [...groupData.adminPubkeys, pubkey],
-            }),
+            Proposals.proposeUpdateMetadata({ name, description }),
           ],
         });
-        if (
-          !Object.values(response).some((r) => r.ok) ||
-          !group.snapshot.groupData?.adminPubkeys.includes(pubkey)
-        )
+        if (!Object.values(response).some((r) => r.ok) || !matches())
           throw new Error(
-            "Admin change is pending. Check group info before retrying",
+            "Metadata change is pending. Check group info before retrying",
           );
       }
       return groupDto(group);

@@ -99,6 +99,22 @@ it.skipIf(!relay)(
       expect(promoted.adminPubkeys).toContain(pubkey);
       const again = await alice.call("group", "promote", groupId, pubkey);
       expect(again.epoch).toBe(promoted.epoch);
+      const demoted = await alice.call("group", "demote", groupId, pubkey);
+      expect(demoted.adminPubkeys).not.toContain(pubkey);
+      expect(demoted.members).toContain(pubkey);
+      const edited = await alice.call(
+        "group",
+        "update",
+        groupId,
+        "--name",
+        "Team",
+        "--description",
+        "Planning",
+      );
+      expect(edited).toMatchObject({ name: "Team", description: "Planning" });
+      expect(
+        await alice.call("group", "update", groupId, "--description", ""),
+      ).toMatchObject({ name: "Team", description: "" });
       let firstId: string | undefined;
       const first = await bob.watch(groupId, async () => {
         const nextRelay = process.env.MARMOTS_TEST_SECOND_RELAY;
@@ -154,6 +170,10 @@ it.skipIf(!relay)(
         content: "while you were away",
         groupId,
       });
+      await alice.call("group", "promote", groupId, pubkey);
+      const removed = await alice.call("group", "remove", groupId, pubkey);
+      expect(removed.members).not.toContain(pubkey);
+      expect(removed.adminPubkeys).not.toContain(pubkey);
     } finally {
       await Promise.all([
         alice.call("daemon", "stop"),

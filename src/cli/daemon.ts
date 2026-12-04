@@ -175,6 +175,32 @@ export async function runDaemon(dir: string) {
                   name: stringParam(p, "name"),
                 });
                 break;
+              case "group.update":
+                if (
+                  p.description !== undefined &&
+                  typeof p.description !== "string"
+                )
+                  throw new RpcError("BAD_REQUEST", "Expected description");
+                result = await session[method]({
+                  groupId: stringParam(p, "groupId"),
+                  name:
+                    p.name === undefined ? undefined : stringParam(p, "name"),
+                  description: p.description,
+                });
+                break;
+              case "group.disband":
+                result = await session[method]({
+                  groupId: stringParam(p, "groupId"),
+                  confirm: p.confirm === true,
+                });
+                break;
+              case "group.disband-status":
+              case "group.enable-disbanding":
+              case "group.self-update":
+              case "group.members":
+              case "group.admins":
+              case "group.relays":
+              case "group.leave":
               case "group.info":
                 result = await session[method]({
                   groupId: stringParam(p, "groupId"),
@@ -186,6 +212,8 @@ export async function runDaemon(dir: string) {
                   relays: relayUrls(p.relays),
                 });
                 break;
+              case "group.demote":
+              case "group.remove":
               case "group.promote":
               case "invite.send":
                 result = await session[method]({

@@ -57,6 +57,10 @@ A fresh cursor starts at the current local position. `ready` means the watch is 
 
 `--profile bob` uses `$MARMOTS_HOME/profiles/bob`. By default, `MARMOTS_HOME` is `$XDG_DATA_HOME/marmots` or `~/.local/share/marmots`. For a disposable participant, `-d DIRECTORY` uses exactly that directory. The profile holds `config.json`, a private `signer.json`, `marmot.sqlite` and the socket, lock, and log under `daemon/`. The database contains MLS keys and decrypted messages.
 
+Use `marmots group members GROUP`, `admins GROUP`, or `relays GROUP` under the same `marmots group` prefix to inspect the current group. Admins can promote or demote a member with `group promote GROUP PUBKEY` and `group demote GROUP PUBKEY`. Use `group remove GROUP PUBKEY` to remove all of a member’s devices and their admin role. Use `group leave GROUP` to publish your own leave proposal and erase the local group after a relay acknowledges it.
+
+Edit a group with `marmots group update GROUP --name NAME --description TEXT`. Either flag can be used alone. Pass `--description ""` to clear the description. Use `group self-update GROUP` to rotate your MLS leaf. For groups supporting disbanding, use `group enable-disbanding GROUP`, then `group disband GROUP --confirm` to request permanent closure. Check progress with `group disband-status GROUP`.
+
 A group admin can run `marmots group set-relays GROUP URL...` to replace the group’s relay list. An active `watch` follows the change.
 
 `config set-relays` persists the relay URLs and restarts the profile daemon. `key-package ensure` advertises the account's relay lists and publishes its key package. Reads such as `invite list` and `message list` return locally available records while background sync continues.

@@ -9,7 +9,10 @@ config get | set-relays URL...
 signer generate | status
 profile set --name NAME | get [PUBKEY]
 key-package ensure | list
-group create NAME | info GROUP | list | promote GROUP PUBKEY | set-relays GROUP URL...
+group create NAME | info GROUP | list | members GROUP | admins GROUP | relays GROUP
+group promote GROUP PUBKEY | demote GROUP PUBKEY | remove GROUP PUBKEY | leave GROUP
+group update GROUP [--name NAME] [--description TEXT] | set-relays GROUP URL...
+group self-update GROUP | enable-disbanding GROUP | disband GROUP --confirm | disband-status GROUP
 invite send GROUP PUBKEY | list | preview INVITE | accept INVITE
 message send GROUP TEXT | send GROUP --stdin | list GROUP [--limit N]
 watch GROUP [--cursor NAME] [--once] [--timeout 30s]
@@ -28,6 +31,17 @@ export const methods = [
   "profile.set",
   "group.create",
   "group.info",
+  "group.leave",
+  "group.update",
+  "group.remove",
+  "group.demote",
+  "group.relays",
+  "group.admins",
+  "group.self-update",
+  "group.enable-disbanding",
+  "group.disband",
+  "group.disband-status",
+  "group.members",
   "group.promote",
   "group.set-relays",
   "group.list",
@@ -95,9 +109,11 @@ export function args(argv: string[]) {
       help: { type: "boolean", short: "h" },
       "no-autostart": { type: "boolean" },
       name: { type: "string" },
+      description: { type: "string" },
       stdin: { type: "boolean" },
       limit: { type: "string" },
       cursor: { type: "string" },
+      confirm: { type: "boolean" },
       once: { type: "boolean" },
       timeout: { type: "string" },
     },
@@ -128,10 +144,12 @@ export async function parseCommand(
     throw new Error("Unknown command. See marmots --help");
   const operands = positionals.slice(command === "watch" ? 1 : 2);
   const switches: Record<string, Command[]> = {
-    name: ["profile.set"],
+    name: ["profile.set", "group.update"],
+    description: ["group.update"],
     stdin: ["message.send"],
     limit: ["message.list"],
     cursor: ["watch"],
+    confirm: ["group.disband"],
     once: ["watch"],
     timeout: ["watch"],
   };
@@ -158,9 +176,35 @@ export async function parseCommand(
     case "group.create":
       arity(1);
       return { command, params: { name: operands[0] } };
+    case "group.update":
+      arity(1);
+      if (values.name === undefined && values.description === undefined)
+        throw new Error("Pass --name or --description");
+      return {
+        command,
+        params: {
+          groupId: operands[0],
+          name: values.name,
+          description: values.description,
+        },
+      };
+    case "group.disband":
+      arity(1);
+      if (!values.confirm)
+        throw new Error("Pass --confirm to disband permanently");
+      return { command, params: { groupId: operands[0], confirm: true } };
+    case "group.self-update":
+    case "group.enable-disbanding":
+    case "group.disband-status":
+    case "group.members":
+    case "group.admins":
+    case "group.relays":
+    case "group.leave":
     case "group.info":
       arity(1);
       return { command, params: { groupId: operands[0] } };
+    case "group.remove":
+    case "group.demote":
     case "group.promote":
     case "invite.send":
       arity(2);

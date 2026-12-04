@@ -15,16 +15,50 @@ import { createCredential } from "../../core/credential.js";
 import { createSimpleGroup } from "../../core/group.js";
 import { generateKeyPackage } from "../../core/key-package.js";
 import { memoryGroupDatabase } from "../../__tests__/helpers/database.js";
-import {
-  groupMetaStore,
-  groupTreeStore,
-} from "../../client/storage/database/group-batch.js";
-import type { GroupTransaction } from "../../client/storage/database/types.js";
+import { groupTreeStore } from "../../client/storage/database/group-batch.js";
+import type {
+  GroupTransaction,
+  MarmotGroupDatabase,
+} from "../../client/storage/database/types.js";
+import type { DisbandRecordStore } from "../disband-request.js";
 import { MarmotGroupEngine } from "../group-engine.js";
 import { GroupHistoryTree } from "../history-tree.js";
 import { MarmotGroup } from "../../client/group/marmot-group.js";
 import { MockNetwork } from "../../__tests__/helpers/mock-network.js";
 import type { GroupPeeler } from "../types.js";
+
+/** The engine's disband records over a group database, as a session keeps them. */
+function disbandStore(database: MarmotGroupDatabase): DisbandRecordStore {
+  return {
+    load: async () => {
+      const record = await database.group();
+      const candidates = await database.disbandCandidates.all();
+      return {
+        request: record.disbandRequest,
+        convergence: record.disbandConvergence && {
+          ...record.disbandConvergence,
+          candidates,
+        },
+      };
+    },
+    saveRequest: (request) =>
+      database.transaction((tx) =>
+        tx.updateGroup({ disbandRequest: request && { ...request } }),
+      ),
+    saveConvergence: (convergence) =>
+      database.transaction(async (tx) => {
+        await tx.disbandCandidates.clear();
+        if (!convergence) {
+          await tx.updateGroup({ disbandConvergence: null });
+          return;
+        }
+        const { candidates, ...pass } = convergence;
+        await tx.updateGroup({ disbandConvergence: pass });
+        for (const candidate of candidates)
+          await tx.disbandCandidates.put({ ...candidate });
+      }),
+  };
+}
 
 describe("bounded disband convergence", () => {
   it("holds its locally acknowledged disband at the parent until cutoff", async () => {
@@ -70,7 +104,7 @@ describe("bounded disband convergence", () => {
       peeler,
       now: () => nowMs,
       settlementQuiescenceMs: 1_000,
-      storage: groupMetaStore(memoryGroupDatabase()),
+      storage: disbandStore(memoryGroupDatabase()),
     });
     const pending = await engine.requestDisband();
     if (pending?.kind !== "groupEvolution") throw new Error("expected commit");
@@ -117,7 +151,7 @@ describe("bounded disband convergence", () => {
       idOf: (envelope) => envelope.id,
     };
     const database = memoryGroupDatabase();
-    const storage = groupMetaStore(database);
+    const storage = disbandStore(database);
     const treeStore = groupTreeStore(database);
     let nowMs = 50;
     const first = new MarmotGroupEngine({
@@ -312,7 +346,7 @@ describe("bounded disband convergence", () => {
       state: add.newState,
       ciphersuite,
       peeler,
-      storage: groupMetaStore(memoryGroupDatabase()),
+      storage: disbandStore(memoryGroupDatabase()),
     });
     const candidate = await author.requestDisband();
     if (candidate?.kind !== "groupEvolution")

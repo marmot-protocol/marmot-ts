@@ -42,8 +42,6 @@ import { NostrGroupPeeler } from "../../client/group/nostr-peeler.js";
 import { memoryGroupDatabase } from "../../__tests__/helpers/database.js";
 import { groupTreeStore } from "../../client/storage/database/group-batch.js";
 import type { MarmotGroupDatabase } from "../../client/storage/database/types.js";
-import { decodeRecord } from "../../client/storage/record-codec.js";
-import { groupKeys } from "../../client/storage/storage-keys.js";
 
 /** Physical row count of one in-memory table (test-only introspection). */
 function tableSize(database: MarmotGroupDatabase, table: string): number {
@@ -468,9 +466,11 @@ describe("sustained recovery-safe retention", () => {
             bytesToHex(f.session.state.confirmationTag),
           );
           await f.settle();
-          const nodeRows = tableSize(f.database, "treeNodes");
+          const nodeRows = tableSize(f.database, "historyNodes");
+          const stateRows = tableSize(f.database, "historyStates");
           const loaded = await f.reload();
-          expect(loaded.tags()).toEqual(f.tree.tags());
+          // A reload orders nodes by (epoch, tag), not insertion order.
+          expect(loaded.tags().sort()).toEqual(f.tree.tags().sort());
           let receivers = 0;
           for (const tag of loaded.tags())
             receivers += (await loaded.stateAt(tag))!.historicalReceiverData
@@ -478,17 +478,14 @@ describe("sustained recovery-safe retention", () => {
           const canonical = f.session.retainedStates();
           // Delivery rows that still hold re-adoption evidence.
           const evidence = await f.database.deliveries.withEvidence();
-          const effects = await f.database.meta.get(groupKeys.effects);
-          const effectCount = effects
-            ? Object.keys(decodeRecord<object>(effects)).length
-            : 0;
+          const effectCount = tableSize(f.database, "effects");
           samples.push([
             f.tree.size,
             heavyOwner.size,
-            // One node row now holds what were edge, state and commit keys.
+            // A node row holds the edge; its state row holds snapshot and commit.
             nodeRows,
-            nodeRows,
-            nodeRows,
+            stateRows,
+            stateRows,
             canonical.length,
             sentOwner.size,
             seenOwner.size,
@@ -759,9 +756,7 @@ describe("sustained recovery-safe retention", () => {
       for (let restart = 0; restart < 2; restart++) {
         session = new GroupSession({
           ...f.options,
-          state: deserializeClientState(
-            (await f.database.meta.get(groupKeys.state))!,
-          ),
+          state: deserializeClientState((await f.database.group()).state!),
           historyTree: await f.reload(),
         });
         await drain(session, []);
@@ -830,7 +825,6 @@ describe("sustained recovery-safe retention", () => {
         appPayloadPastEpochLimit: 0,
       };
       await f.tree.publishRetention(await f.tree.prepareRetention(options));
-      await f.tree.resumeRetentionCleanup();
       const loaded = await f.reload();
       const pinned = (await loaded.stateAt(tip))!;
       expect([...pinned.historicalReceiverData.keys()]).toEqual([3n]);
@@ -848,7 +842,6 @@ describe("sustained recovery-safe retention", () => {
       await loaded.publishRetention(
         await loaded.prepareRetention({ ...options, canonicalTipTag: child }),
       );
-      await loaded.resumeRetentionCleanup();
       const released = await f.reload();
       expect(
         (await released.stateAt(tip))!.historicalReceiverData.has(3n),
@@ -883,7 +876,6 @@ describe("sustained recovery-safe retention", () => {
             canonicalTipTag: currentTag,
           }),
         );
-        await released.resumeRetentionCleanup();
         if (step >= 1) {
           expect(released.hasNode(tip)).toBe(false);
           expect(released.size).toBe(3);

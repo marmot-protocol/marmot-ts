@@ -30,7 +30,7 @@ import {
 import { createSimpleGroup } from "../../core/group.js";
 import { generateKeyPackage } from "../../core/key-package.js";
 import { memoryGroupDatabase } from "../../__tests__/helpers/database.js";
-import { groupMetaStore } from "../../client/storage/database/group-batch.js";
+import { groupRecordStore } from "../../client/storage/database/group-batch.js";
 import type { NostrNetworkInterface } from "../../client/nostr-interface.js";
 import { MarmotGroup } from "../../client/group/marmot-group.js";
 import { ConvergenceEffectLedger } from "../../client/storage/wrapper-ledger.js";
@@ -879,11 +879,10 @@ describe("state notification derivation + withdrawal (CONV-03, D-10/D-11)", () =
     const { memberEpoch1 } = await twoMemberEpoch1Group();
 
     const database = memoryGroupDatabase();
-    const storage = groupMetaStore(database);
-    const removedMarkerKey = "removed";
+    const storage = groupRecordStore(database);
     // Simulate a prior removal already realized (marker set) — exactly the
     // state `#realizeRemovalIfNeeded` leaves behind after a genuine removal.
-    await storage.set(removedMarkerKey, Uint8Array.of(1));
+    await storage.update({ removed: true });
 
     const impl = await getCiphersuiteImpl(
       "MLS_128_DHKEMX25519_AES128GCM_SHA256_Ed25519",
@@ -916,16 +915,15 @@ describe("state notification derivation + withdrawal (CONV-03, D-10/D-11)", () =
 
     for await (const _ of group.ingest([])) void _;
 
-    expect(await storage.get(removedMarkerKey)).toEqual(Uint8Array.of(1));
+    expect((await storage.get()).removed).toBe(true);
   });
 
   it("keeps a legacy removal marker when reconverge reports an unattributed selfRemoved withdrawal", async () => {
     const { memberEpoch1 } = await twoMemberEpoch1Group();
 
     const database = memoryGroupDatabase();
-    const storage = groupMetaStore(database);
-    const removedMarkerKey = "removed";
-    await storage.set(removedMarkerKey, Uint8Array.of(1));
+    const storage = groupRecordStore(database);
+    await storage.update({ removed: true });
 
     const impl = await getCiphersuiteImpl(
       "MLS_128_DHKEMX25519_AES128GCM_SHA256_Ed25519",
@@ -960,7 +958,7 @@ describe("state notification derivation + withdrawal (CONV-03, D-10/D-11)", () =
     await group.reconverge();
 
     expect(reconvergeCalls).toBe(1);
-    expect(await storage.get(removedMarkerKey)).toEqual(Uint8Array.of(1));
+    expect((await storage.get()).removed).toBe(true);
   });
 
   /**

@@ -12,7 +12,9 @@ import {
   keyPackageEncoder,
   makeCustomExtension,
   mlsMessageEncoder,
+  nobleCryptoProvider,
   wireformats,
+  type CryptoProvider,
 } from "ts-mls";
 import { describe, expect, it } from "vitest";
 
@@ -744,6 +746,36 @@ describe("spec compliance (transports/nostr.md, foundation/key-packages.md)", ()
     expect(iTag).toBeDefined();
     expect(iTag?.[1]).toMatch(/^[0-9a-f]+$/);
   });
+
+  // RFC 9420 section 5.2 defines the KeyPackageRef as a hash of the KeyPackage,
+  // so the `i` tag must not depend on which crypto provider computes it.
+  it.each([
+    "MLS_128_DHKEMX25519_AES128GCM_SHA256_Ed25519",
+    "MLS_256_DHKEMP384_AES256GCM_SHA384_P384",
+    "MLS_256_DHKEMX448_AES256GCM_SHA512_Ed448",
+  ] as const)(
+    "emits the same `i` tag with the default and noble crypto providers (%s)",
+    async (suite) => {
+      const keyPackage = await generateKeyPackage({
+        credential: createCredential(validPubkey),
+        ciphersuiteImpl: await getCiphersuiteImpl(suite, defaultCryptoProvider),
+        signer: VALID_ACCOUNT.signer,
+      });
+      const iTagWith = async (cryptoProvider?: CryptoProvider) =>
+        (
+          await createKeyPackageEvent({
+            keyPackage: keyPackage.publicPackage,
+            identifier: testD,
+            cryptoProvider,
+          })
+        ).tags.find((t) => t[0] === "i")?.[1];
+
+      const withoutProvider = await iTagWith();
+      expect(withoutProvider).toMatch(/^[0-9a-f]+$/);
+      expect(await iTagWith(defaultCryptoProvider)).toBe(withoutProvider);
+      expect(await iTagWith(nobleCryptoProvider)).toBe(withoutProvider);
+    },
+  );
 
   it("emits the spec-required mls_proposals and app_components tags", async () => {
     const credential = createCredential(validPubkey);

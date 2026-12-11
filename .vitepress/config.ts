@@ -21,6 +21,7 @@ export default defineConfig({
           { text: "Getting Started", link: "/getting-started" },
           { text: "Concepts", link: "/guide/concepts" },
           { text: "Agent CLI", link: "/guide/cli" },
+          { text: "Terminal Chat", link: "/guide/tui" },
         ],
       },
       {

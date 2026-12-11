@@ -19,6 +19,9 @@ function fakeGroup(status = "active", epoch = 1n) {
   const events = new EventEmitter();
   return Object.assign(events, {
     idStr: "group",
+    database: {
+      messages: { get: async () => undefined },
+    },
     store,
     snapshot: { status, epoch, members: [] } as unknown as MarmotGroupSnapshot,
     /** Installs a new snapshot and emits `changed`, as MarmotGroup does. */

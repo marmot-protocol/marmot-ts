@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Reply or react to a retained chat with `message reply` or `message react`. Read its reactions with `message reactions`; `message list` and `watch` now include reply context.
+
 ## 0.10.0
 
 First release of the `marmots` CLI.

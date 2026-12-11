@@ -461,6 +461,20 @@ export async function runDaemon(
                   content: stringParam(p, "content"),
                 });
                 break;
+              case "message.reply":
+              case "message.react":
+                result = await session[method]({
+                  groupId: stringParam(p, "groupId"),
+                  messageId: stringParam(p, "messageId"),
+                  content: stringParam(p, "content"),
+                });
+                break;
+              case "message.reactions":
+                result = await session[method]({
+                  groupId: stringParam(p, "groupId"),
+                  messageId: stringParam(p, "messageId"),
+                });
+                break;
               case "message.list": {
                 const limit = p.limit ?? 50;
                 if (

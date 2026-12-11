@@ -1,10 +1,12 @@
 import { chatTimeMs } from "./chat-time.js";
+import { replyContext } from "./reply-context.js";
 import { groupDto } from "./protocol-session.js";
 import { attachmentSummaries, type AttachmentSummary } from "./media.js";
 import type { Observable } from "rxjs";
 import {
   GroupTerminalError,
   type MarmotGroupSnapshot,
+  type MarmotGroup,
   isMessageExpired,
 } from "@internet-privacy/marmot-ts/client";
 import type { SQLiteMessageFeed } from "@internet-privacy/marmot-ts/databases/sqlite";
@@ -34,6 +36,7 @@ export type WatchRecord =
       createdAt: number;
       createdAtMs: number;
       content: string;
+      replyTo?: { messageId: string; author?: string; preview?: string };
       /** Media attachments in tag order; see `media download`. */
       attachments: AttachmentSummary[];
     })
@@ -61,6 +64,7 @@ async function interruptible<T>(operation: Promise<T>, signal: AbortSignal) {
 }
 
 export interface WatchedGroup {
+  database: { messages: Pick<MarmotGroup["database"]["messages"], "get"> };
   idStr: string;
   snapshot: MarmotGroupSnapshot;
   store: { insert$: Observable<unknown> };
@@ -180,6 +184,7 @@ export async function watchMessages(
             createdAt: m.createdAt,
             createdAtMs: chatTimeMs(m),
             content: m.content,
+            ...(await replyContext(m.tags, group.database.messages)),
             attachments: attachmentSummaries(m.tags),
           });
         position = row.position;

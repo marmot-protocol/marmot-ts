@@ -22,6 +22,8 @@ import {
 } from "@internet-privacy/marmot-ts/client";
 import { bytesToHex } from "@noble/hashes/utils.js";
 import { chatTimeMs } from "./chat-time.js";
+import { getEventHash } from "applesauce-core/helpers/event";
+import { replyContext } from "./reply-context.js";
 import { attachmentSummaries, terminalSafe } from "./media.js";
 import { relayFailures, type CliNetwork } from "./network.js";
 import { RpcError } from "./rpc.js";
@@ -202,6 +204,68 @@ function mediaError(error: unknown): never {
 }
 
 export function protocolMethods(getLive: () => Promise<LiveSession>) {
+  type Target = { groupId: string; messageId: string };
+  async function retainedChat(
+    client: MarmotClient,
+    { groupId, messageId }: Target,
+  ) {
+    if (!/^[0-9a-f]{64}$/.test(messageId))
+      throw badRequest("Expected a full message ID");
+    const group = await client.groups.get(groupId);
+    const row = await group.database.messages.get(messageId);
+    if (!row || row.kind !== 9 || isMessageExpired(row))
+      throw badRequest("Target chat not retained in this group");
+    return { group, row };
+  }
+  async function publish(
+    client: MarmotClient,
+    groupId: string,
+    rumor: ReturnType<typeof createChatRumor>,
+  ) {
+    const results = await client.groups.send(
+      groupId,
+      createApplicationMessageIntent(rumor),
+    );
+    const { relays, failedRelays } = relayOutcomes(
+      results.flatMap((r) => Object.values(r.response)),
+    );
+    if (!relays.length) throw new Error("No relay acknowledged the message");
+    return { groupId, messageId: rumor.id, relays, failedRelays };
+  }
+  async function targeted(
+    action: "reply" | "react",
+    input: Target & { content: string },
+  ) {
+    const { client, pubkey } = await getLive();
+    const { row } = await retainedChat(client, input);
+    const { content, groupId } = input;
+    if (typeof content !== "string" || !content.trim())
+      throw badRequest("Expected nonempty content");
+    const now = Date.now();
+    const draft = {
+      pubkey,
+      content,
+      created_at: Math.floor(now / 1000),
+      tags: [
+        ["ms", String(now % 1000)],
+        ["client-message-id", crypto.randomUUID()],
+      ],
+    };
+    if (action === "reply") {
+      draft.tags.push(["q", row.id, "", row.pubkey]);
+      return publish(client, groupId, createChatRumor(draft));
+    }
+    draft.tags.push(
+      ["e", row.id, "", row.pubkey],
+      ["p", row.pubkey],
+      ["k", "9"],
+    );
+    const reaction = { ...draft, kind: 7 };
+    return publish(client, groupId, {
+      ...reaction,
+      id: getEventHash(reaction),
+    });
+  }
   async function unread(client: MarmotClient, id: string) {
     const invite = (await client.invites.getUnread()).find(
       (entry) => entry.id === id,
@@ -585,15 +649,32 @@ export function protocolMethods(getLive: () => Promise<LiveSession>) {
           ["client-message-id", crypto.randomUUID()],
         ],
       });
-      const results = await client.groups.send(
-        groupId,
-        createApplicationMessageIntent(rumor),
-      );
-      const { relays, failedRelays } = relayOutcomes(
-        results.flatMap((r) => Object.values(r.response)),
-      );
-      if (!relays.length) throw new Error("No relay acknowledged the message");
-      return { groupId, messageId: rumor.id, relays, failedRelays };
+      return publish(client, groupId, rumor);
+    },
+    "message.reply": (input: Target & { content: string }) =>
+      targeted("reply", input),
+    "message.react": (input: Target & { content: string }) =>
+      targeted("react", input),
+    "message.reactions": async (input: Target) => {
+      const { client } = await getLive();
+      const { group } = await retainedChat(client, input);
+      const rows = await group.database.messages.query({
+        kinds: [7],
+        "#e": [input.messageId],
+      });
+      return rows
+        .filter(
+          (row) =>
+            !isMessageExpired(row) &&
+            row.tags.filter(([tag]) => tag === "e").at(-1)?.[1] ===
+              input.messageId,
+        )
+        .map((row) => ({
+          reactionId: row.id,
+          author: row.pubkey,
+          reaction: row.content,
+          createdAt: row.createdAt,
+        }));
     },
     "message.list": async ({
       groupId,
@@ -618,21 +699,24 @@ export function protocolMethods(getLive: () => Promise<LiveSession>) {
         });
         rows = rows.filter((row) => row.createdAt > second).concat(boundary);
       }
-      return rows
-        .filter((row) => !isMessageExpired(row))
-        .sort(
-          (a, b) => chatTimeMs(b) - chatTimeMs(a) || a.id.localeCompare(b.id),
-        )
-        .slice(0, limit)
-        .map((row) => ({
-          groupId,
-          messageId: row.id,
-          author: row.pubkey,
-          createdAt: row.createdAt,
-          createdAtMs: chatTimeMs(row),
-          content: row.content,
-          attachments: attachmentSummaries(row.tags),
-        }));
+      return Promise.all(
+        rows
+          .filter((row) => !isMessageExpired(row))
+          .sort(
+            (a, b) => chatTimeMs(b) - chatTimeMs(a) || a.id.localeCompare(b.id),
+          )
+          .slice(0, limit)
+          .map(async (row) => ({
+            groupId,
+            messageId: row.id,
+            author: row.pubkey,
+            createdAt: row.createdAt,
+            createdAtMs: chatTimeMs(row),
+            content: row.content,
+            attachments: attachmentSummaries(row.tags),
+            ...(await replyContext(row.tags, messages)),
+          })),
+      );
     },
     "media.set-endpoints": async ({
       groupId,

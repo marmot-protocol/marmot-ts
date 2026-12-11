@@ -1,9 +1,42 @@
-import { groupId, messageLimit, UsageError } from "../arguments.js";
+import { groupId, messageId, messageLimit, UsageError } from "../arguments.js";
 import { family, type CommandContext } from "../context.js";
 
 /** `marmots message …`: chat messages. */
 export function messageCommand(context: CommandContext) {
   const message = family("message", "Send and list chat messages.");
+  for (const action of ["reply", "react"] as const) {
+    message
+      .command(action)
+      .description(
+        action === "reply"
+          ? "Reply to a retained chat"
+          : "React to a retained chat",
+      )
+      .argument("<group>", "Hex MLS group ID", groupId)
+      .argument("<message>", "Target chat rumor ID", messageId)
+      .argument("[text]", "Reply text or reaction")
+      .option("--stdin", "Read content from standard input")
+      .action(async (groupId, messageId, text, { stdin }, command) => {
+        if (Boolean(stdin) === (text !== undefined))
+          throw new UsageError("Pass text or --stdin");
+        const content = stdin ? await context.readStdin() : text!;
+        await context.request(command, {
+          command: `message.${action}`,
+          params: { groupId, messageId, content },
+        });
+      });
+  }
+  message
+    .command("reactions")
+    .description("List retained reactions to one chat")
+    .argument("<group>", "Hex MLS group ID", groupId)
+    .argument("<message>", "Target chat rumor ID", messageId)
+    .action((groupId, messageId, _options, command) =>
+      context.request(command, {
+        command: "message.reactions",
+        params: { groupId, messageId },
+      }),
+    );
   message
     .command("send")
     .description("Send a chat message")

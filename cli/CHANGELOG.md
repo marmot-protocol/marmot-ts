@@ -2,8 +2,6 @@
 
 ## Unreleased
 
-- Reply or react to a retained chat with `message reply` or `message react`. Read its reactions with `message reactions`; `message list` and `watch` now include reply context.
-
 ## 0.10.0
 
 First release of the `marmots` CLI.
@@ -23,3 +21,4 @@ First release of the `marmots` CLI.
 - Send, list and download encrypted attachments with `marmots media send|list|download`. The daemon keeps downloaded and sent files in the profile's `media/` folder until their message expires or is deleted, or you leave the group: `media download` reports whether a file came from the `cache` or the `network`, `media list` shows `cached` and `size`, and `marmots media cache usage|rm|clear|evict|sweep` inspects and trims the cache.
 - Encrypt the media cache at rest by starting the daemon with `--media-key-file PATH` (or `MARMOTS_MEDIA_KEY_FILE`), or with `MARMOTS_MEDIA_PASSPHRASE` set. Once encrypted, the daemon refuses to start without the same key, so it never writes plaintext into an encrypted cache; `daemon status` reports `mediaCache.encrypted`.
 - `media list` prints `key-unavailable` for an attachment whose key the group does not hold, and downloading it fails with the `MEDIA_UNAVAILABLE` error code.
+- Reply or react to a retained chat with `message reply` or `message react`. Read its reactions with `message reactions`; `message list` and `watch` now include reply context.

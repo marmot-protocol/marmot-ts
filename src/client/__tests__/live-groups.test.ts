@@ -277,7 +277,9 @@ describe("GroupsManager live state", () => {
       extraProposals: [Proposals.proposeRemoveUser(testAccount(2).pubkey)],
     });
     await vi.waitFor(() => expect(groupB.status).toBe("removed"));
-    expect(b.groups.isLive(groupB.id)).toBe(false);
+    // `status` turns as soon as the session sees the removal; the live state
+    // ends on the group's `removed` event, which follows.
+    await vi.waitFor(() => expect(b.groups.isLive(groupB.id)).toBe(false));
 
     await b.groups.connect(groupB.id);
     expect(b.groups.isLive(groupB.id)).toBe(false);

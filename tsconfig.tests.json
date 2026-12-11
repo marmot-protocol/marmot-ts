@@ -7,6 +7,12 @@
       "@internet-privacy/marmot-ts/core": ["./src/core/index.ts"],
       "@internet-privacy/marmot-ts/databases/sqlite": [
         "./src/databases/sqlite/index.ts"
+      ],
+      "@internet-privacy/marmot-ts/databases/filesystem": [
+        "./src/databases/filesystem/index.ts"
+      ],
+      "@internet-privacy/marmot-ts/databases/migrate-v0.9": [
+        "./src/databases/migrate-v0-9/index.ts"
       ]
     },
     "rootDir": ".",

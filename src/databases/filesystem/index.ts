@@ -279,6 +279,11 @@ async function writeAtomic(
  * Nothing is evicted automatically: call `client.media.evict()`. Bodies are
  * stored as given (plaintext unless wrapped with `encryptedMediaCache`).
  */
+/** A body's last access (its mtime) in whole milliseconds. */
+function accessedAt(stats: { mtimeMs: number }): number {
+  return Math.round(stats.mtimeMs);
+}
+
 export function fileSystemMediaCache(
   options: FileSystemMediaCacheOptions,
 ): FileSystemMediaCache {
@@ -309,7 +314,7 @@ export function fileSystemMediaCache(
       await readRegular(sidecarPath(groupId, hash), MAX_SIDECAR_BYTES),
     );
     if (!sidecar) return undefined;
-    return { groupId, hash, ...sidecar, lastAccessedAt: stats.mtimeMs };
+    return { groupId, hash, ...sidecar, lastAccessedAt: accessedAt(stats) };
   };
 
   const listGroup = async (groupId: string) => {
@@ -464,8 +469,12 @@ export function fileSystemMediaCache(
       const handle = await openRegular(bodyPath(groupId, hash));
       if (!handle) return;
       try {
-        if ((await handle.stat()).mtimeMs >= at) return;
-        await handle.utimes(at / 1000, at / 1000);
+        if (accessedAt(await handle.stat()) >= at) return;
+        // utimes takes seconds as a double, and runtimes read the time back
+        // truncated (Deno) or with float error (Bun); a quarter-millisecond
+        // margin makes `accessedAt` return exactly `at` everywhere.
+        const seconds = (at + 0.25) / 1000;
+        await handle.utimes(seconds, seconds);
       } finally {
         await handle.close();
       }

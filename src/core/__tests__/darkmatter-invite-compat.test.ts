@@ -25,8 +25,7 @@ import {
 
 /**
  * Capability regression checks mirrored in TypeScript; these do not execute MDK.
- * Current media support is v2 (0x800b). Run scripts/mdk-interop/run.mjs for
- * independent Rust KeyPackage, Welcome and media-message/crypto exchange.
+ * Current media support is v2 (0x800b).
  */
 const DARKMATTER_REQUIRED_LEAF_EXTENSIONS = [
   appDataDictionaryExtensionType, // 0x0006
@@ -57,7 +56,7 @@ const LEGACY_ACCOUNT_IDENTITY_PROOF_EXTENSION_TYPE = 0xf2f1;
 
 describe("Marmot capability advertisement (TypeScript regression)", () => {
   async function generateOpenTuiStyleKeyPackage() {
-    // Mirror the examples/opentui flow: default ciphersuite/capabilities and a
+    // Mirror the tui flow: default ciphersuite/capabilities and a
     // real Nostr account signer, so the leaf carries the 0x8009 proof.
     const secretKey = new Uint8Array(32).fill(3);
     secretKey[31] = 9;

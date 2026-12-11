@@ -1,7 +1,9 @@
 packages:
   - .
   - ts-mls
-  - examples/*
+  - cli
+  - tui
+  - demos
 
 allowBuilds:
   esbuild: true

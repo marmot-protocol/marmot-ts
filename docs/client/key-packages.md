@@ -22,8 +22,7 @@ if (!clientId) {
 const client = new MarmotClient({
   signer,
   network,
-  groupStateStore,
-  keyPackageStore,
+  storage,
   clientId,
 });
 ```
@@ -97,7 +96,7 @@ Call `ensurePublished` on every startup. It does nothing if this slot already ha
 await client.keyPackages.ensurePublished({ relays: outboxRelays });
 ```
 
-To publish unconditionally, call `create`. It generates the key material, stores the private part in `keyPackageStore`, and publishes the kind 30443 event to `relays`:
+To publish unconditionally, call `create`. It generates the key material, stores the private part in the client's `storage`, and publishes the kind 30443 event to `relays`:
 
 ```typescript
 const keyPackage = await client.keyPackages.create({
@@ -109,6 +108,12 @@ const keyPackage = await client.keyPackages.create({
 Kind 30443 is addressable, so a new package in the same slot replaces the old event on relays. To have several packages discoverable at once, pass a different random `identifier` (also 64 lowercase hex) for each extra slot.
 
 Key packages are last-resort (reusable) by default, so one published package can be used for several invites while you are offline. Pass `isLastResort: false` to create a single-use package instead.
+
+`ensurePublished` also replaces a package whose lifetime has expired or not yet started, retries a failed publication with the same private key package, and republishes the signed event when you pass different relays. Publication, rotation and purge reject with `KeyPackagePublishError` (carrying the signed event and each relay's response) when no relay acknowledges the event, and keep the private key material in that case.
+
+### Supported ciphersuites
+
+Key packages advertise every MLS ciphersuite the client's crypto provider implements, so others can invite you into a group of any of them. With the default provider that includes ts-mls's private-use post-quantum suites (ML-KEM, X-Wing, and ML-DSA-44, ML-DSA-65 and ML-DSA-87 signatures); account identity proofs work in all of them, with ML-DSA using signature schemes `0x0904`, `0x0905` and `0x0906` from draft-ietf-tls-mldsa. Read the list with `getSupportedCiphersuites(provider)` or `getSupportedCapabilities(provider)`, and check one suite with `supportsAccountIdentityProof(ciphersuite)`. Pass `capabilities` explicitly to advertise something else. Packages published by older versions keep their old list until rotated.
 
 ## List and watch your key packages
 
@@ -129,15 +134,15 @@ for await (const packages of client.keyPackages.watchKeyPackages({ signal })) {
 
 ## Rotate a used key package
 
-After you [join a group](/client/invites#after-joining), the consumed package is marked `used`. Rotate it: `rotate` publishes a replacement in the same slot (relays replace the old event) and deletes the old package's private material.
+After you [join a group](/client/invites#after-joining), the consumed package is marked `used` and the client publishes a fresh package into its slot (`replaceConsumed`), on the relays the consumed one was published to. Relays replace the consumed event, so inviters stop selecting it. A reusable package keeps its private material so Welcomes already on their way can still be opened. Once its replacement is out, `remove` deletes that material:
 
 ```typescript
 for (const pkg of await client.keyPackages.list()) {
-  if (pkg.used) await client.keyPackages.rotate(pkg.keyPackageRef);
+  if (pkg.used) await client.keyPackages.remove(pkg.keyPackageRef);
 }
 ```
 
-By default the replacement goes to the same relays as the old one; pass `{ relays }` to change them. Rotating periodically, not only after use, also limits the impact of a leaked key.
+`rotate(ref)` publishes a replacement in the same slot and deletes the old package's private material in one step. By default the replacement goes to the same relays as the old one; pass `{ relays }` to change them. Rotating periodically, not only after use, also limits the impact of a leaked key.
 
 ## Delete key packages
 

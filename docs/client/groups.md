@@ -50,6 +50,13 @@ await client.groups.unload(groupId); // free memory, keep storage
 await client.groups.destroy(groupId); // delete local state and history
 ```
 
+When replacing a client or switching accounts, call `client.dispose()` to release
+all loaded groups and disconnect every live group at once.
+Disposal is synchronous and safe to repeat; pending loads cannot repopulate the
+disposed client. Persisted state is kept, and the injected database and network
+are not closed. Create a new client rather than reusing a disposed one. Stop
+caller-owned invite listeners and watchers with their handles or abort signals.
+
 `client.groups.watch()` yields the stored group list now and after every create, join, load or destroy. Pass `{ includeStateChanges: true }` to also re-yield when a loaded group's state changes, without reading storage. See [UI Frameworks](/client/ui-frameworks) for using these in React, Svelte and others.
 
 ```typescript
@@ -57,6 +64,95 @@ for await (const groups of client.groups.watch({ signal })) {
   renderGroupList(groups);
 }
 ```
+
+## Keep groups live
+
+A **live** group backfills its messages from its relays and then keeps a
+subscription open, so new messages arrive as they are published. Live is a
+per-group state that you switch on and off:
+
+```typescript
+await client.groups.connect(groupId); // resolves once backfilled and subscribed
+client.groups.isLive(groupId); // true
+client.groups.disconnect(groupId); // closes the subscription
+
+client.groups.live; // the loaded groups that are live
+client.groups.on("liveChanged", (groupId, live) => {});
+```
+
+Both calls are idempotent: connecting a live group does nothing, concurrent
+`connect()` calls share one connection, and disconnecting a group that isn't
+live does nothing. A `disconnect()` during the backfill cancels it.
+
+A live group follows its route. When a commit changes the group's relays or
+its Nostr routing id, it backfills from the new relays and resubscribes. If the
+relay closes the subscription, it does the same after a few seconds and emits
+`subscriptionEnded`.
+
+Groups stop being live when they are unloaded, destroyed, left, removed or
+disbanded. `connect()` does nothing on a removed or disbanded group; call it
+again after rejoining.
+
+The live state is kept in memory only. After a restart no group is live, so
+connect the groups your app needs at startup.
+
+Options passed to `connect()` (such as `fallbackRelays`) apply until the group
+is disconnected; connecting a live group again does not change them. A group
+with no relays and no `fallbackRelays` is live but idle until a commit gives it
+relays.
+
+### Migrate from connection handles
+
+Before v0.10, `connect()` and `connectAll()` returned handles to unsubscribe,
+and `connect()` took a `signal`. Call `disconnect()` and `disconnectAll()`
+instead:
+
+```typescript
+// v0.9
+const sub = await client.groups.connect(groupId, { signal });
+sub.unsubscribe();
+const all = client.groups.connectAll({ fallbackRelays });
+all.unsubscribe();
+
+// v0.10
+await client.groups.connect(groupId);
+client.groups.disconnect(groupId); // or call it when `signal` aborts
+client.groups.connectAll({ fallbackRelays });
+client.groups.disconnectAll();
+```
+
+`client.dispose()` still disconnects everything.
+
+### Connect every group
+
+`client.groups.connectAll()` connects every loaded group and keeps connecting
+groups that are created, joined, imported or loaded later.
+`client.groups.disconnectAll()` disconnects every group and stops that.
+
+```typescript
+client.groups.connectAll({ fallbackRelays: ["wss://relay.example.com"] });
+await client.groups.loadAll();
+```
+
+### Keep only recent groups live
+
+With hundreds of groups, keep a handful live and connect the rest when opened.
+Leave `connectAll()` off and connect each group as it's viewed:
+
+```typescript
+const MAX_LIVE = 5;
+const recent: string[] = []; // group ids, most recent first
+
+async function openGroup(groupId: string) {
+  const index = recent.indexOf(groupId);
+  if (index !== -1) recent.splice(index, 1);
+  recent.unshift(groupId);
+  for (const stale of recent.splice(MAX_LIVE)) client.groups.disconnect(stale);
+  await client.groups.connect(groupId);
+}
+```
+
+Reconnecting a group later backfills from where it left off.
 
 ## Read group state
 
@@ -131,6 +227,45 @@ await client.groups.commit(group.id, {
 ```
 
 If the removed user was an admin, they are dropped from the admin list in the same commit. A commit that would leave the group with no admin is refused.
+
+## Rejoin after removal
+
+An admin can invite a removed member again, even after the group has advanced
+through several epochs. The member publishes a fresh key package and accepts the
+new Welcome through the usual invitation API:
+
+```typescript
+const existing = await client.groups.get(groupId); // status: "removed"
+const { group } = await client.joinGroupFromWelcome({ welcomeRumor });
+
+console.log(group === existing); // true
+console.log(group.status); // "active"
+```
+
+The existing `MarmotGroup`, its `history`, and its `watch()` subscriptions remain
+usable. Previously received messages stay available. Messages sent during the
+member's absence remain inaccessible, including when relays backfill them after
+rejoining. Normal messaging resumes from the new Welcome's epoch.
+
+Accepting the invitation replaces the old cryptographic session and its recovery
+state. If the group replacement transaction fails, the removed group and the new
+key package remain available so the same invitation can be retried. Once
+replacement commits, pending key-package cleanup is retried on restart.
+Membership and message history survive restarting the client.
+
+Fully drain any in-flight `ingest()` batch before accepting the new invitation.
+If acceptance reports that ingestion is still running, finish that batch and
+retry the same invitation.
+
+`client.groups.connectAll()` reconnects the group after rejoining. Otherwise,
+removal ends the group's live state; call `client.groups.connect()` again after
+accepting the new invitation.
+
+Rejoining requires a fresh, valid Welcome from an Add commit after the removal
+commit. Active groups still reject duplicate invitations, generic state imports cannot
+replace a retained group, and disbanded groups cannot rejoin under the same group
+id. Applications do not need to destroy or manually clear a removed group before
+accepting its new invitation.
 
 ## Leave a group
 
@@ -211,7 +346,7 @@ try {
 }
 ```
 
-Every new send also retries an outstanding publication first. To survive a restart while a commit is pending, provide a durable `rewindStore` (see [Storage](/client/storage)). For founding Welcomes that failed, use `retryWelcome()` as shown in [Create a group with founding members](#create-a-group-with-founding-members).
+Every new send also retries an outstanding publication first. Pending publications are kept in the client's `storage`, so with a durable storage they survive a restart (see [Storage](/client/storage)). For founding Welcomes that failed, use `retryWelcome()` as shown in [Create a group with founding members](#create-a-group-with-founding-members).
 
 ## Events
 
@@ -226,6 +361,8 @@ Every new send also retries an outstanding publication first. To survive a resta
 | `destroyed` / `left`              | Local state was deleted, or you left the group                             |
 | `removed`                         | Someone else's commit removed you                                          |
 | `disbanded`                       | The group was disbanded                                                    |
+| `liveChanged`                     | A group became live or stopped being live                                  |
+| `subscriptionEnded`               | A relay closed a live group's subscription; it resubscribes shortly        |
 | `ingestResult`                    | A connected group produced an ingest result ([Messages](/client/messages)) |
 | `rejected` / `unreadable`         | A connected group's event failed validation or could not be read           |
 

@@ -1,0 +1,23 @@
+# @internet-privacy/marmots-tui
+
+## Unreleased
+
+## 0.10.0
+
+First release of the terminal chat client as its own package.
+
+### Added
+
+- The Bun terminal chat client, published as `@internet-privacy/marmots-tui`.
+- A standalone `marmots-tui` executable for Linux, macOS and Windows, with SHA256 checksums, is attached to each marmot-ts and terminal chat GitHub release, so you can run the terminal chat client without installing Bun or the package.
+- `marmots-tui --version` prints the version, and an unknown option exits with an error instead of starting the app.
+- Group admins can permanently close a chat with `/disband` or **Disband chat** in the Ctrl+K menu. Once disbanded, the chat disappears from every member’s chat list, including after restart. Its stored history is preserved.
+- Attachments are kept on disk in the profile's `media/` folder and deleted with their message, so images show again after a restart without a download, and files stay downloadable for as long as their message is kept. Images download when they appear; other files show "not downloaded" and download when you save them (select the message and press `s`). Saving cleans the sender's file name and never overwrites an existing file.
+- Send files with `/attach` (also `/file` or Ctrl+O): pick several files with an optional caption and media type, or type `/attach PATH… -- caption` with Tab completing paths, and see an "Uploading…" line until the message appears. When a chat has no file servers, an admin chooses them in the same dialog.
+- Creating a chat asks which relays carry it, starting from your mailbox relays (or the app's default relays when none are known), and then which media (Blossom) servers store its files. Media servers are optional: leave them empty and choose them later, when you first attach a file.
+- Profiles live in the platform's user data directory (`~/.local/share/marmots-tui` on Linux, `~/Library/Application Support/marmots-tui` on macOS, `%LOCALAPPDATA%\marmots-tui` on Windows), or in `MARMOTS_TUI_HOME`. A profile left in `~/.marmot-opentui` by the old `examples/opentui` app moves there the first time you open it.
+- A chat's earlier messages are backfilled from its relays, so history sent while you were offline appears.
+- Ranked search for people outside your chats. `/invite max` lists the people an Open Ranking service ranks best, and picking one goes on to the usual invite confirmation; `@name` + Tab or `/mention` puts a mention in your message without inviting anyone. Set the service with `/ranking` or **Find people** in the Ctrl+K menu and choose how it ranks: the address and method are saved with the profile, changes apply at once, and an empty address turns it off. Members of the chat and typed npub or `name@domain` addresses keep working with the service off or unreachable. Names you search for are sent to the service, unsigned; a personalized ranking method also sends your public key.
+- `/invite` accepts an nprofile. Its relays are searched for the person's KeyPackages, which finds people who publish no relay list, and receive their Welcome when they have no inbox list.
+- Members of the chat are found by name. `@name` + Tab, `/mention` and `/invite` search the chat's members on this device by name, NIP-05, npub or hex key, so they work with no ranking service and nothing leaves the app. A name with one wrong character still matches once it has four letters, and a member without a profile can still be found by key. For a mention, members come first with the cursor on the first of them, then the ranking service's results. A sent message carries a `p` tag for each person mentioned, the way other clients and chat agents recognise a mention; mentioning never invites anyone or changes who is in the chat. For an invite, people already in the chat are listed last as "in this chat" and can't be chosen. Opening the picker asks the relays again for members' profiles that are over an hour old.
+- Mentions read as names in the timeline. A `nostr:npub…` or `nostr:nprofile…` link in a message is shown as `@name`: the person's display name, else their name, else a short npub, and highlighted when it names you. (The profile picker's rows start with a NIP-05; a mention inside a message doesn't.) The quoted line of a reply, the reply banner and the chat list preview name people the same way. The message keeps its link: with a message selected, `c` copies it exactly as it was written. Links to notes and other events are shown as written. A mentioned person's profile is looked up through the app's relays the first time a message that names them is shown.

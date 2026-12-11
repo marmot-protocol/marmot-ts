@@ -2,16 +2,14 @@ import { bytesToHex } from "@noble/hashes/utils.js";
 import { PrivateKeyAccount } from "applesauce-accounts/accounts";
 import { unlockGiftWrap } from "applesauce-common/helpers";
 import type { NostrEvent } from "applesauce-core/helpers/event";
-import type { SerializedClientState } from "../../core/client-state.js";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { MockNetwork } from "../../__tests__/helpers/mock-network.js";
 import {
   ADDRESSABLE_KEY_PACKAGE_KIND,
   GROUP_EVENT_KIND,
 } from "../../core/protocol.js";
-import type { StoredKeyPackage } from "../key-package-manager.js";
 import { MarmotClient } from "../marmot-client.js";
-import { InMemoryKeyValueStore } from "../../extra/in-memory-key-value-store.js";
+import { memoryDatabase } from "../../__tests__/helpers/database.js";
 
 // ============================================================================
 // Shared setup helpers
@@ -24,16 +22,14 @@ async function setupTwoMemberGroup(mockNetwork: MockNetwork) {
   const memberPubkey = await memberAccount.signer.getPublicKey();
 
   const adminClient = new MarmotClient({
-    groupStateStore: new InMemoryKeyValueStore<SerializedClientState>(),
-    keyPackageStore: new InMemoryKeyValueStore<StoredKeyPackage>(),
+    database: memoryDatabase(),
     signer: adminAccount.signer,
     network: mockNetwork,
     clientId: "aa".repeat(32),
   });
 
   const memberClient = new MarmotClient({
-    groupStateStore: new InMemoryKeyValueStore<SerializedClientState>(),
-    keyPackageStore: new InMemoryKeyValueStore<StoredKeyPackage>(),
+    database: memoryDatabase(),
     signer: memberAccount.signer,
     network: mockNetwork,
     clientId: "bb".repeat(32),
@@ -99,7 +95,7 @@ describe("groups.leave() proposal + destroy semantics", () => {
     ).length;
 
     await expect(adminClient.groups.leave(adminGroup.id)).rejects.toThrow(
-      "self_remove sender is an active admin",
+      "The last group admin cannot leave: promote another admin first, or disband the group",
     );
 
     const after = (
@@ -140,9 +136,18 @@ describe("groups.leave() proposal + destroy semantics", () => {
 
     await memberClient.groups.leave(memberGroup.id);
 
-    // Group should be removed from store after leaving
+    // Group data is removed after leaving; only a `left` row remains.
     const groupsAfter = await memberClient.groups.listIds();
     expect(groupsAfter.some((id) => bytesToHex(id) === groupIdHex)).toBe(false);
+    expect(await memberClient.database.account.groups.get(groupIdHex)).toEqual({
+      id: groupIdHex,
+      status: "left",
+    });
+    const dropped = await memberClient.database.groups.open(groupIdHex);
+    const record = await dropped.group();
+    expect(record.state).toBeUndefined();
+    expect(record.historyRoot).toBeUndefined();
+    expect(await dropped.history.nodes()).toEqual([]);
   });
 
   it("emits the 'destroyed' event", async () => {
@@ -202,12 +207,18 @@ describe("groups.leave() proposal + destroy semantics", () => {
     const { memberClient, memberGroup } =
       await setupTwoMemberGroup(mockNetwork);
 
-    // Monkeypatch relays to simulate missing relay config
-    Object.defineProperty(memberGroup, "relays", {
-      get: () => null,
+    // Publication reads the relay list from the session's group data, so
+    // simulate missing relay config there.
+    const session = memberGroup.session;
+    const groupData = session.groupData!;
+    vi.spyOn(session, "groupData", "get").mockReturnValue({
+      ...groupData,
+      relays: undefined as unknown as string[],
     });
 
-    await expect(memberClient.groups.leave(memberGroup.id)).rejects.toThrow();
+    await expect(memberClient.groups.leave(memberGroup.id)).rejects.toThrow(
+      /no relays/,
+    );
   });
 });
 

@@ -8,43 +8,12 @@ import type { NostrEvent } from "applesauce-core/helpers/event";
 import type { Rumor } from "applesauce-common/helpers/gift-wrap";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { InviteManager } from "../invite-manager.js";
-import type {
-  ReceivedGiftWrap,
-  StoredInviteEntry,
-  UnreadInvite,
-} from "../invite-manager.js";
-import type { GenericKeyValueStore } from "../../utils/key-value.js";
+import type { ReceivedGiftWrap, UnreadInvite } from "../invite-manager.js";
+import { memoryDatabase } from "../../__tests__/helpers/database.js";
+import type { MarmotAccountDatabase } from "../storage/database/types.js";
 import { WELCOME_EVENT_KIND } from "../../core/protocol.js";
 import { fakeVerifyEvent } from "../verify.js";
 import { MockNetwork } from "../../__tests__/helpers/mock-network.js";
-
-/**
- * Simple in-memory backend for testing
- */
-class MemoryBackend<T> implements GenericKeyValueStore<T> {
-  private map = new Map<string, T>();
-
-  async getItem(key: string): Promise<T | null> {
-    return this.map.get(key) ?? null;
-  }
-
-  async setItem(key: string, value: T): Promise<T> {
-    this.map.set(key, value);
-    return value;
-  }
-
-  async removeItem(key: string): Promise<void> {
-    this.map.delete(key);
-  }
-
-  async clear(): Promise<void> {
-    this.map.clear();
-  }
-
-  async keys(): Promise<string[]> {
-    return Array.from(this.map.keys());
-  }
-}
 
 /**
  * Create a mock gift wrap event (kind 1059)
@@ -82,22 +51,40 @@ function createMockWelcomeRumor(
   };
 }
 
-/** Helper to read the seen IDs from the store */
-async function getSeenIds(
-  store: GenericKeyValueStore<StoredInviteEntry>,
-): Promise<string[]> {
-  const entry = await store.getItem("__seen");
-  if (entry && entry.type === "seen") return entry.ids;
-  return [];
+/** Helper to read the seen gift wrap IDs (received rows and seen tombstones) */
+async function getSeenIds(storage: MarmotAccountDatabase): Promise<string[]> {
+  return [
+    ...(await storage.invites.byState("received")),
+    ...(await storage.invites.byState("seen")),
+  ]
+    .map((row) => row.id)
+    .sort();
+}
+
+/** Helper to store an unread invite directly */
+async function putUnread(
+  storage: MarmotAccountDatabase,
+  id: string,
+  rumor: UnreadInvite,
+): Promise<void> {
+  await storage.transaction((tx) =>
+    tx.invites.put({
+      id,
+      state: "unread",
+      rumorId: rumor.id,
+      receivedAt: rumor.created_at,
+      rumor,
+    }),
+  );
 }
 
 describe("InviteManager", () => {
-  let store: GenericKeyValueStore<StoredInviteEntry>;
+  let storage: MarmotAccountDatabase;
   let account: PrivateKeyAccount<any>;
   let inviteManager: InviteManager;
 
   beforeEach(async () => {
-    store = new MemoryBackend<StoredInviteEntry>();
+    storage = memoryDatabase().account;
     account = PrivateKeyAccount.generateNew();
 
     // This suite's mock gift wraps (`createMockGiftWrap`) carry a fake
@@ -109,7 +96,7 @@ describe("InviteManager", () => {
     // default (real) verifier against genuinely signed events.
     inviteManager = new InviteManager({
       signer: account.signer,
-      store,
+      database: storage,
       network: new MockNetwork(),
       verifyEvent: fakeVerifyEvent,
     });
@@ -131,7 +118,7 @@ describe("InviteManager", () => {
       expect(received[0]).toEqual(giftWrap);
 
       // Check it's marked as seen
-      const seenIds = await getSeenIds(store);
+      const seenIds = await getSeenIds(storage);
       expect(seenIds).toContain(giftWrap.id);
     });
 
@@ -264,7 +251,7 @@ describe("InviteManager", () => {
       const unread: UnreadInvite = createMockWelcomeRumor("rumor-1", "sender");
       const id = "test-id-1";
 
-      await store.setItem(`unread:${id}`, { type: "unread", rumor: unread });
+      await putUnread(storage, id, unread);
 
       const unreadBefore = await inviteManager.getUnread();
       expect(unreadBefore).toHaveLength(1);
@@ -278,10 +265,7 @@ describe("InviteManager", () => {
     it("should emit read event", async () => {
       const unread: UnreadInvite = createMockWelcomeRumor("rumor-1", "sender");
 
-      await store.setItem(`unread:${unread.id}`, {
-        type: "unread",
-        rumor: unread,
-      });
+      await putUnread(storage, unread.id, unread);
 
       let eventEmitted = false;
       let emittedId = "";
@@ -302,10 +286,7 @@ describe("InviteManager", () => {
       // Manually add an unread invite
       const unread: UnreadInvite = createMockWelcomeRumor("rumor-1", "sender");
 
-      await store.setItem(`unread:${unread.id}`, {
-        type: "unread",
-        rumor: unread,
-      });
+      await putUnread(storage, unread.id, unread);
 
       const generator = inviteManager.watchUnread();
       const { value } = await generator.next();
@@ -318,10 +299,7 @@ describe("InviteManager", () => {
       // Add an unread invite
       const unread: UnreadInvite = createMockWelcomeRumor("rumor-1", "sender");
 
-      await store.setItem(`unread:${unread.id}`, {
-        type: "unread",
-        rumor: unread,
-      });
+      await putUnread(storage, unread.id, unread);
 
       const generator = inviteManager.watchUnread();
 
@@ -459,7 +437,7 @@ describe("InviteManager", () => {
       expect(unreadAfter).toHaveLength(0);
 
       // Seen index should NOT be cleared
-      const seenIds = await getSeenIds(store);
+      const seenIds = await getSeenIds(storage);
       expect(seenIds).toContain(giftWrap.id);
     });
   });
@@ -471,12 +449,15 @@ describe("InviteManager", () => {
 
       await inviteManager.ingestEvent(giftWrap);
 
-      const seenBefore = await getSeenIds(store);
+      const seenBefore = await getSeenIds(storage);
       expect(seenBefore).toContain(giftWrap.id);
 
+      // A received row is itself the seen marker; clearing stored invites
+      // leaves only the seen tombstone, which clearSeen removes.
+      await inviteManager.clear();
       await inviteManager.clearSeen();
 
-      const seenAfter = await getSeenIds(store);
+      const seenAfter = await getSeenIds(storage);
       expect(seenAfter).toHaveLength(0);
     });
   });
@@ -509,7 +490,7 @@ describe("InviteManager", () => {
       const localAccount = PrivateKeyAccount.generateNew();
       const manager = new InviteManager({
         signer: localAccount.signer,
-        store: new MemoryBackend<StoredInviteEntry>(),
+        database: memoryDatabase().account,
         network: new MockNetwork(),
         // default (real) verifyEvent
       });
@@ -535,7 +516,7 @@ describe("InviteManager", () => {
       const localAccount = PrivateKeyAccount.generateNew();
       const manager = new InviteManager({
         signer: localAccount.signer,
-        store: new MemoryBackend<StoredInviteEntry>(),
+        database: memoryDatabase().account,
         network: new MockNetwork(),
         verifyEvent: fakeVerifyEvent,
       });
@@ -571,7 +552,7 @@ describe("InviteManager", () => {
     function makeRealVerifierManager(): InviteManager {
       return new InviteManager({
         signer: PrivateKeyAccount.generateNew().signer,
-        store: new MemoryBackend<StoredInviteEntry>(),
+        database: memoryDatabase().account,
         network: new MockNetwork(),
         // default (real) verifyEvent
       });

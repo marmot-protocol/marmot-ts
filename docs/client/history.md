@@ -1,100 +1,85 @@
-# History
+# Message store
 
-MLS does not store messages: once a message is decrypted, it is gone unless you keep it. Configure a history backend and every group gets a `group.history` that records sent and received messages, so you can query them, render a live timeline, and page through older messages.
+Every group exposes `group.store`, an applesauce `AsyncRumorStore` backed by its database's `messages` table. Use applesauce directly for queries, models, and RxJS subscriptions.
 
-History is local storage on this device. It is separate from what relays retain: relays only hold encrypted kind 445 events, and old events can't be decrypted again once the group has moved far enough past their epoch. Keep plaintext history if you want messages to survive restarts.
+Group sync and local sends persist accepted rumors atomically with MLS state, delivery evidence, and processed wrappers. The store receives insertion and removal notifications after the transaction commits. A failed transaction does not change the live timeline.
 
-## Wire history into the client
-
-Pass a `historyFactory` to `MarmotClient`. `GroupRumorHistory.makeFactory` builds one from a per-group backend, and `KeyValueRumorHistoryBackend` adapts any [key-value store](/client/storage):
-
-```typescript
-import { GroupRumorHistory, MarmotClient } from "@internet-privacy/marmot-ts";
-import {
-  InMemoryKeyValueStore,
-  KeyValueRumorHistoryBackend,
-} from "@internet-privacy/marmot-ts/extra";
-import type { Rumor } from "applesauce-common/helpers/gift-wrap";
-
-const historyFactory = GroupRumorHistory.makeFactory(
-  () => new KeyValueRumorHistoryBackend(new InMemoryKeyValueStore<Rumor>()),
-);
-
-const client = new MarmotClient({
-  signer,
-  network,
-  groupStateStore,
-  keyPackageStore,
-  historyFactory,
-});
-```
-
-Give each group its own store (for example, a key prefix derived from the group ID) so groups can't read or clear each other's messages. `makeKeyValueRumorHistoryFactory(storeFor)` from `/extra` is a shorthand for the same wiring.
-
-You never save messages yourself: the group writes every sent message and every received application message to its history.
+History is local to this device and survives restarts with a durable [database](/client/storage). Relay backfill fetches encrypted messages through group sync; the rumor store loads already-decrypted messages from local storage. Fetching a wrapper again cannot guarantee recovery after its message ratchet keys have been consumed.
 
 ## Query messages
 
-`queryRumors` takes Nostr filters and returns rumors newest first:
-
 ```typescript
-const recent = await group.history.queryRumors({ kinds: [9], limit: 50 });
+const recent = await group.store.getTimeline({ kinds: [9], limit: 50 });
+const message = await group.store.getEvent(rumorId);
 ```
+
+Queries support Nostr filters, including IDs, authors, kinds, tag filters, and search. Database timelines are newest first, with IDs ascending for equal timestamps. Read `group.database.deliveries` for transport, epoch, and branch attribution.
 
 ## Live timeline
 
-`subscribe(filters?, { signal }?)` is an async generator that yields the current matching rumors, then yields a fresh list whenever a matching message is saved, a message is removed, or history is cleared. It is the natural source for a chat view:
-
 ```typescript
-const controller = new AbortController();
-
-for await (const rumors of group.history.subscribe(
-  { kinds: [9], limit: 100 },
-  { signal: controller.signal },
-)) {
-  renderTimeline(rumors); // newest first
-}
+const subscription = group.store
+  .timeline({ kinds: [9], limit: 100 })
+  .subscribe({
+    next: (rumors) => renderTimeline(rumors),
+    error: (error) => reportError(error),
+  });
 
 // On unmount:
-controller.abort();
+subscription.unsubscribe();
 ```
 
-Each update is a complete re-query, so replace your rendered list rather than appending to it. Several changes may arrive as one update. See [UI frameworks](/client/ui-frameworks) for wiring generators into React and other frameworks.
+Applesauce loads the initial timeline from the database and then applies live changes. Replace the rendered snapshot on each emission. `limit` bounds the initial query, not a fixed-size live window: new rumors can grow the timeline, and removals do not fetch older rows to fill it. Live timestamp ties follow applesauce's encounter ordering.
+
+In React, use applesauce's `use$`:
+
+```tsx
+const messages = use$(
+  () => group.store.timeline({ kinds: [9], limit: 100 }),
+  [group],
+);
+```
+
+`insert$`, `remove$`, `update$`, `event()`, and applesauce models are also available. Unloading the group disposes its store; accepting a re-invitation on the existing group preserves the store instance.
 
 ## Load older messages
 
-`createPaginatedLoader(filter?)` yields one page per call, walking backwards in time (50 per page unless the filter sets `limit`):
+Use `getTimeline()` with `until` for local pagination. Time bounds are inclusive. Before moving below a boundary timestamp, query that entire second without a limit, then deduplicate by rumor ID:
 
 ```typescript
-const loader = group.history.createPaginatedLoader({ kinds: [9], limit: 30 });
-
-async function loadOlder() {
-  const { value: page, done } = await loader.next();
-  if (!done && page) prependToTimeline(page);
-}
+const boundary = await group.store.getTimeline({
+  kinds: [9],
+  since: oldestTimestamp,
+  until: oldestTimestamp,
+});
+const older = await group.store.getTimeline({
+  kinds: [9],
+  until: oldestTimestamp - 1,
+  limit: 50,
+});
+mergeById([...boundary, ...older]);
 ```
 
-Pages are snapshots. If a message is later retracted, a page you already rendered will still contain it; refresh from `subscribe` or re-query.
+This avoids skipping messages sharing the boundary second. Separate historical queries return snapshots; subscribe to `remove$` to retract messages from an application-owned paginated collection.
 
-## Remove or purge messages
+## Retractions and retention
 
-```typescript
-await group.history.removeMessage(rumorId); // remove one message by rumor ID
-await group.history.purgeMessages(); // clear the group's history
-```
+A group's disappearing-message setting applies to local history. Each message uses the duration from the MLS epoch in which it was sent, measured from the rumor's `created_at`. Changing or disabling the timer does not change existing deadlines. Loaded groups clean up expired messages even when idle; unloaded groups catch up when reopened. Subscribe to `remove$` to retract expired messages from an application-owned collection.
 
-`GroupRumorHistory` emits `rumor`, `removed`, and `cleared` events after each successful change. If a history write fails, the group emits `historyError`:
+This policy is separate from Nostr event tags: ingestion does not run NIP-09 deletion or NIP-40 expiry as extra database mutations. Timeline models select the current replaceable version by default; use `{ includeOldVersion: true }` when needed.
 
-```typescript
-group.on("historyError", (error) => reportError(error));
-```
+For older databases, a deadline can be recovered only when the original authenticated epoch policy and its delivery can still be identified. A history-only legacy rumor without that evidence is left unchanged; the current timer cannot tell you when an older message should have expired.
 
-Destroying a group (`group.destroy()`, `client.groups.destroy()`, or a successful `client.groups.leave()`) purges its history, and so does a group being disbanded. If you want to keep messages from such groups, copy them out first.
+Fork resolution removes a rumor only when no remaining accepted delivery supports it. Database notifications invalidate the store's cache and update live timelines. See [fork retractions](/client/messages#handle-fork-retractions).
 
-## Retracted messages
+Destroying a group purges its messages; disbanded groups and groups you were removed from keep their history until messages expire. `group.store` is a local data API: calling `add()` does not send an MLS message. Use the group's send APIs for authenticated messages.
 
-When fork resolution withdraws a message, the library removes it from history and open `subscribe` timelines refresh automatically. See [fork retractions](/client/messages#handle-fork-retractions) for what else your app should update.
+## Migration from group history
 
-## Custom backends
+- Replace `group.history` and `group.history.store` with `group.store`.
+- Replace `queryRumors(filters)` with `getTimeline(filters)`.
+- Replace `subscribe()` async generators with `timeline()` Observables and unsubscribe on cleanup.
+- Replace `createPaginatedLoader()` with application-owned database queries.
+- Replace history's `rumor` / `removed` / `cleared` events with store streams. `remove$` carries a rumor, including during purge.
 
-To store messages elsewhere (SQLite, IndexedDB with indexes, a server), implement `GroupRumorHistoryBackend`: `queryRumors` (newest first, honoring filters and `limit`), `addRumor`, `removeRumor` (idempotent), and `clear`. Key rumors by `id` so relay backfill overwrites rather than duplicates. See the [API reference](pathname:///reference/index.html) for the interface.
+`BaseGroupHistory`, `GroupRumorHistory`, `GroupHistoryFactory`, `GroupSessionHistory` and `makeKeyValueRumorHistoryFactory` are removed. `RumorDatabase` implements the applesauce database interface and exposes `inserted$` / `removed$`. Custom writes that need live notifications must use its wrapped `database.transaction()` (or `group.database.transaction()`), not the original unwrapped connection. Notifications are local to that connection, not a cross-tab change feed.

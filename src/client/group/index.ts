@@ -1,6 +1,7 @@
 export * as Proposals from "./proposals/index.js";
 export * from "./application-message.js";
 export * from "./invite.js";
+export * from "./commit-history.js";
 export * from "./fork-tree-view.js";
 export type {
   GroupHistoryTree,
@@ -30,9 +31,8 @@ export type {
   GroupImageSnapshotIdentity,
 } from "../../core/group-image.js";
 export type { GroupPublishResult as GroupImagePublicationResult } from "../session/group-effects.js";
-export * from "./group-media-store.js";
+
 export * from "./marmot-group.js";
-export * from "./group-rumor-history.js";
 export type { WelcomeRecipient } from "../transport/nostr/welcome-delivery.js";
 
 export * from "./media-transfer.js";

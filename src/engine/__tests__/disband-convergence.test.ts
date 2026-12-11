@@ -14,12 +14,51 @@ import { testAccount } from "../../__tests__/helpers/test-accounts.js";
 import { createCredential } from "../../core/credential.js";
 import { createSimpleGroup } from "../../core/group.js";
 import { generateKeyPackage } from "../../core/key-package.js";
-import { InMemoryKeyValueStore } from "../../extra/in-memory-key-value-store.js";
+import { memoryGroupDatabase } from "../../__tests__/helpers/database.js";
+import { groupTreeStore } from "../../client/storage/database/group-batch.js";
+import type {
+  GroupTransaction,
+  MarmotGroupDatabase,
+} from "../../client/storage/database/types.js";
+import type { DisbandRecordStore } from "../disband-request.js";
 import { MarmotGroupEngine } from "../group-engine.js";
 import { GroupHistoryTree } from "../history-tree.js";
 import { MarmotGroup } from "../../client/group/marmot-group.js";
 import { MockNetwork } from "../../__tests__/helpers/mock-network.js";
 import type { GroupPeeler } from "../types.js";
+
+/** The engine's disband records over a group database, as a session keeps them. */
+function disbandStore(database: MarmotGroupDatabase): DisbandRecordStore {
+  return {
+    load: async () => {
+      const record = await database.group();
+      const candidates = await database.disbandCandidates.all();
+      return {
+        request: record.disbandRequest,
+        convergence: record.disbandConvergence && {
+          ...record.disbandConvergence,
+          candidates,
+        },
+      };
+    },
+    saveRequest: (request) =>
+      database.transaction((tx) =>
+        tx.updateGroup({ disbandRequest: request && { ...request } }),
+      ),
+    saveConvergence: (convergence) =>
+      database.transaction(async (tx) => {
+        await tx.disbandCandidates.clear();
+        if (!convergence) {
+          await tx.updateGroup({ disbandConvergence: null });
+          return;
+        }
+        const { candidates, ...pass } = convergence;
+        await tx.updateGroup({ disbandConvergence: pass });
+        for (const candidate of candidates)
+          await tx.disbandCandidates.put({ ...candidate });
+      }),
+  };
+}
 
 describe("bounded disband convergence", () => {
   it("holds its locally acknowledged disband at the parent until cutoff", async () => {
@@ -65,7 +104,7 @@ describe("bounded disband convergence", () => {
       peeler,
       now: () => nowMs,
       settlementQuiescenceMs: 1_000,
-      lifecycleStore: new InMemoryKeyValueStore<Uint8Array>(),
+      storage: disbandStore(memoryGroupDatabase()),
     });
     const pending = await engine.requestDisband();
     if (pending?.kind !== "groupEvolution") throw new Error("expected commit");
@@ -111,8 +150,9 @@ describe("bounded disband convergence", () => {
       },
       idOf: (envelope) => envelope.id,
     };
-    const lifecycleStore = new InMemoryKeyValueStore<Uint8Array>();
-    const rewindStore = new InMemoryKeyValueStore<Uint8Array>();
+    const database = memoryGroupDatabase();
+    const storage = disbandStore(database);
+    const treeStore = groupTreeStore(database);
     let nowMs = 50;
     const first = new MarmotGroupEngine({
       state: clientState,
@@ -120,9 +160,9 @@ describe("bounded disband convergence", () => {
       peeler,
       now: () => nowMs,
       settlementQuiescenceMs: 1_000,
-      lifecycleStore,
+      storage,
     });
-    first.history.bindStore(rewindStore);
+    first.history.bindStore(treeStore);
     const staged = await first.requestDisband();
     if (staged?.kind !== "groupEvolution") throw new Error("expected commit");
     first.confirmPublished(staged.pending);
@@ -131,7 +171,7 @@ describe("bounded disband convergence", () => {
     await first.persistDisbandConvergence();
 
     const tree = await GroupHistoryTree.load(
-      rewindStore,
+      treeStore,
       bytesToHex(clientState.groupContext.groupId),
     );
     if (!tree) throw new Error("expected history");
@@ -142,7 +182,7 @@ describe("bounded disband convergence", () => {
       historyTree: tree,
       now: () => nowMs,
       settlementQuiescenceMs: 1_000,
-      lifecycleStore,
+      storage,
     });
     await restored.disbandRequest();
     expect(restored.lifecycle).toBe("Recovering");
@@ -173,26 +213,31 @@ describe("bounded disband convergence", () => {
       "Write ahead",
       { adminPubkeys: [admin], relays: ["wss://relay.test"] },
     );
-    const lifecycleStore = new InMemoryKeyValueStore<Uint8Array>();
-    const backing = new InMemoryKeyValueStore<Uint8Array>();
+    const database = memoryGroupDatabase();
     let failHistory = true;
-    const rewindStore = {
-      getItem: (key: string) => backing.getItem(key),
-      setItem: async (key: string, value: Uint8Array) => {
-        if (failHistory) {
+    const transaction = database.transaction.bind(database);
+    // Fail the first transaction that writes history rows, after its writes.
+    database.transaction = <T>(fn: (tx: GroupTransaction) => Promise<T>) =>
+      transaction(async (tx) => {
+        let wroteTree = false;
+        const result = await fn({
+          ...tx,
+          history: {
+            ...tx.history,
+            put: (row) => {
+              wroteTree = true;
+              return tx.history.put(row);
+            },
+          },
+        });
+        if (failHistory && wroteTree) {
           failHistory = false;
           throw new Error("injected history crash");
         }
-        return backing.setItem(key, value);
-      },
-      removeItem: (key: string) => backing.removeItem(key),
-      clear: () => backing.clear(),
-      keys: () => backing.keys(),
-    };
+        return result;
+      });
     const options = {
-      store: new InMemoryKeyValueStore<Uint8Array>(),
-      lifecycleStore,
-      rewindStore,
+      database,
       signer: adminAccount.signer,
       ciphersuite,
       network: new MockNetwork(["wss://relay.test"]),
@@ -212,9 +257,12 @@ describe("bounded disband convergence", () => {
       Number(clientState.groupContext.epoch),
     );
     await restored.save(true);
-    expect((await backing.keys()).some((key) => key.includes("/commit/"))).toBe(
-      true,
+    const persisted = await GroupHistoryTree.load(
+      groupTreeStore(database),
+      bytesToHex(clientState.groupContext.groupId),
     );
+    // A committed (non-root) node was persisted.
+    expect(persisted!.size).toBeGreaterThan(1);
   });
   it("holds a valid linear disband until cutoff and terminalizes only its selected branch", async () => {
     const adminAccount = testAccount(6);
@@ -298,7 +346,7 @@ describe("bounded disband convergence", () => {
       state: add.newState,
       ciphersuite,
       peeler,
-      lifecycleStore: new InMemoryKeyValueStore<Uint8Array>(),
+      storage: disbandStore(memoryGroupDatabase()),
     });
     const candidate = await author.requestDisband();
     if (candidate?.kind !== "groupEvolution")

@@ -10,13 +10,13 @@ Run through this list before shipping a Marmot app. Each item links to the page 
 
 ## Storage
 
-- [ ] **Persist every store**, not just the two required ones. Then check `client.ingestPersistence.kind === "durable"`. [Storage](/client/storage#the-stores-marmotclient-uses)
-- [ ] **Protect `keyPackageStore` like a signing key.** `EncryptedKeyValueStore` is a demo, not at-rest encryption. [Storage](/client/storage#encrypt-a-store-demo-only)
-- [ ] **Isolate all stores for each account**, and run one client per account. [Multi-account](/client/multi-account)
+- [ ] **Use a durable `database`** (`indexedDBDatabase` or `sqliteDatabase`, or your own adapter with all-or-nothing transactions). In-memory history and state can't be recovered after a restart. [Storage](/client/storage)
+- [ ] **Encrypt storage at rest.** It holds MLS secrets and key package private keys; use SQLCipher, an encrypted file system or an encrypting IndexedDB wrapper. [Storage](/client/storage#encryption-at-rest)
+- [ ] **Isolate storage for each account**, and run one client per account. [Multi-account](/client/multi-account)
 
 ## Sync and messaging
 
-- [ ] **Use `client.groups.connectAll()` to receive group traffic.** Don't write your own subscription, because `connectAll()` handles verification, deduplication and ordering. [Messages](/client/messages#receive-messages-with-connectall)
+- [ ] **Use `client.groups.connectAll()` or `connect()` to receive group traffic.** Don't write your own subscription, because they handle verification, deduplication, ordering and relay changes. With many groups, keep only the ones in use live. [Messages](/client/messages#receive-messages-with-connectall), [Groups](/client/groups#keep-only-recent-groups-live)
 - [ ] **Make your network adapter's `request` reject on failure.** A resolved empty array is treated as "no more history", so swallowed errors silently skip messages. [Network](/client/network#the-contract)
 - [ ] **Self-update after joining.** Once the group has caught up, call `group.selfUpdate()`, then rotate the key package that was used. [Invites](/client/invites#after-joining)
 - [ ] **Let convergence settle.** Sends are queued while the group resolves concurrent commits. Don't retry them yourself, and use the client's commit APIs rather than editing group state, because commits are published before they are applied. [Messages](/client/messages#sends-wait-while-the-group-settles)
@@ -30,5 +30,5 @@ Run through this list before shipping a Marmot app. Each item links to the page 
 
 ## Lifecycle
 
-- [ ] **Clean up.** Abort watchers with `signal`, `unsubscribe()` your `connectAll()` and `listen()` handles, and unload groups when switching accounts. [UI frameworks](/client/ui-frameworks#cancel-watchers-with-signal)
+- [ ] **Clean up.** Call `client.dispose()` when replacing a client or switching accounts to release its groups and group connections. Abort caller-owned watchers with `signal` and `unsubscribe()` invite `listen()` handles; close injected storage and transport separately when no longer needed. [UI frameworks](/client/ui-frameworks#cancel-watchers-with-signal)
 - [ ] **Remove legacy groups.** A group that doesn't require the `0x8009` account identity proof reports `group.profileSupport.kind === "unsupported"`. It can't send, receive or be joined, so offer to `destroy()` it. [Groups](/client/groups#load-unload-and-destroy-groups)

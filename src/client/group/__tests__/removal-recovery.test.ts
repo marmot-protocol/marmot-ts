@@ -14,15 +14,13 @@ import {
 } from "ts-mls";
 import { describe, expect, it, vi } from "vitest";
 import type { EventSigner } from "applesauce-core";
-import { GroupRegistry } from "../../group-registry.js";
+import { GroupRegistry } from "../../storage/group-registry.js";
 import { MarmotGroup } from "../marmot-group.js";
-import { removalEvidenceKey } from "../../session/group-session.js";
 import type { NostrNetworkInterface } from "../../nostr-interface.js";
 import { testAccount } from "../../../__tests__/helpers/test-accounts.js";
 import {
   deserializeClientState,
   serializeClientState,
-  type SerializedClientState,
 } from "../../../core/client-state.js";
 import {
   commitDigest,
@@ -33,7 +31,22 @@ import { createCredential } from "../../../core/credential.js";
 import { createGroupEvent } from "../../../core/group-message.js";
 import { createSimpleGroup } from "../../../core/group.js";
 import { generateKeyPackage } from "../../../core/key-package.js";
-import { InMemoryKeyValueStore } from "../../../extra/in-memory-key-value-store.js";
+import {
+  memoryDatabase,
+  memoryGroupDatabase,
+} from "../../../__tests__/helpers/database.js";
+import {
+  groupRecordStore,
+  groupTreeStore,
+  type GroupRecordStore,
+} from "../../storage/database/group-batch.js";
+import type {
+  GroupRecordUpdate,
+  GroupTransaction,
+  MarmotDatabase,
+  MarmotGroupDatabase,
+  RemovalRecord,
+} from "../../storage/database/types.js";
 import { GroupHistoryTree } from "../../../engine/history-tree.js";
 import { MarmotGroupEngine } from "../../../engine/group-engine.js";
 import { NostrGroupPeeler } from "../nostr-peeler.js";
@@ -63,13 +76,123 @@ const network: NostrNetworkInterface = {
     throw new Error("no relay lookup expected");
   },
 };
+/** One recorded write inside a group transaction. */
+type StorageOp = {
+  /** A table name, or `group` for the group record and publication. */
+  table: string;
+  method: string;
+  args: unknown[];
+  /** Group record updates only. */
+  update?: GroupRecordUpdate;
+};
+const ROLLBACK = new Error("rollback");
+const READS = new Set([
+  "get",
+  "all",
+  "query",
+  "byRumor",
+  "byState",
+  "countByRumor",
+  "withEvidence",
+  "getSyncPairs",
+  "group",
+  "publication",
+]);
+type Methods = Record<string, (...args: unknown[]) => Promise<unknown>>;
+/** Proxies a transaction, recording every write before forwarding it. */
+function recording(tx: GroupTransaction, ops: StorageOp[]): GroupTransaction {
+  const record =
+    (table: string, method: string, target: Methods) =>
+    (...args: unknown[]) => {
+      if (!READS.has(method)) {
+        const op: StorageOp = { table, method, args };
+        if (method === "updateGroup") op.update = args[0] as GroupRecordUpdate;
+        ops.push(op);
+      }
+      return target[method](...args);
+    };
+  const proxy: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(tx)) {
+    if (typeof value === "function")
+      proxy[key] = record("group", key, tx as unknown as Methods);
+    else {
+      const table: Record<string, unknown> = {};
+      for (const method of Object.keys(value as object))
+        table[method] = record(key, method, value as Methods);
+      proxy[key] = table;
+    }
+  }
+  return proxy as unknown as GroupTransaction;
+}
+/** Replays recorded writes, taking each group record update from the op itself. */
+async function replay(tx: GroupTransaction, ops: readonly StorageOp[]) {
+  for (const op of ops) {
+    if (op.table === "group") {
+      const args = op.update ? [op.update] : op.args;
+      await (tx as unknown as Methods)[op.method](...args);
+    } else
+      await (tx as unknown as Record<string, Methods>)[op.table][op.method](
+        ...op.args,
+      );
+  }
+}
+type WriteHook = (
+  ops: readonly StorageOp[],
+  write: () => Promise<void>,
+) => Promise<void>;
+/**
+ * A group database whose transactions can be intercepted: the hook sees the
+ * writes a transaction would make (a dry run that rolls back) and decides
+ * whether and how to commit them.
+ */
+class InterceptedDatabase {
+  hook: WriteHook | undefined;
+  readonly inner: MarmotGroupDatabase = memoryGroupDatabase();
+  readonly database: MarmotGroupDatabase;
+  constructor() {
+    const inner = this.inner;
+    this.database = {
+      group: () => inner.group(),
+      publication: () => inner.publication(),
+      history: inner.history,
+      disbandCandidates: inner.disbandCandidates,
+      wrappers: inner.wrappers,
+      effects: inner.effects,
+      backfill: inner.backfill,
+      messages: inner.messages,
+      messageRetention: inner.messageRetention,
+      deliveries: inner.deliveries,
+      mediaSecrets: inner.mediaSecrets,
+      mediaSecretRefs: inner.mediaSecretRefs,
+      close: async () => {},
+      transaction: async <T>(fn: (tx: GroupTransaction) => Promise<T>) => {
+        const hook = this.hook;
+        if (!hook) return inner.transaction(fn);
+        const ops: StorageOp[] = [];
+        try {
+          await inner.transaction(async (tx) => {
+            await fn(recording(tx, ops));
+            throw ROLLBACK;
+          });
+        } catch (error) {
+          if (error !== ROLLBACK) throw error;
+        }
+        let result!: T;
+        await hook(ops, async () => {
+          result = await inner.transaction(fn);
+        });
+        return result;
+      },
+    };
+  }
+  /** Commits recorded writes directly. */
+  apply(ops: readonly StorageOp[]): Promise<void> {
+    return this.inner.transaction((tx) => replay(tx, ops));
+  }
+}
 function registry(f: Awaited<ReturnType<typeof fixture>>, horizon = 5) {
   return new GroupRegistry({
-    store: f.store,
-    ingestStateStore: f.lifecycleStore,
-    lifecycleStore: f.lifecycleStore,
-    rewindStore: f.rewindStore,
-    removedMarkerStore: f.removedMarkerStore,
+    database: f.database,
     signer: { getPublicKey: async () => f.member.pubkey } as EventSigner,
     network,
     convergencePolicy: {
@@ -80,9 +203,7 @@ function registry(f: Awaited<ReturnType<typeof fixture>>, horizon = 5) {
 }
 async function realize(f: Awaited<ReturnType<typeof fixture>>) {
   const group = new MarmotGroup(copy(f.session.state), {
-    store: f.store,
-    lifecycleStore: f.lifecycleStore,
-    removedMarkerStore: f.removedMarkerStore,
+    database: f.db.database,
     ciphersuite: f.impl,
     signer: { getPublicKey: async () => f.member.pubkey } as EventSigner,
     network,
@@ -93,6 +214,52 @@ async function realize(f: Awaited<ReturnType<typeof fixture>>) {
   await group.realizeRemovalIfNeeded();
   expect(removed).toHaveBeenCalledOnce();
   group.dispose();
+}
+type Fixture = Awaited<ReturnType<typeof fixture>>;
+type WriteKind = "authority" | "snapshot" | "release";
+/** Classifies a storage write by the removal-recovery step it commits. */
+function writeKind(
+  _f: Fixture,
+  ops: readonly StorageOp[],
+): WriteKind | undefined {
+  const updates = ops.flatMap((op) => (op.update ? [op.update] : []));
+  // Marker and attribution are released together in one atomic batch.
+  if (updates.some((update) => update.removed === null)) return "release";
+  if (updates.some((update) => update.state instanceof Uint8Array))
+    return "snapshot";
+  if (updates.some((update) => update.removal?.recoveryPending))
+    return "authority";
+  return undefined;
+}
+/** Routes every write of the fixture storage through `onWrite`; returns a restore. */
+function interceptWrites(
+  f: Fixture,
+  onWrite: (
+    kind: WriteKind | undefined,
+    write: () => Promise<void>,
+    ops: readonly StorageOp[],
+  ) => Promise<void>,
+): () => void {
+  const previous = f.db.hook;
+  f.db.hook = (ops, write) => onWrite(writeKind(f, ops), write, ops);
+  return () => {
+    f.db.hook = previous;
+  };
+}
+/** Fails the first write of `kind`, optionally after it was forwarded. */
+function failOnce(
+  f: Fixture,
+  kind: WriteKind,
+  message: string,
+  forward = false,
+): () => void {
+  let armed = true;
+  return interceptWrites(f, async (hit, write) => {
+    if (!armed || hit !== kind) return write();
+    armed = false;
+    if (forward) await write();
+    throw new Error(message);
+  });
 }
 async function fixture(depth = 2, losing = false, highRemoval = false) {
   const admin = testAccount(6),
@@ -176,17 +343,19 @@ async function fixture(depth = 2, losing = false, highRemoval = false) {
     state: added.newState,
     ciphersuite: impl,
   });
-  const store = new InMemoryKeyValueStore<SerializedClientState>();
-  const rewindStore = new InMemoryKeyValueStore<Uint8Array>();
-  const lifecycleStore = new InMemoryKeyValueStore<Uint8Array>();
-  const removedMarkerStore = new InMemoryKeyValueStore<boolean>();
+  const id = bytesToHex(parent.groupContext.groupId);
+  const db = new InterceptedDatabase();
+  const account = memoryDatabase().account;
+  await account.transaction((tx) => tx.groups.put({ id, status: "active" }));
+  const database: MarmotDatabase = {
+    account,
+    groups: { open: async () => db.database, drop: async () => {} },
+  };
+  const storage: GroupRecordStore = groupRecordStore(db.database);
   const session = new GroupSession({
     state: copy(parent),
     ciphersuite: impl,
-    store,
-    rewindStore,
-    lifecycleStore,
-    removedMarkerStore,
+    database: db.database,
   });
   let adminTip = copy(added.newState),
     memberTip = copy(parent);
@@ -237,12 +406,14 @@ async function fixture(depth = 2, losing = false, highRemoval = false) {
   const removed = results.find((result) => result.kind === "removed")!;
   // Persist the actual tombstone and reload the independent retained tree.
   await session.save(true);
-  tree.bindStore(rewindStore);
+  tree.bindStore(groupTreeStore(db.database));
   await tree.flush();
-  const id = bytesToHex(parent.groupContext.groupId);
-  const restartedTree = (await GroupHistoryTree.load(rewindStore, id))!;
+  const restartedTree = (await GroupHistoryTree.load(
+    groupTreeStore(db.database),
+    id,
+  ))!;
   const engine = new MarmotGroupEngine({
-    state: deserializeClientState((await store.getItem(id))!),
+    state: deserializeClientState((await storage.get()).state!),
     ciphersuite: impl,
     peeler: new NostrGroupPeeler(impl),
     historyTree: restartedTree,
@@ -260,10 +431,9 @@ async function fixture(depth = 2, losing = false, highRemoval = false) {
     memberTip,
     adminTip,
     tree: restartedTree,
-    store,
-    rewindStore,
-    lifecycleStore,
-    removedMarkerStore,
+    storage,
+    db,
+    database,
     member,
     id,
     removal,
@@ -459,12 +629,9 @@ describe("authenticated retained-anchor removal recovery", () => {
     const one = await fixture(1);
     const legacy = { ...one.removed.removalAttribution!, version: 1 as const };
     delete legacy.removingCommitter;
-    await one.lifecycleStore.setItem(
-      removalEvidenceKey(one.id),
-      new TextEncoder().encode(
-        JSON.stringify({ ...legacy, notificationState: "delivered" }),
-      ),
-    );
+    await one.storage.update({
+      removal: { ...legacy, notificationState: "delivered" },
+    });
     const loaded = registry(one);
     expect((await loaded.get(one.id)).status).toBe("removed");
     loaded.untrack(one.id);
@@ -559,7 +726,6 @@ describe("durable removal recovery activation", () => {
   it("checkpoints exact pending removal lineage before releasing recovery authority", async () => {
     const f = await fixture(7);
     const ancientMedia = new GroupMediaService({
-      media: undefined,
       getState: () => f.parent,
       getCiphersuite: () => f.impl,
     });
@@ -572,16 +738,20 @@ describe("durable removal recovery activation", () => {
     await realize(f);
     const r = registry(f);
     const loaded = await r.load(f.id);
-    const fault = vi
-      .spyOn(f.removedMarkerStore, "removeItem")
-      .mockRejectedValueOnce(new Error("marker pending"));
+    const restore = failOnce(f, "release", "marker pending");
     await expect(loaded.session.finishRemovalRecovery()).rejects.toThrow(
       "marker pending",
     );
-    fault.mockRestore();
+    restore();
     expect(loaded.session.removalBlocked).toBe(true);
     await loaded.session.save(true);
-    expect((await f.rewindStore.getItem(`${f.id}/meta`))![0] === 2).toBe(true);
+    // The exact pending lineage stays durable down to the removal parent.
+    const record = await f.storage.get();
+    expect(record.removed).toBe(true);
+    expect(record.removal?.recoveryPending).toBeDefined();
+    expect(
+      await f.db.inner.history.get(bytesToHex(f.parent.confirmationTag)),
+    ).toBeDefined();
     expect(
       await loaded.session.historyTree.stateAt(
         bytesToHex(f.parent.confirmationTag),
@@ -609,7 +779,6 @@ describe("durable removal recovery activation", () => {
         );
       }
       const receiver = new GroupMediaService({
-        media: undefined,
         getState: () => restored.state,
         getCiphersuite: () => f.impl,
         getRetainedStates: () => restored.session.retainedStates(),
@@ -666,44 +835,17 @@ describe("durable removal recovery activation", () => {
     f.session.dispose();
     f.engine.dispose();
   });
-  for (const boundary of ["canonical", "marker", "attribution"] as const)
+  // The marker and attribution are released in one atomic batch.
+  for (const boundary of ["snapshot", "release"] as const)
     for (const forward of [false, true])
       it(`preserves genuine finite removal recovery across two restarts at ${boundary} forwarding=${forward}`, async () => {
         const f = await fixture(7);
         await realize(f);
         const loaded = await registry(f).load(f.id);
-        let armed = true;
-        async function fault<T>(write: () => Promise<T>): Promise<T> {
-          if (!armed) return write();
-          armed = false;
-          if (forward) await write();
-          throw new Error("recovery interruption");
-        }
-        const stateWrite = f.store.setItem.bind(f.store);
-        const markerDelete = f.removedMarkerStore.removeItem.bind(
-          f.removedMarkerStore,
-        );
-        const attributionDelete = f.lifecycleStore.removeItem.bind(
-          f.lifecycleStore,
-        );
-        if (boundary === "canonical")
-          f.store.setItem = async (key, bytes) => {
-            return fault(() => stateWrite(key, bytes));
-          };
-        if (boundary === "marker")
-          f.removedMarkerStore.removeItem = async (key) => {
-            await fault(() => markerDelete(key));
-          };
-        if (boundary === "attribution")
-          f.lifecycleStore.removeItem = async (key) => {
-            if (key === removalEvidenceKey(f.id))
-              await fault(() => attributionDelete(key));
-            else await attributionDelete(key);
-          };
+        const restore = failOnce(f, boundary, "recovery interruption", forward);
         await expect(loaded.session.finishRemovalRecovery()).rejects.toThrow(
           "recovery interruption",
         );
-        expect(armed).toBe(false);
         expect(loaded.session.removalBlocked).toBe(true);
         expect(
           await loaded.session.historyTree.stateAt(
@@ -711,9 +853,7 @@ describe("durable removal recovery activation", () => {
           ),
         ).toBeDefined();
         loaded.dispose();
-        f.store.setItem = stateWrite;
-        f.removedMarkerStore.removeItem = markerDelete;
-        f.lifecycleStore.removeItem = attributionDelete;
+        restore();
         for (let restart = 0; restart < 2; restart++) {
           const restored = await registry(f).load(f.id);
           await restored.session.finishRemovalRecovery();
@@ -735,12 +875,8 @@ describe("durable removal recovery activation", () => {
               .retainedStates()
               .map((state) => Number(state.groupContext.epoch)),
           ).toEqual([8, 7, 6, 5, 4, 3]);
-          expect(
-            await f.lifecycleStore.getItem(removalEvidenceKey(f.id)),
-          ).toBeNull();
-          expect(
-            await f.removedMarkerStore.getItem(`${f.id}/removed`),
-          ).toBeNull();
+          expect((await f.storage.get()).removal).toBeUndefined();
+          expect((await f.storage.get()).removed).toBeUndefined();
           restored.dispose();
         }
         f.session.dispose();
@@ -754,7 +890,6 @@ describe("durable removal recovery activation", () => {
     )[0]!;
     const source = (await f.tree.stateAt(sourceTag))!;
     const sender = new GroupMediaService({
-      media: undefined,
       getState: () => source,
       getCiphersuite: () => f.impl,
     });
@@ -784,7 +919,6 @@ describe("durable removal recovery activation", () => {
         restored.keySchedule.exporterSecret.some((value) => value !== 0),
       ).toBe(true);
       const receiver = new GroupMediaService({
-        media: undefined,
         getState: () => loaded.state,
         getCiphersuite: () => f.impl,
         getRetainedStates: () => loaded.session.retainedStates(),
@@ -828,7 +962,11 @@ describe("durable removal recovery activation", () => {
         .retainedStates()
         .map((state) => Number(state.groupContext.epoch)),
     ).toEqual([8, 7, 6, 5, 4, 3]);
-    expect((await f.rewindStore.getItem(`${f.id}/meta`))![0]).toBe(2);
+    // Retention pruned the released parent from durable history.
+    expect((await f.storage.get()).historyRoot).toBeDefined();
+    expect(
+      await f.db.inner.history.get(bytesToHex(f.parent.confirmationTag)),
+    ).toBeUndefined();
     expect(
       await recovered.session.historyTree.stateAt(
         bytesToHex(f.parent.confirmationTag),
@@ -845,45 +983,53 @@ describe("durable removal recovery activation", () => {
       const f = await fixture();
       await realize(f);
       if (fault === "wrong durable projection") {
-        const write = f.store.setItem.bind(f.store);
-        const corrupt = vi
-          .spyOn(f.store, "setItem")
-          .mockImplementation(async (key, bytes) => {
-            const saved = deserializeClientState(bytes);
-            if (saved.groupActiveState.kind === "active")
-              saved.privatePath.leafIndex =
-                0 as typeof saved.privatePath.leafIndex;
-            return write(key, serializeClientState(saved));
-          });
+        const batch = (ops: readonly StorageOp[]) => f.db.apply(ops);
+        const corrupt = interceptWrites(f, async (kind, write, ops) => {
+          if (kind !== "snapshot") return write();
+          await batch(
+            ops.map((op) => {
+              if (!(op.update?.state instanceof Uint8Array)) return op;
+              const saved = deserializeClientState(op.update.state);
+              if (saved.groupActiveState.kind === "active")
+                saved.privatePath.leafIndex =
+                  0 as typeof saved.privatePath.leafIndex;
+              return {
+                ...op,
+                update: { ...op.update, state: serializeClientState(saved) },
+              };
+            }),
+          );
+        });
         const r = registry(f),
           loaded = await r.load(f.id);
         await r.track(loaded);
         expect(loaded.status).toBe("removed");
-        expect(await f.removedMarkerStore.getItem(`${f.id}/removed`)).toBe(
-          true,
-        );
-        expect(
-          await f.lifecycleStore.getItem(removalEvidenceKey(f.id)),
-        ).not.toBeNull();
+        expect((await f.storage.get()).removed).toBe(true);
+        expect((await f.storage.get()).removal).toBeDefined();
         loaded.dispose();
-        corrupt.mockRestore();
+        corrupt();
       } else {
         if (fault === "malformed")
-          await f.lifecycleStore.setItem(
-            removalEvidenceKey(f.id),
-            new TextEncoder().encode("{invalid"),
+          await f.storage.update({
+            removal: { version: 3 } as unknown as RemovalRecord,
+          });
+        else {
+          await f.db.inner.transaction((tx) =>
+            tx.history.delete(bytesToHex(f.parent.confirmationTag)),
           );
-        else
-          await f.rewindStore.removeItem(
-            `${f.id}/state/${bytesToHex(f.parent.confirmationTag)}`,
+          // The retained node rows must form a closed tree, so a missing
+          // anchor fails the load closed instead of loading a fenced group.
+          await expect(registry(f).load(f.id)).rejects.toThrow(
+            "failed to restore required history",
           );
+          expect((await f.storage.get()).removed).toBe(true);
+          return;
+        }
         const r = registry(f),
           loaded = await r.load(f.id);
         await r.track(loaded);
         expect(loaded.status).toBe("removed");
-        expect(await f.removedMarkerStore.getItem(`${f.id}/removed`)).toBe(
-          true,
-        );
+        expect((await f.storage.get()).removed).toBe(true);
         loaded.dispose();
       }
     },
@@ -895,73 +1041,74 @@ describe("durable removal recovery activation", () => {
     const parentChild = f.tree.childrenOf(
       bytesToHex(f.parent.confirmationTag),
     )[0];
-    await f.rewindStore.setItem(
-      `${f.id}/commit/${parentChild}`,
-      encode(mlsMessageEncoder, f.removal.commit),
+    const row = (await f.db.inner.history.get(parentChild))!;
+    await f.db.inner.transaction((tx) =>
+      tx.history.put({
+        ...row,
+        commit: encode(mlsMessageEncoder, f.removal.commit),
+      }),
     );
+    // Retained commits are checked against their node's edge when read, so
+    // the fenced group loads but recovery through the forged descendant fails
+    // closed and leaves the removal durable.
     const r = registry(f),
       loaded = await r.load(f.id);
-    await r.track(loaded);
     expect(loaded.status).toBe("removed");
-    expect(await f.removedMarkerStore.getItem(`${f.id}/removed`)).toBe(true);
+    await expect(r.track(loaded)).rejects.toThrow("invalid retained commit");
+    expect(loaded.status).toBe("removed");
+    expect((await f.storage.get()).removal).toBeDefined();
+    expect(
+      deserializeClientState((await f.storage.get()).state!).groupActiveState
+        .kind,
+    ).toBe("removedFromGroup");
     loaded.dispose();
+    expect((await f.storage.get()).removed).toBe(true);
   });
   it.each([
     "snapshot before forwarding",
-    "marker before forwarding",
-    "marker after forwarding",
-    "attribution cleanup",
+    "release before forwarding",
+    "release after forwarding",
   ])(
     "restarts after failure at %s with durable authority and outbound fencing",
     async (boundary) => {
       const f = await fixture();
       await realize(f);
-      const originalStateWrite = f.store.setItem.bind(f.store);
-      const originalMarkerClear = f.removedMarkerStore.removeItem.bind(
-        f.removedMarkerStore,
+      const released = boundary === "release after forwarding";
+      const restore = failOnce(
+        f,
+        boundary.startsWith("snapshot") ? "snapshot" : "release",
+        boundary,
+        released,
       );
-      const originalCleanup = f.lifecycleStore.removeItem.bind(
-        f.lifecycleStore,
-      );
-      let failure;
-      if (boundary === "snapshot before forwarding")
-        failure = vi
-          .spyOn(f.store, "setItem")
-          .mockImplementationOnce(async () => {
-            throw new Error(boundary);
-          });
-      else if (boundary.startsWith("marker"))
-        failure = vi
-          .spyOn(f.removedMarkerStore, "removeItem")
-          .mockImplementationOnce(async (key) => {
-            if (boundary === "marker after forwarding")
-              await originalMarkerClear(key);
-            throw new Error(boundary);
-          });
-      else
-        failure = vi
-          .spyOn(f.lifecycleStore, "removeItem")
-          .mockImplementation(async (key) => {
-            if (key === removalEvidenceKey(f.id)) throw new Error(boundary);
-            await originalCleanup(key);
-          });
       const r = registry(f),
         removed = vi.fn();
       r.on("removed", removed);
       const loaded = await r.load(f.id);
       await expect(r.track(loaded)).rejects.toThrow(boundary);
       expect(loaded.status).toBe("removed");
-      const persisted = deserializeClientState((await f.store.getItem(f.id))!);
+      const persisted = deserializeClientState((await f.storage.get()).state!);
       expect(persisted.groupActiveState.kind).toBe(
         boundary === "snapshot before forwarding"
           ? "removedFromGroup"
           : "active",
       );
-      const authority = JSON.parse(
-        new TextDecoder().decode(
-          (await f.lifecycleStore.getItem(removalEvidenceKey(f.id)))!,
-        ),
-      );
+      restore();
+      if (released) {
+        // The atomic release committed: nothing durable fences the group.
+        expect((await f.storage.get()).removal).toBeUndefined();
+        expect((await f.storage.get()).removed).toBeUndefined();
+        const restarted = registry(f),
+          restartedRemoved = vi.fn();
+        restarted.on("removed", restartedRemoved);
+        const active = await restarted.load(f.id);
+        await restarted.track(active);
+        expect(active.status).toBe("active");
+        expect(removed).not.toHaveBeenCalled();
+        expect(restartedRemoved).not.toHaveBeenCalled();
+        active.dispose();
+        return;
+      }
+      const authority = (await f.storage.get()).removal;
       expect(authority).toMatchObject({
         notificationState: "delivered",
         recoveryPending: {
@@ -969,13 +1116,7 @@ describe("durable removal recovery activation", () => {
           selectedTip: bytesToHex(f.memberTip.confirmationTag),
         },
       });
-      expect(await f.removedMarkerStore.getItem(`${f.id}/removed`)).toBe(
-        boundary === "snapshot before forwarding" ||
-          boundary === "marker before forwarding"
-          ? true
-          : null,
-      );
-      failure.mockRestore();
+      expect((await f.storage.get()).removed).toBe(true);
       // Load without activating first: the durable authority fences a saved active projection.
       const restarted = registry(f),
         restartedRemoved = vi.fn();
@@ -996,29 +1137,16 @@ describe("durable removal recovery activation", () => {
         }),
       ).rejects.toThrow(/removed/i);
       const order: string[] = [];
-      vi.spyOn(f.store, "setItem").mockImplementation(async (key, value) => {
-        order.push("snapshot");
-        return originalStateWrite(key, value);
+      const untrace = interceptWrites(f, async (kind, write) => {
+        if (kind) order.push(kind);
+        await write();
       });
-      vi.spyOn(f.removedMarkerStore, "removeItem").mockImplementation(
-        async (key) => {
-          order.push("marker");
-          await originalMarkerClear(key);
-        },
-      );
-      vi.spyOn(f.lifecycleStore, "removeItem").mockImplementation(
-        async (key) => {
-          if (key === removalEvidenceKey(f.id)) order.push("cleanup");
-          await originalCleanup(key);
-        },
-      );
       await restarted.track(pending);
+      untrace();
       expect(pending.status).toBe("active");
-      expect(order.slice(-2)).toEqual(["marker", "cleanup"]);
-      expect(
-        await f.lifecycleStore.getItem(removalEvidenceKey(f.id)),
-      ).toBeNull();
-      expect(await f.removedMarkerStore.getItem(`${f.id}/removed`)).toBeNull();
+      expect(order.at(-1)).toBe("release");
+      expect((await f.storage.get()).removal).toBeUndefined();
+      expect((await f.storage.get()).removed).toBeUndefined();
       expect(removed).not.toHaveBeenCalled();
       expect(restartedRemoved).not.toHaveBeenCalled();
       pending.dispose();
@@ -1028,25 +1156,18 @@ describe("durable removal recovery activation", () => {
   it("retries a failed authority write while retaining the removed projection", async () => {
     const f = await fixture();
     await realize(f);
-    const write = f.lifecycleStore.setItem.bind(f.lifecycleStore);
-    const fault = vi
-      .spyOn(f.lifecycleStore, "setItem")
-      .mockImplementation(async (key, bytes) => {
-        if (
-          key === removalEvidenceKey(f.id) &&
-          JSON.parse(new TextDecoder().decode(bytes)).recoveryPending
-        )
-          throw new Error("authority write failed");
-        return write(key, bytes);
-      });
+    const restore = interceptWrites(f, async (kind, write) => {
+      if (kind === "authority") throw new Error("authority write failed");
+      await write();
+    });
     const first = registry(f),
       group = await first.load(f.id);
     await expect(first.track(group)).rejects.toThrow("authority write failed");
     expect(
-      deserializeClientState((await f.store.getItem(f.id))!).groupActiveState
+      deserializeClientState((await f.storage.get()).state!).groupActiveState
         .kind,
     ).toBe("removedFromGroup");
-    fault.mockRestore();
+    restore();
     const restarted = registry(f),
       recovered = await restarted.load(f.id);
     await restarted.track(recovered);
@@ -1057,12 +1178,12 @@ describe("durable removal recovery activation", () => {
   it("keeps legacy boolean-only removal conservative even with a winning retained branch", async () => {
     const f = await fixture();
     await realize(f);
-    await f.lifecycleStore.removeItem(removalEvidenceKey(f.id));
+    await f.storage.update({ removal: null });
     const r = registry(f),
       loaded = await r.load(f.id);
     await r.track(loaded);
     expect(loaded.status).toBe("removed");
-    expect(await f.removedMarkerStore.getItem(`${f.id}/removed`)).toBe(true);
+    expect((await f.storage.get()).removed).toBe(true);
     await expect(loaded.submitIntent({ kind: "selfUpdate" })).rejects.toThrow(
       /removed/i,
     );
@@ -1072,28 +1193,27 @@ describe("durable removal recovery activation", () => {
   it("rejects mismatched pending tip authority after an active snapshot is saved", async () => {
     const f = await fixture();
     await realize(f);
-    const clear = vi
-      .spyOn(f.removedMarkerStore, "removeItem")
-      .mockRejectedValueOnce(new Error("stop before clear"));
+    const clear = failOnce(f, "release", "stop before clear");
     const first = registry(f),
       group = await first.load(f.id);
     await expect(first.track(group)).rejects.toThrow();
-    clear.mockRestore();
-    const key = removalEvidenceKey(f.id),
-      record = JSON.parse(
-        new TextDecoder().decode((await f.lifecycleStore.getItem(key))!),
-      );
-    record.recoveryPending.selectedTip = bytesToHex(f.parent.confirmationTag);
-    await f.lifecycleStore.setItem(
-      key,
-      new TextEncoder().encode(JSON.stringify(record)),
-    );
+    clear();
+    const record = (await f.storage.get()).removal!;
+    await f.storage.update({
+      removal: {
+        ...record,
+        recoveryPending: {
+          ...record.recoveryPending!,
+          selectedTip: bytesToHex(f.parent.confirmationTag),
+        },
+      },
+    });
     const r = registry(f),
       loaded = await r.load(f.id);
     await r.track(loaded);
     expect(loaded.status).toBe("removed");
-    expect(await f.removedMarkerStore.getItem(`${f.id}/removed`)).toBe(true);
-    expect(await f.lifecycleStore.getItem(key)).not.toBeNull();
+    expect((await f.storage.get()).removed).toBe(true);
+    expect((await f.storage.get()).removal).toBeDefined();
     loaded.dispose();
   });
 
@@ -1149,45 +1269,20 @@ describe("durable removal recovery activation", () => {
     r.on("updated", updated);
     r.on("loaded", loadedEvent);
     const order: string[] = [];
-    const evidenceWrite = f.lifecycleStore.setItem.bind(f.lifecycleStore),
-      snapshotWrite = f.store.setItem.bind(f.store),
-      markerClear = f.removedMarkerStore.removeItem.bind(f.removedMarkerStore),
-      cleanup = f.lifecycleStore.removeItem.bind(f.lifecycleStore);
-    vi.spyOn(f.lifecycleStore, "setItem").mockImplementation(
-      async (key, bytes) => {
-        if (
-          key === removalEvidenceKey(f.id) &&
-          JSON.parse(new TextDecoder().decode(bytes)).recoveryPending
-        )
-          order.push("authority");
-        return evidenceWrite(key, bytes);
-      },
-    );
-    vi.spyOn(f.store, "setItem").mockImplementation(async (key, bytes) => {
-      order.push("snapshot");
-      return snapshotWrite(key, bytes);
-    });
-    vi.spyOn(f.removedMarkerStore, "removeItem").mockImplementation(
-      async (key) => {
-        order.push("marker");
-        await markerClear(key);
-      },
-    );
-    vi.spyOn(f.lifecycleStore, "removeItem").mockImplementation(async (key) => {
-      if (key === removalEvidenceKey(f.id)) order.push("cleanup");
-      await cleanup(key);
+    const untrace = interceptWrites(f, async (kind, write) => {
+      if (kind) order.push(kind);
+      await write();
     });
     const loaded = await r.get(f.id);
-    expect(order).toEqual(["authority", "snapshot", "marker", "cleanup"]);
+    untrace();
+    expect(order).toEqual(["authority", "snapshot", "release"]);
     expect(updated).toHaveBeenCalledOnce();
     expect(loadedEvent).toHaveBeenCalledOnce();
     expect(await r.get(f.id)).toBe(loaded);
     expect(loadedEvent).toHaveBeenCalledOnce();
     expect(loaded.status).toBe("active");
-    expect(await f.removedMarkerStore.getItem(`${f.id}/removed`)).not.toBe(
-      true,
-    );
-    expect(await f.lifecycleStore.getItem(removalEvidenceKey(f.id))).toBeNull();
+    expect((await f.storage.get()).removed).toBeUndefined();
+    expect((await f.storage.get()).removal).toBeUndefined();
     expect(removed).not.toHaveBeenCalled();
     loaded.dispose();
   });

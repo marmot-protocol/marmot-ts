@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 import { GroupsManager } from "../../client/groups-manager.js";
-import { InMemoryKeyValueStore } from "../../extra/in-memory-key-value-store.js";
+import { memoryDatabase } from "../helpers/database.js";
 import { MockNetwork } from "../helpers/mock-network.js";
 import { testAccount } from "../helpers/test-accounts.js";
 import { bytesToHex } from "@noble/hashes/utils.js";
@@ -12,7 +12,7 @@ import {
   type GroupImageTransportRequest,
 } from "../../client/group/index.js";
 import { proposeUpdateMetadata } from "../../client/group/proposals/index.js";
-import { base64urlnopad } from "@scure/base";
+import { base64 } from "@scure/base";
 import { verifyEvent } from "applesauce-core/helpers/event";
 import { appDataUpdateProposalType } from "ts-mls";
 import { encodeGroupBlossomImage } from "../../core/components/blossom-image.js";
@@ -21,10 +21,7 @@ import { GROUP_BLOSSOM_IMAGE_COMPONENT_ID } from "../../core/components/ids.js";
 async function setup() {
   const network = new MockNetwork();
   const manager = new GroupsManager({
-    store: new InMemoryKeyValueStore(),
-    ingestStateStore: new InMemoryKeyValueStore(),
-    lifecycleStore: new InMemoryKeyValueStore(),
-    ingestPersistence: { kind: "durable" },
+    database: memoryDatabase(),
     signer: testAccount(0).signer,
     network,
   });
@@ -60,6 +57,38 @@ async function setup() {
 }
 
 describe("public group image tracer", () => {
+  it("caches the uploader's image and deletes it when replaced or cleared", async () => {
+    const { manager, group, profile, transport } = await setup();
+    const images = async () =>
+      (await manager.mediaStore.list(group.idStr)).filter(
+        (entry) => entry.kind === "group-image",
+      );
+    const first = await manager.replaceGroupImage(
+      group.id,
+      Uint8Array.of(1, 2),
+      "image/png",
+      profile,
+    );
+    expect(first.kind).toBe("published");
+    expect(await images()).toHaveLength(1);
+    transport.mockClear();
+    expect(await group.image.read(profile)).toMatchObject({
+      kind: "available",
+      bytes: Uint8Array.of(1, 2),
+    });
+    expect(transport).not.toHaveBeenCalled();
+    await manager.replaceGroupImage(
+      group.id,
+      Uint8Array.of(3),
+      "image/png",
+      profile,
+    );
+    const [second] = await images();
+    expect(await images()).toHaveLength(1);
+    expect(second!.size).toBe(1);
+    await manager.clearGroupImage(group.id);
+    await vi.waitFor(async () => expect(await images()).toEqual([]));
+  });
   it("forwards the parent guard for direct manager image commits", async () => {
     const { manager, group, profile } = await setup();
     await manager.replaceGroupImage(
@@ -245,7 +274,7 @@ describe("public group image tracer", () => {
     const authorization =
       transport.mock.calls[0]![0].headers.Authorization.slice(6);
     const event = JSON.parse(
-      new TextDecoder().decode(base64urlnopad.decode(authorization)),
+      new TextDecoder().decode(base64.decode(authorization)),
     );
     expect(verifyEvent(event)).toBe(true);
     expect(event.kind).toBe(24242);
@@ -268,6 +297,28 @@ describe("public group image tracer", () => {
     const next = group.image.source();
     if (next.kind !== "blossom") throw new Error("image absent");
     expect(next.metadata.imageUploadKey).not.toEqual(first);
+  });
+  it("retries an image upload once with base64url when the server refuses the header", async () => {
+    const { manager, group, profile, transport } = await setup();
+    const accept = transport.getMockImplementation()!;
+    transport.mockImplementationOnce(async () => ({
+      status: 400,
+      body: new TextEncoder().encode("invalid base64 for auth event"),
+    }));
+    transport.mockImplementation(accept);
+    await manager.replaceGroupImage(
+      group.id,
+      Uint8Array.of(1),
+      "image/png",
+      profile,
+    );
+    expect(group.image.source().kind).toBe("blossom");
+    const puts = transport.mock.calls.filter(([r]) => r.method === "PUT");
+    expect(puts).toHaveLength(2);
+    expect(puts[0]![0].headers.Authorization).toMatch(
+      /^Nostr [A-Za-z0-9+/]+={0,2}$/,
+    );
+    expect(puts[1]![0].headers.Authorization).toMatch(/^Nostr [A-Za-z0-9_-]+$/);
   });
   it("includes upload endpoint resolution in the replacement deadline", async () => {
     const { manager, group, profile, transport, network } = await setup();
@@ -331,6 +382,8 @@ describe("public group image tracer", () => {
         resolveEndpoints: () => new Promise(() => {}),
       }),
     ).toEqual({ kind: "unavailable", reason: "deadline" });
+    // Force a download: the uploader's own image is already cached.
+    await manager.mediaStore.clear();
     let allowed = true;
     const transport = async (request: GroupImageTransportRequest) => {
       const response = await profile.transport(request);
@@ -402,9 +455,9 @@ describe("public group image tracer", () => {
     expect((await manager.clearGroupImage(group.id)).kind).toBe("published");
     expect(group.image.source()).toEqual({ kind: "none" });
     expect(group.state.groupContext.epoch).toBe(epoch + 2n);
+    // The uploader reads its own image from the media cache.
     expect(transport.mock.calls.map(([request]) => request.method)).toEqual([
       "PUT",
-      "GET",
     ]);
   });
 });

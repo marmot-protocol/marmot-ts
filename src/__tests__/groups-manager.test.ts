@@ -6,17 +6,16 @@ import {
 import type { NostrEvent } from "applesauce-core/helpers/event";
 import { describe, expect, it, vi } from "vitest";
 
-import {
-  BoundedIdCache,
-  GroupsManager,
-  type GroupsManagerOptions,
-} from "../client/groups-manager.js";
+import { BoundedIdCache, GroupsManager } from "../client/groups-manager.js";
 import { MarmotGroup } from "../client/group/marmot-group.js";
 import type { NostrNetworkInterface } from "../client/nostr-interface.js";
 import { fakeVerifyEvent, type VerifyEventMethod } from "../client/verify.js";
-import type { SerializedClientState } from "../core/client-state.js";
-import { InMemoryKeyValueStore } from "../extra/in-memory-key-value-store.js";
-import type { GenericKeyValueStore } from "../utils/key-value.js";
+import { groupRecord, memoryDatabase, openGroup } from "./helpers/database.js";
+import type {
+  GroupRecord,
+  GroupTransaction,
+  MarmotDatabase,
+} from "../client/storage/database/types.js";
 import { bytesToHex } from "@noble/hashes/utils.js";
 import { sha256 } from "@noble/hashes/sha2.js";
 import type { GroupImageTransportRequest } from "../client/group/group-image-transport.js";
@@ -38,10 +37,56 @@ import { generateKeyPackage } from "../core/key-package.js";
 import { createCredential } from "../core/credential.js";
 import { MockNetwork } from "./helpers/mock-network.js";
 import { testAccount } from "./helpers/test-accounts.js";
-import {
-  disbandTombstoneKey,
-  encodeDisbandTombstone,
-} from "../engine/disband-tombstone.js";
+
+/**
+ * Routes a group's record reads through `read` for every database handle the
+ * client opens from now on. `index` counts the handle's record reads (0 for
+ * its first).
+ */
+function interceptRecordReads(
+  database: MarmotDatabase,
+  read: (
+    get: () => Promise<GroupRecord>,
+    index: number,
+  ) => Promise<GroupRecord>,
+): void {
+  const open = database.groups.open.bind(database.groups);
+  database.groups.open = async (id) => {
+    const db = await open(id);
+    const get = db.group.bind(db);
+    let reads = 0;
+    db.group = () => read(get, reads++);
+    return db;
+  };
+}
+
+/**
+ * Calls `onWrite` inside each transaction that writes the group's
+ * `removed: true` marker, for every database handle the client opens from
+ * now on. Throwing from it fails that write and rolls the transaction back.
+ * Removal realization is the only writer of the marker.
+ */
+function interceptRemovalMarkerWrites(
+  database: MarmotDatabase,
+  onWrite: () => void,
+): void {
+  const open = database.groups.open.bind(database.groups);
+  database.groups.open = async (id) => {
+    const db = await open(id);
+    const transaction = db.transaction.bind(db);
+    db.transaction = <T>(fn: (tx: GroupTransaction) => Promise<T>) =>
+      transaction((tx) =>
+        fn({
+          ...tx,
+          updateGroup: async (update) => {
+            if (update.removed === true) onWrite();
+            return tx.updateGroup(update);
+          },
+        }),
+      );
+    return db;
+  };
+}
 
 // A real signer is required (not a getPublicKey-only stub): D-01 has every
 // client-built leaf/KeyPackage proven with the client's identity signer, so
@@ -49,21 +94,6 @@ import {
 // creator's account identity proof.
 const ADMIN_ACCOUNT = testAccount(0);
 const ADMIN = ADMIN_ACCOUNT.pubkey;
-
-/** Independent fallback byte stores for fixtures that omitted ingest persistence. */
-function ephemeralManagerStores(): Pick<
-  GroupsManagerOptions,
-  "ingestStateStore" | "lifecycleStore" | "ingestPersistence"
-> {
-  return {
-    ingestStateStore: new InMemoryKeyValueStore<Uint8Array>(),
-    lifecycleStore: new InMemoryKeyValueStore<Uint8Array>(),
-    ingestPersistence: {
-      kind: "ephemeral",
-      reason: "ingest_state_store_omitted",
-    },
-  };
-}
 
 function deferred<T>() {
   let resolve!: (value: T) => void;
@@ -81,10 +111,7 @@ async function imageManager(
   } = {},
 ) {
   const manager = new GroupsManager({
-    store: new InMemoryKeyValueStore(),
-    ingestStateStore: new InMemoryKeyValueStore(),
-    lifecycleStore: new InMemoryKeyValueStore(),
-    ingestPersistence: { kind: "durable" },
+    database: memoryDatabase(),
     signer: ADMIN_ACCOUNT.signer,
     network: new MockNetwork(),
     ...options,
@@ -224,8 +251,7 @@ describe("group image mutation queue", () => {
       expect(
         () =>
           new GroupsManager({
-            ...ephemeralManagerStores(),
-            store: new EmptyGroupStateStore(),
+            database: memoryDatabase(),
             signer: ADMIN_ACCOUNT.signer,
             network: new MockNetwork(),
             maxPendingImageMutations: capacity,
@@ -696,9 +722,21 @@ describe("deferred group image authority", () => {
     const { manager, group } = await imageManager();
     const upload = deferredImageUpload();
     upload.gate.resolve();
-    vi.spyOn(manager.store, "setItem").mockRejectedValue(
-      new Error("disk full"),
-    );
+    // Saves (the transactions that write canonical state) fail and roll back.
+    const transaction = group.database.transaction.bind(group.database);
+    group.database.transaction = (fn) =>
+      transaction(async (tx) => {
+        let saving = false;
+        const result = await fn({
+          ...tx,
+          updateGroup: (update) => {
+            if (update.state) saving = true;
+            return tx.updateGroup(update);
+          },
+        });
+        if (saving) throw new Error("disk full");
+        return result;
+      });
     const publish = vi.spyOn(manager.network, "publish");
     const result = await manager.replaceGroupImage(
       group.id,
@@ -811,32 +849,10 @@ describe("deferred group image authority", () => {
   });
 });
 
-class EmptyGroupStateStore implements GenericKeyValueStore<SerializedClientState> {
-  async getItem(): Promise<SerializedClientState | null> {
-    return null;
-  }
-
-  async setItem(
-    _key: string,
-    value: SerializedClientState,
-  ): Promise<SerializedClientState> {
-    return value;
-  }
-
-  async removeItem(): Promise<void> {}
-
-  async clear(): Promise<void> {}
-
-  async keys(): Promise<string[]> {
-    return [];
-  }
-}
-
 describe("GroupsManager", () => {
   function watchManager() {
     return new GroupsManager({
-      ...ephemeralManagerStores(),
-      store: new EmptyGroupStateStore(),
+      database: memoryDatabase(),
       signer: ADMIN_ACCOUNT.signer,
       network: new MockNetwork(),
     });
@@ -949,8 +965,7 @@ describe("GroupsManager", () => {
 
   it("watch emits a new array instance for every update", async () => {
     const manager = new GroupsManager({
-      ...ephemeralManagerStores(),
-      store: new EmptyGroupStateStore(),
+      database: memoryDatabase(),
       signer: ADMIN_ACCOUNT.signer,
       network: new MockNetwork(),
     });
@@ -975,40 +990,37 @@ describe("GroupsManager", () => {
 describe("GroupsManager session/runtime helpers", () => {
   it("hydrates terminal evidence before a stale persisted group becomes visible", async () => {
     const network = new MockNetwork(["wss://relay.test"]);
-    const stateStore = new InMemoryKeyValueStore<SerializedClientState>();
-    const lifecycleStore = new InMemoryKeyValueStore<Uint8Array>();
+    const storage = memoryDatabase();
     const manager = new GroupsManager({
-      ...ephemeralManagerStores(),
-      store: stateStore,
-      lifecycleStore,
+      database: storage,
       signer: ADMIN_ACCOUNT.signer,
       network,
     });
     const group = await manager.create("Terminal", {
       relays: ["wss://relay.test"],
     });
-    const stale = await stateStore.getItem(group.idStr);
+    const record = await groupRecord(storage, group.idStr);
+    const stale = (await record.get()).state;
     manager.unload(group.id);
-    await lifecycleStore.setItem(
-      disbandTombstoneKey(group.idStr),
-      encodeDisbandTombstone({
-        groupId: group.id,
+    await record.update({
+      disbandTombstone: {
         selectedEpoch: Number(group.state.groupContext.epoch),
-        commitDigest: new Uint8Array(32).fill(7),
+        commitDigest: "07".repeat(32),
         actorPubkey: ADMIN,
         notificationState: "pending",
-      }),
-    );
-    await stateStore.setItem(group.idStr, stale!);
+      },
+      state: stale!,
+    });
 
-    const getItem = lifecycleStore.getItem.bind(lifecycleStore);
     let release!: () => void;
     const gate = new Promise<void>((resolve) => {
       release = resolve;
     });
-    vi.spyOn(lifecycleStore, "getItem").mockImplementation(async (key) => {
-      await gate;
-      return getItem(key);
+    // The loader's first read finds the stale canonical state; every later
+    // read (terminal and lifecycle hydration) waits on the gate.
+    interceptRecordReads(storage, async (get, index) => {
+      if (index > 0) await gate;
+      return get();
     });
     let loaded = false;
     manager.on("loaded", () => {
@@ -1020,44 +1032,46 @@ describe("GroupsManager session/runtime helpers", () => {
     release();
     const restarted = await loading;
     expect(await restarted.session.disbandTombstone()).toBeDefined();
-    expect(await stateStore.getItem(group.idStr)).toBeNull();
+    expect((await record.get()).state).toBeUndefined();
   });
 
-  it("destroys only the namespaced removal marker on a shared backend", async () => {
+  it("destroys only the destroyed group's database", async () => {
     const network = new MockNetwork(["wss://relay.test"]);
-    const shared = new InMemoryKeyValueStore<SerializedClientState | boolean>();
-    const stateStore = shared as GenericKeyValueStore<SerializedClientState>;
-    const markerStore = shared as GenericKeyValueStore<boolean>;
+    const storage = memoryDatabase();
     const manager = new GroupsManager({
-      ...ephemeralManagerStores(),
-      store: stateStore,
-      removedMarkerStore: markerStore,
+      database: storage,
       signer: ADMIN_ACCOUNT.signer,
       network,
     });
     const group = await manager.create("Test Group", {
       relays: ["wss://relay.test"],
     });
-    await markerStore.setItem(`${group.idStr}/removed`, true);
-    const removeItem = shared.removeItem.bind(shared);
-    const removedKeys: string[] = [];
-    vi.spyOn(shared, "removeItem").mockImplementation(async (key) => {
-      removedKeys.push(key);
-      if (key === `${group.idStr}/removed`)
-        expect(await stateStore.getItem(group.idStr)).not.toBeNull();
-      await removeItem(key);
+    const other = await manager.create("Other Group", {
+      relays: ["wss://relay.test"],
     });
+    await (await groupRecord(storage, group.idStr)).update({ removed: true });
+    const otherRecord = await groupRecord(storage, other.idStr);
+    await otherRecord.update({ removed: true });
+    const otherState = (await otherRecord.get()).state;
+    expect(otherState).toBeDefined();
 
     await group.session.destroyLocalState();
 
-    expect(await markerStore.getItem(`${group.idStr}/removed`)).toBeNull();
-    expect(removedKeys).toEqual([`${group.idStr}/removed`, group.idStr]);
+    const destroyed = await openGroup(storage, group.idStr);
+    const destroyedRecord = await destroyed.group();
+    expect(destroyedRecord.state).toBeUndefined();
+    expect(destroyedRecord.removed).toBeUndefined();
+    expect(destroyedRecord.historyRoot).toBeUndefined();
+    expect(await destroyed.history.nodes()).toEqual([]);
+    expect(await storage.account.groups.get(group.idStr)).toBeUndefined();
+    expect((await otherRecord.get()).state).toEqual(otherState);
+    expect((await otherRecord.get()).removed).toBe(true);
+    expect(await storage.account.groups.get(other.idStr)).toBeDefined();
   });
   function makeManager(network: NostrNetworkInterface) {
     const signer = ADMIN_ACCOUNT.signer;
     return new GroupsManager({
-      ...ephemeralManagerStores(),
-      store: new InMemoryKeyValueStore<SerializedClientState>(),
+      database: memoryDatabase(),
       signer,
       network,
     });
@@ -1133,13 +1147,10 @@ describe("GroupsManager session/runtime helpers", () => {
 
   it("emits one public removal after concurrently loading a persisted tombstone", async () => {
     const network = new MockNetwork(["wss://relay.test"]);
-    const stateStore = new InMemoryKeyValueStore<SerializedClientState>();
-    const removedMarkerStore = new InMemoryKeyValueStore<boolean>();
+    const storage = memoryDatabase();
     const signer = ADMIN_ACCOUNT.signer;
     const options = {
-      ...ephemeralManagerStores(),
-      store: stateStore,
-      removedMarkerStore,
+      database: storage,
       signer,
       network,
     };
@@ -1166,9 +1177,9 @@ describe("GroupsManager session/runtime helpers", () => {
     expect(first).toBe(second);
     expect(removed).toHaveLength(1);
     expect(removed[0]).toEqual(created.id);
-    expect(await removedMarkerStore.getItem(`${created.idStr}/removed`)).toBe(
-      true,
-    );
+    expect(
+      (await (await groupRecord(storage, created.idStr)).get()).removed,
+    ).toBe(true);
 
     const restarted = new GroupsManager(options);
     const restartRemoved = vi.fn();
@@ -1187,11 +1198,10 @@ describe("GroupsManager session/runtime helpers", () => {
 
   it("disposes a failed reconvergence activation and retries with a fresh group", async () => {
     const network = new MockNetwork(["wss://relay.test"]);
-    const stateStore = new InMemoryKeyValueStore<SerializedClientState>();
+    const stateStore = memoryDatabase();
     const signer = ADMIN_ACCOUNT.signer;
     const writer = new GroupsManager({
-      ...ephemeralManagerStores(),
-      store: stateStore,
+      database: stateStore,
       signer,
       network,
     });
@@ -1210,8 +1220,7 @@ describe("GroupsManager session/runtime helpers", () => {
       .mockResolvedValue(undefined);
     const dispose = vi.spyOn(MarmotGroup.prototype, "dispose");
     const reader = new GroupsManager({
-      ...ephemeralManagerStores(),
-      store: stateStore,
+      database: stateStore,
       signer,
       network,
     });
@@ -1232,16 +1241,12 @@ describe("GroupsManager session/runtime helpers", () => {
 
   it("disposes a failed removal-marker activation and retries with a fresh group", async () => {
     const network = new MockNetwork(["wss://relay.test"]);
-    const stateStore = new InMemoryKeyValueStore<SerializedClientState>();
+    const stateStore = memoryDatabase();
     const markerError = new Error("marker unavailable");
-    const removedMarkerStore = new InMemoryKeyValueStore<boolean>();
-    vi.spyOn(removedMarkerStore, "getItem")
-      .mockRejectedValueOnce(markerError)
-      .mockResolvedValueOnce(null);
+    const markerWrites = vi.fn();
     const signer = ADMIN_ACCOUNT.signer;
     const writer = new GroupsManager({
-      ...ephemeralManagerStores(),
-      store: stateStore,
+      database: stateStore,
       signer,
       network,
     });
@@ -1254,11 +1259,13 @@ describe("GroupsManager session/runtime helpers", () => {
     };
     await created.save(true);
 
+    interceptRemovalMarkerWrites(stateStore, () => {
+      markerWrites();
+      if (markerWrites.mock.calls.length === 1) throw markerError;
+    });
     const dispose = vi.spyOn(MarmotGroup.prototype, "dispose");
     const reader = new GroupsManager({
-      ...ephemeralManagerStores(),
-      store: stateStore,
-      removedMarkerStore,
+      database: stateStore,
       signer,
       network,
     });
@@ -1272,18 +1279,20 @@ describe("GroupsManager session/runtime helpers", () => {
     const retried = await reader.get(created.id);
     expect(retried).not.toBe(created);
     expect(reader.loaded).toEqual([retried]);
-    expect(removedMarkerStore.getItem).toHaveBeenCalledTimes(2);
+    expect(markerWrites).toHaveBeenCalledTimes(2);
+    expect(
+      (await (await openGroup(stateStore, created.id)).group()).removed,
+    ).toBe(true);
   });
 
   it.each(["reconverge", "realizeRemovalIfNeeded"] as const)(
     "keeps a late cache hit pending until %s activation rejects",
     async (activationStep) => {
       const network = new MockNetwork(["wss://relay.test"]);
-      const stateStore = new InMemoryKeyValueStore<SerializedClientState>();
+      const stateStore = memoryDatabase();
       const signer = ADMIN_ACCOUNT.signer;
       const writer = new GroupsManager({
-        ...ephemeralManagerStores(),
-        store: stateStore,
+        database: stateStore,
         signer,
         network,
       });
@@ -1315,8 +1324,7 @@ describe("GroupsManager session/runtime helpers", () => {
         .mockResolvedValue(undefined);
       const dispose = vi.spyOn(MarmotGroup.prototype, "dispose");
       const reader = new GroupsManager({
-        ...ephemeralManagerStores(),
-        store: stateStore,
+        database: stateStore,
         signer,
         network,
       });
@@ -1403,8 +1411,7 @@ describe("GroupsManager #connectGroup drain — trust boundary (SEC-01/WIRE-02)"
   ) {
     const signer = ADMIN_ACCOUNT.signer;
     return new GroupsManager({
-      ...ephemeralManagerStores(),
-      store: new InMemoryKeyValueStore<SerializedClientState>(),
+      database: memoryDatabase(),
       signer,
       network,
       verifyEvent,
@@ -1700,5 +1707,100 @@ describe("GroupsManager #connectGroup drain — trust boundary (SEC-01/WIRE-02)"
     await network.publish(["wss://relay.test"], genuine);
 
     expect(ingestSpy).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("group history root", () => {
+  it("refuses to load a group whose history nodes outlived their root", async () => {
+    const database = memoryDatabase();
+    const options = {
+      database,
+      signer: ADMIN_ACCOUNT.signer,
+      network: new MockNetwork(),
+    };
+    const group = await new GroupsManager(options).create("Checkpoint");
+    const db = await openGroup(database, group.id);
+    expect((await db.group()).historyRoot).toBeDefined();
+    expect(await db.history.nodes()).not.toEqual([]);
+    await db.transaction((tx) => tx.updateGroup({ historyRoot: null }));
+
+    await expect(new GroupsManager(options).get(group.id)).rejects.toThrow(
+      "required history root missing",
+    );
+  });
+});
+
+describe("cross-database intents", () => {
+  const options = (database: MarmotDatabase) => ({
+    database,
+    signer: ADMIN_ACCOUNT.signer,
+    network: new MockNetwork(),
+  });
+
+  it("rolls back a creation interrupted before its first save", async () => {
+    const database = memoryDatabase();
+    const id = "ab".repeat(32);
+    await database.account.transaction(async (tx) => {
+      await tx.groups.put({ id, status: "active" });
+      await tx.intents.put({
+        id: `create:${id}`,
+        kind: "create",
+        groupId: id,
+      });
+    });
+    await (
+      await openGroup(database, id)
+    ).transaction((tx) =>
+      tx.messages.put({
+        id: "cd".repeat(32),
+        kind: 9,
+        pubkey: "ef".repeat(32),
+        createdAt: 1,
+        content: "",
+        tags: [],
+      }),
+    );
+
+    expect(await new GroupsManager(options(database)).listIds()).toEqual([]);
+    expect(await database.account.groups.all()).toEqual([]);
+    expect(await database.account.intents.all()).toEqual([]);
+    expect(await (await openGroup(database, id)).messages.query({})).toEqual(
+      [],
+    );
+  });
+
+  it("completes a creation whose first save landed", async () => {
+    const database = memoryDatabase();
+    const group = await new GroupsManager(options(database)).create("Kept");
+    await database.account.transaction((tx) =>
+      tx.intents.put({
+        id: `create:${group.idStr}`,
+        kind: "create",
+        groupId: group.idStr,
+      }),
+    );
+
+    const restarted = new GroupsManager(options(database));
+    expect((await restarted.listIds()).map(bytesToHex)).toEqual([group.idStr]);
+    expect(await database.account.intents.all()).toEqual([]);
+  });
+
+  it("finishes a destroy interrupted between the two databases", async () => {
+    const database = memoryDatabase();
+    const group = await new GroupsManager(options(database)).create("Gone");
+    await database.account.transaction((tx) =>
+      tx.intents.put({
+        id: `destroy:${group.idStr}`,
+        kind: "destroy",
+        groupId: group.idStr,
+      }),
+    );
+
+    expect(await new GroupsManager(options(database)).listIds()).toEqual([]);
+    expect(await database.account.groups.all()).toEqual([]);
+    expect(await database.account.intents.all()).toEqual([]);
+    expect(
+      (await (await openGroup(database, group.id)).group()).state,
+    ).toBeUndefined();
   });
 });

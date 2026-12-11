@@ -43,6 +43,7 @@ import { marmotAuthService } from "../core/auth-service.js";
 import { deserializeApplicationData } from "../core/application-rumor.js";
 import { defaultMarmotClientConfig } from "../core/client-config.js";
 import { getMarmotGroupView } from "../core/client-state.js";
+import { membersLackingProposalSupport } from "../core/capabilities.js";
 import {
   deserializeClientState,
   serializeClientState,
@@ -55,7 +56,6 @@ import {
   getAdminPolicy,
   getAppComponents,
   getGroupLifecycle,
-  getMessageRetention,
 } from "../core/components/dictionary.js";
 import {
   type CommitIntegrityViolation,
@@ -129,7 +129,6 @@ import {
   validateGroupImageProposals,
 } from "../core/components/image-validation.js";
 import { logger } from "../utils/debug.js";
-import type { GenericKeyValueStore } from "../utils/key-value.js";
 import {
   createAdminCommitPolicyCallback,
   findProposalSenderViolation,
@@ -139,6 +138,7 @@ import {
   resolveCapturedCommitLegality,
 } from "./admin-policy.js";
 import { DeliveredPayloadLedger } from "./delivered-payloads.js";
+import { expirationIsDue, messageExpiration } from "./message-expiration.js";
 import {
   type ChainLink,
   collectWitnessesAt,
@@ -198,12 +198,9 @@ import type {
 } from "./types.js";
 import { openConvergencePass, refreshConvergencePass } from "./types.js";
 import {
-  decodeDisbandConvergence,
-  decodeDisbandRequest,
-  disbandConvergenceKey,
-  disbandRequestKey,
-  encodeDisbandConvergence,
-  encodeDisbandRequest,
+  type DisbandRecordStore,
+  validateDisbandConvergence,
+  validateDisbandRequest,
   type DisbandRequest,
 } from "./disband-request.js";
 
@@ -367,8 +364,8 @@ export type MarmotGroupEngineOptions<TEnvelope> = {
   audit?: AuditSink;
   /** Required when `audit` is set; contains stable engine/account/session metadata. */
   auditContext?: AuditContextOptions;
-  /** Durable lifecycle records shared with terminal settlement. */
-  lifecycleStore?: GenericKeyValueStore<Uint8Array>;
+  /** The group's durable store for lifecycle (disband) records. */
+  storage?: DisbandRecordStore;
 };
 
 /**
@@ -446,6 +443,7 @@ export class MarmotGroupEngine<TEnvelope> {
    * before ingest; this covers the re-wrapped case.
    */
   readonly #sentContentIds = new Map<string, number>();
+  #applicationRatchet: Promise<void> = Promise.resolve();
 
   readonly #onStateChanged?: (state: ClientState) => void;
   readonly #onChanged?: () => void;
@@ -487,8 +485,7 @@ export class MarmotGroupEngine<TEnvelope> {
   /** Handle of the pending settle-check timer, if any (cleared/reset per pass). */
   #settleTimer: TimerHandle | undefined;
   readonly #audit?: AuditEmitter;
-  readonly #lifecycleStore?: GenericKeyValueStore<Uint8Array>;
-  readonly #disbandRequestKey: string;
+  readonly #storage?: DisbandRecordStore;
   #disbandRequest: DisbandRequest | undefined;
   readonly #disbandHydrated: Promise<void>;
   readonly #wallNow: () => number;
@@ -508,10 +505,7 @@ export class MarmotGroupEngine<TEnvelope> {
       DEFAULT_CONVERGENCE_POLICY.settlementQuiescenceMs;
     this.#scheduler = options.scheduler ?? DEFAULT_SCHEDULER;
     this.#onSettleCheck = options.onSettleCheck;
-    this.#lifecycleStore = options.lifecycleStore;
-    this.#disbandRequestKey = disbandRequestKey(
-      bytesToHex(options.state.groupContext.groupId),
-    );
+    this.#storage = options.storage;
     this.#disbandHydrated = this.#hydrateDisbandState();
 
     this.#policy = normalizeConvergencePolicy(
@@ -702,7 +696,6 @@ export class MarmotGroupEngine<TEnvelope> {
       });
       if (plan !== durablePlan || !this.#tree.isRetentionPublished(plan))
         throw new Error("Retention callback did not publish its checkpoint");
-      await this.#tree.resumeRetentionCleanup();
       return { kind: "committed", floorEpoch: plan.floorEpoch };
     } finally {
       if (this.#retentionLease === lease) this.#retentionLease = undefined;
@@ -994,6 +987,31 @@ export class MarmotGroupEngine<TEnvelope> {
     return this.#delivered.exportEntries();
   }
 
+  /** Release elapsed plaintext evidence, preserving protocol history and dedup. */
+  expireDeliveredPayloads(now: bigint): void {
+    this.#delivered.expire(now);
+  }
+
+  importDeliveryWitness(
+    stateTag: string,
+    epoch: number,
+    envelope: TEnvelope,
+    transportId: string,
+    rumorId: string,
+  ): void {
+    this.#delivered.rememberWitness({
+      stateTag,
+      epoch,
+      envelope,
+      transportId,
+      rumorId,
+    });
+  }
+
+  exportDeliveryWitnesses() {
+    return this.#delivered.witnesses();
+  }
+
   /** Permanently close plaintext delivery bookkeeping on local destruction. */
   destroyDeliveredPayloads(): void {
     this.#assertMutationAllowed();
@@ -1007,7 +1025,7 @@ export class MarmotGroupEngine<TEnvelope> {
 
   acknowledgeInvalidatedPayloads(
     entries: Iterable<
-      import("./delivered-payloads.js").DeliveredAppPayload<TEnvelope>
+      import("./delivered-payloads.js").InvalidatedDelivery<TEnvelope>
     >,
   ): void {
     this.#assertMutationAllowed();
@@ -1091,19 +1109,15 @@ export class MarmotGroupEngine<TEnvelope> {
     const leaveAdmission = await this.#enterAdmission();
     try {
       await this.#disbandHydrated;
-      if (!this.#lifecycleStore) return;
-      const key = disbandConvergenceKey(
-        bytesToHex(this.#state.groupContext.groupId),
-      );
+      if (!this.#storage) return;
       if (!this.#convergencePass || this.#disbandCandidates.size === 0) {
-        await this.#lifecycleStore.removeItem(key);
+        await this.#storage.saveConvergence(null);
         return;
       }
       const wallNow = this.#wallNow();
       const monoNow = this.#now();
-      await this.#lifecycleStore.setItem(
-        key,
-        encodeDisbandConvergence({
+      await this.#storage.saveConvergence(
+        validateDisbandConvergence({
           generation: this.#convergencePass.generation,
           baseEpoch: this.#convergencePass.baseEpoch,
           openedAtWallMs: this.#passOpenedWallMs ?? wallNow,
@@ -1118,8 +1132,8 @@ export class MarmotGroupEngine<TEnvelope> {
               sourceEpoch: evidence.sourceEpoch,
               parentTag: evidence.parentTag,
               childTag: bytesToHex(resultingState.confirmationTag),
-              commitMessage: bytesToHex(encode(mlsMessageEncoder, message)),
-              resultingState: bytesToHex(serializeClientState(resultingState)),
+              commitMessage: encode(mlsMessageEncoder, message),
+              resultingState: serializeClientState(resultingState),
             }),
           ),
         }),
@@ -1144,10 +1158,8 @@ export class MarmotGroupEngine<TEnvelope> {
       // `undefined`, which is this seam's deliberate disposition and must not be
       // converted into a throw.
       this.#assertOutboundProfileSupported();
-      if (!this.#lifecycleStore)
-        throw new Error(
-          "A durable lifecycleStore is required to request disbanding",
-        );
+      if (!this.#storage)
+        throw new Error("Durable storage is required to request disbanding");
       if (this.#state.groupActiveState.kind === "removedFromGroup") {
         await this.#failDisbandRequest("NoLongerMember");
         return undefined;
@@ -1161,6 +1173,11 @@ export class MarmotGroupEngine<TEnvelope> {
         ),
       );
       if (!groupData?.adminPubkeys.includes(actorPubkey)) {
+        // A request this admin already persisted is durably failed with the
+        // typed authority loss. A member who never held a request has no
+        // irreversible intent to record: refuse them up front instead.
+        if (!this.#disbandRequest)
+          throw new Error("Only an active group admin may disband the group");
         await this.#failDisbandRequest("NoLongerAdmin");
         return undefined;
       }
@@ -1247,13 +1264,8 @@ export class MarmotGroupEngine<TEnvelope> {
       // CR-04: this seam had NO removed-from-group refusal at all, and no
       // profile refusal, because it reaches #sendInner directly.
       this.#assertOutboundIntentAllowed();
-      const required =
-        getAppComponents(this.#state.groupContext.extensions) ?? [];
-      const lifecycle = getGroupLifecycle(this.#state.groupContext.extensions);
-      if (required.includes(GROUP_LIFECYCLE_COMPONENT_ID)) {
-        if (lifecycle === "active") return undefined;
-        throw new Error("Lifecycle component is required but not active");
-      }
+      // Authorize before the already-enabled early return, so a non-admin is
+      // refused rather than told enablement is a no-op success.
       const actorPubkey = getCredentialPubkey(
         getCredentialFromLeafIndex(
           this.#state.ratchetTree,
@@ -1263,6 +1275,13 @@ export class MarmotGroupEngine<TEnvelope> {
       const groupData = getMarmotGroupView(this.#state);
       if (!groupData?.adminPubkeys.includes(actorPubkey))
         throw new Error("Only an active group admin may enable disbanding");
+      const required =
+        getAppComponents(this.#state.groupContext.extensions) ?? [];
+      const lifecycle = getGroupLifecycle(this.#state.groupContext.extensions);
+      if (required.includes(GROUP_LIFECYCLE_COMPONENT_ID)) {
+        if (lifecycle === "active") return undefined;
+        throw new Error("Lifecycle component is required but not active");
+      }
       const proposals: Proposal[] = [
         {
           proposalType: appDataUpdateProposalType,
@@ -1428,6 +1447,74 @@ export class MarmotGroupEngine<TEnvelope> {
     }
   }
 
+  /** Reserve a distinct sender generation before handing ciphertext to the transport. */
+  async #encryptApplication(
+    intent: Extract<SendIntent, { kind: "applicationMessage" }>,
+  ) {
+    while (true) {
+      this.#assertOutboundIntentAllowed();
+      const sourceState = this.state;
+      if (
+        intent.expectedParent !== undefined &&
+        intent.expectedParent !== mediaSourceStateToken(sourceState)
+      )
+        throw new StaleMediaPreparationError();
+      let outgoing: ReturnType<typeof deserializeApplicationData> | undefined;
+      try {
+        outgoing = deserializeApplicationData(intent.payload);
+      } catch {
+        /* Opaque app bytes remain supported. */
+      }
+      if (outgoing?.kind === 9) {
+        const mediaTags = outgoing.tags.filter((tag) => tag[0] === "imeta");
+        if (mediaTags.length) {
+          if (intent.expectedParent === undefined)
+            throw new Error(
+              "Media messages require expectedParent from media preparation",
+            );
+          const policy = getEncryptedMediaPolicy(
+            sourceState.groupContext.extensions,
+          );
+          if (!policy) throw new Error("Encrypted media v2 is not enabled");
+          for (const tag of mediaTags) {
+            const reference = parseMediaImetaTag(tag);
+            if (
+              !reference ||
+              reference.locators.some(
+                (locator) => !policy.allowedLocatorKinds.includes(locator.kind),
+              )
+            )
+              throw new Error(
+                "Invalid or out-of-policy outbound v2 attachment",
+              );
+          }
+        }
+      }
+      const expiration = messageExpiration(
+        intent.payload,
+        sourceState,
+        sourceState.groupContext.epoch,
+      );
+      const { newState, message } = await createApplicationMessage({
+        context: {
+          cipherSuite: this.ciphersuite,
+          authService: marmotAuthService,
+          clientConfig: defaultMarmotClientConfig,
+          externalPsks: {},
+        },
+        state: sourceState,
+        message: intent.payload,
+      });
+
+      // State may advance while the asynchronous MLS operation is in flight.
+      // Discard unpublished ciphertext and recheck policy against the current state.
+      if (this.state !== sourceState) continue;
+      this.#rememberSent(message);
+      this.#setState(newState);
+      return { sourceState, newState, message, expiration };
+    }
+  }
+
   async #prepareSend(
     intent: SendIntent,
     wrap: GroupPeeler<TEnvelope>["wrapGroupMessage"],
@@ -1441,81 +1528,15 @@ export class MarmotGroupEngine<TEnvelope> {
     this.#assertOutboundIntentAllowed();
     switch (intent.kind) {
       case "applicationMessage": {
-        const sourceState = this.state;
-        if (
-          intent.expectedParent !== undefined &&
-          intent.expectedParent !== mediaSourceStateToken(sourceState)
-        )
-          throw new StaleMediaPreparationError();
-        let outgoing: ReturnType<typeof deserializeApplicationData> | undefined;
-        try {
-          outgoing = deserializeApplicationData(intent.payload);
-        } catch {
-          /* Opaque app bytes remain supported. */
-        }
-        if (outgoing?.kind === 9) {
-          const mediaTags = outgoing.tags.filter((tag) => tag[0] === "imeta");
-          if (mediaTags.length) {
-            if (intent.expectedParent === undefined)
-              throw new Error(
-                "Media messages require expectedParent from media preparation",
-              );
-            const policy = getEncryptedMediaPolicy(
-              sourceState.groupContext.extensions,
-            );
-            if (!policy) throw new Error("Encrypted media v2 is not enabled");
-            for (const tag of mediaTags) {
-              const reference = parseMediaImetaTag(tag);
-              if (
-                !reference ||
-                reference.locators.some(
-                  (locator) =>
-                    !policy.allowedLocatorKinds.includes(locator.kind),
-                )
-              )
-                throw new Error(
-                  "Invalid or out-of-policy outbound v2 attachment",
-                );
-            }
-          }
-        }
-        let expiration: bigint | undefined;
-        try {
-          const { created_at } = deserializeApplicationData(intent.payload);
-          const retention = getMessageRetention(
-            sourceState.groupContext.extensions,
-          );
-          const u64Max = (1n << 64n) - 1n;
-          if (
-            Number.isSafeInteger(created_at) &&
-            created_at >= 0 &&
-            retention !== undefined &&
-            retention > 0n &&
-            retention <= u64Max
-          ) {
-            const sum = BigInt(created_at) + retention;
-            if (sum <= u64Max) expiration = sum;
-          }
-        } catch {
-          // Expiry is advisory: opaque/invalid payloads or policy cannot supply
-          // a hint, but must not fail an otherwise valid MLS send.
-        }
-        const { newState, message } = await createApplicationMessage({
-          context: {
-            cipherSuite: this.ciphersuite,
-            authService: marmotAuthService,
-            clientConfig: defaultMarmotClientConfig,
-            externalPsks: {},
-          },
-          state: sourceState,
-          message: intent.payload,
-        });
-
-        this.#rememberSent(message);
-        // Consume the sender generation before fallible wrapping. A later
-        // epoch advance must never be overwritten when this await completes,
-        // and failed wrapping must not make a generation reusable.
-        this.#setState(newState);
+        const preparation = this.#applicationRatchet.then(() =>
+          this.#encryptApplication(intent),
+        );
+        this.#applicationRatchet = preparation.then(
+          () => {},
+          () => {},
+        );
+        const { sourceState, newState, message, expiration } =
+          await preparation;
         const envelope = await wrap(message, sourceState, { expiration });
         this.#delivered.record({
           epoch: Number(newState.groupContext.epoch),
@@ -1523,6 +1544,7 @@ export class MarmotGroupEngine<TEnvelope> {
           envelope,
           message,
           payload: intent.payload,
+          expiration,
           ...this.#deliveryAttribution(
             bytesToHex(newState.confirmationTag),
             envelope,
@@ -1531,7 +1553,7 @@ export class MarmotGroupEngine<TEnvelope> {
         });
         const horizon = this.#ledgerHorizon();
         if (horizon !== undefined) this.#delivered.pruneBelow(horizon);
-        return { kind: "applicationMessage", envelope, newState };
+        return { kind: "applicationMessage", envelope, newState, expiration };
       }
 
       case "proposal": {
@@ -1641,7 +1663,7 @@ export class MarmotGroupEngine<TEnvelope> {
         return {
           kind: "proposal",
           envelope,
-          pending: { kind: "proposal", newState },
+          pending: { kind: "proposal", newState, parentState: this.state },
         };
       }
 
@@ -2556,7 +2578,18 @@ export class MarmotGroupEngine<TEnvelope> {
       }
     }
 
-    this.#setState(pending.newState);
+    if (pending.kind === "proposal") {
+      // The pending state is a snapshot from when the proposal was created.
+      // Messages sent or ingested while it was being published have moved
+      // the state on since, so installing the snapshot would undo them (own
+      // and peers' ratchet generations, staged peer proposals, even a whole
+      // epoch). Creating a PublicMessage proposal only adds it to
+      // `unappliedProposals`, so merge just that entry into the current state,
+      // and drop it if the epoch it was proposed in has ended.
+      const staged = this.#stageConfirmedProposal(pending);
+      if (!staged) return [];
+      this.#setState(staged);
+    } else this.#setState(pending.newState);
     // CR-08: a proposal WE staged must land in the tree node snapshot exactly
     // as an inbound one does (`ingest.ts` → `recordProposalStaged`). Without
     // this, the persisted snapshot for the current tip keeps
@@ -2565,6 +2598,37 @@ export class MarmotGroupEngine<TEnvelope> {
     // as a candidate — after a restart.
     if (pending.kind === "proposal") this.#recordProposalStaged(this.#state);
     return [];
+  }
+
+  /**
+   * The current state plus the proposal(s) a confirmed pending proposal
+   * staged, or undefined when the group has left the proposal's epoch.
+   */
+  #stageConfirmedProposal(pending: PendingState): ClientState | undefined {
+    const parent = pending.parentState;
+    if (!parent) return pending.newState;
+    const current = this.#state;
+    if (
+      current.groupContext.epoch !== parent.groupContext.epoch ||
+      bytesToHex(current.confirmationTag) !== bytesToHex(parent.confirmationTag)
+    ) {
+      this.#log()(
+        "dropping confirmed proposal from epoch %d: group is at epoch %d",
+        Number(parent.groupContext.epoch),
+        Number(current.groupContext.epoch),
+      );
+      return undefined;
+    }
+    const added = Object.entries(pending.newState.unappliedProposals).filter(
+      ([ref]) => !Object.hasOwn(parent.unappliedProposals, ref),
+    );
+    return {
+      ...current,
+      unappliedProposals: {
+        ...current.unappliedProposals,
+        ...Object.fromEntries(added),
+      },
+    };
   }
 
   /**
@@ -3162,6 +3226,7 @@ export class MarmotGroupEngine<TEnvelope> {
           : this.retainedStates().find(
               (candidate) => candidate.groupContext.epoch === sourceEpoch,
             );
+      const expiration = messageExpiration(result.message, state, sourceEpoch);
       {
         const deliveryState = mediaSource ?? state;
         const sourceTag = bytesToHex(deliveryState.confirmationTag);
@@ -3171,10 +3236,18 @@ export class MarmotGroupEngine<TEnvelope> {
           envelope,
           message,
           payload: result.message,
+          expiration,
           ...this.#deliveryAttribution(sourceTag, envelope, result.message),
         });
       }
       this.#tree.updateSnapshot(tag, result.newState);
+      if (expirationIsDue(expiration))
+        return {
+          kind: "skipped",
+          envelope,
+          message,
+          reason: "expired-message",
+        };
       return {
         kind: "processed",
         result,
@@ -3183,6 +3256,7 @@ export class MarmotGroupEngine<TEnvelope> {
         sourceParent: mediaSource
           ? mediaSourceStateToken(mediaSource)
           : undefined,
+        expiration,
       };
     }
 
@@ -3496,14 +3570,12 @@ export class MarmotGroupEngine<TEnvelope> {
   }
 
   async #hydrateDisbandState(): Promise<void> {
-    if (!this.#lifecycleStore) return;
-    const encoded = await this.#lifecycleStore.getItem(this.#disbandRequestKey);
-    if (encoded) this.#disbandRequest = decodeDisbandRequest(encoded);
-    const convergence = await this.#lifecycleStore.getItem(
-      disbandConvergenceKey(bytesToHex(this.#state.groupContext.groupId)),
-    );
-    if (!convergence) return;
-    const stored = decodeDisbandConvergence(convergence);
+    if (!this.#storage) return;
+    const loaded = await this.#storage.load();
+    if (loaded.request)
+      this.#disbandRequest = validateDisbandRequest(loaded.request);
+    if (!loaded.convergence) return;
+    const stored = validateDisbandConvergence(loaded.convergence);
     const monoNow = this.#now();
     const wallNow = this.#wallNow();
     for (const candidate of stored.candidates) {
@@ -3514,10 +3586,10 @@ export class MarmotGroupEngine<TEnvelope> {
           : undefined);
       const resultingState =
         (await this.#tree.stateAt(candidate.childTag)) ??
-        deserializeClientState(hexToBytes(candidate.resultingState));
+        deserializeClientState(candidate.resultingState);
       const message =
         (await this.#tree.commitMessageOf(candidate.childTag)) ??
-        decode(mlsMessageDecoder, hexToBytes(candidate.commitMessage));
+        decode(mlsMessageDecoder, candidate.commitMessage);
       if (!parentState || !resultingState || !message)
         throw new Error(
           "Persisted disband candidate is missing history material",
@@ -3562,11 +3634,8 @@ export class MarmotGroupEngine<TEnvelope> {
   }
 
   async #persistDisbandRequest(): Promise<void> {
-    if (!this.#lifecycleStore || !this.#disbandRequest) return;
-    await this.#lifecycleStore.setItem(
-      this.#disbandRequestKey,
-      encodeDisbandRequest(this.#disbandRequest),
-    );
+    if (!this.#storage || !this.#disbandRequest) return;
+    await this.#storage.saveRequest({ ...this.#disbandRequest });
   }
 
   async #failDisbandRequest(
@@ -3763,6 +3832,7 @@ export class MarmotGroupEngine<TEnvelope> {
         envelope,
         message,
         payload,
+        expiration,
       ) => {
         this.#delivered.record({
           epoch,
@@ -3770,6 +3840,7 @@ export class MarmotGroupEngine<TEnvelope> {
           envelope,
           message,
           payload,
+          expiration,
           ...this.#deliveryAttribution(stateTag, envelope, payload),
         });
         const horizon = this.#ledgerHorizon();
@@ -4182,6 +4253,7 @@ export class MarmotGroupEngine<TEnvelope> {
           envelope,
           message,
           payload,
+          expiration,
           stateTag,
           epoch,
           commitDigest,
@@ -4191,6 +4263,7 @@ export class MarmotGroupEngine<TEnvelope> {
           envelope,
           message,
           payload,
+          expiration,
           tag: stateTag,
           epoch,
           commitDigest,
@@ -4593,7 +4666,8 @@ export class MarmotGroupEngine<TEnvelope> {
           kind: "invalidated",
           envelope: inv.envelope,
           message: inv.message,
-          payload: inv.payload,
+          payload: expirationIsDue(inv.expiration) ? undefined : inv.payload,
+          expiration: inv.expiration,
           tag: inv.tag,
           epoch: inv.epoch,
           commitDigest: inv.commitDigest,
@@ -4859,6 +4933,7 @@ export class MarmotGroupEngine<TEnvelope> {
           actionTaken: "accept",
           consumed: [],
           aad: new Uint8Array(),
+          senderLeafIndex: undefined,
         },
       },
     };
@@ -5099,7 +5174,17 @@ function withoutInadmissibleStagedProposals(
         [staged],
         state.ratchetTree,
         ciphersuiteId,
-      ),
+      ) &&
+      // ts-mls refuses a Commit carrying a non-default proposal type
+      // (`app_data_update`, `self_remove`) unless every continuing member
+      // advertises it. Groups not created by marmot-ts need not require
+      // `self_remove`, so one staged there would otherwise block every
+      // local commit for the rest of the epoch.
+      membersLackingProposalSupport(
+        state.ratchetTree,
+        staged.proposal,
+        staged.senderLeafIndex,
+      ).length === 0,
   );
   if (admissible.length === entries.length) return state;
   return { ...state, unappliedProposals: Object.fromEntries(admissible) };

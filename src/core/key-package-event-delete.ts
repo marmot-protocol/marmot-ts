@@ -1,5 +1,10 @@
 /** @module @category Core - Key Package Event */
-import { EventTemplate, NostrEvent } from "applesauce-core/helpers/event";
+import { getDeleteAddressStrings } from "applesauce-core/helpers/delete";
+import {
+  EventTemplate,
+  NostrEvent,
+  type VerifiedEvent,
+} from "applesauce-core/helpers/event";
 import { unixNow } from "../utils/nostr.js";
 import { ADDRESSABLE_KEY_PACKAGE_KIND } from "./protocol.js";
 import { getKeyPackageIdentifier } from "./key-package-event-decode.js";
@@ -61,4 +66,36 @@ export function createDeleteKeyPackageEvent(
     content: "",
     tags: [...kTags, ...eTags, ...aTags],
   };
+}
+
+/**
+ * Returns KeyPackage publications not covered by a verified NIP-09 slot deletion.
+ * Pass the verified kind 30443 and kind 5 events retrieved from the account's
+ * write-capable relays. A deletion applies only to its author's exact slot,
+ * through its timestamp inclusive (transports/nostr.md, "Slot deletion").
+ */
+export function filterDeletedKeyPackages<T extends NostrEvent = VerifiedEvent>(
+  events: readonly T[],
+): T[] {
+  const cutoffs = new Map<string, number>();
+  for (const event of events) {
+    if (event.kind !== 5) continue;
+    const authorPrefix = `${ADDRESSABLE_KEY_PACKAGE_KIND}:${event.pubkey}:`;
+    for (const address of getDeleteAddressStrings(event)) {
+      if (!address.startsWith(authorPrefix)) continue;
+      cutoffs.set(
+        address,
+        Math.max(cutoffs.get(address) ?? -Infinity, event.created_at),
+      );
+    }
+  }
+  return events.filter((event) => {
+    if (event.kind !== ADDRESSABLE_KEY_PACKAGE_KIND) return false;
+    const slot = getKeyPackageIdentifier(event);
+    const address = `${event.kind}:${event.pubkey}:${slot}`;
+    return (
+      slot !== undefined &&
+      event.created_at > (cutoffs.get(address) ?? -Infinity)
+    );
+  });
 }

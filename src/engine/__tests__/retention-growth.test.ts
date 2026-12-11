@@ -33,18 +33,27 @@ import {
   serializeApplicationRumor,
 } from "../../core/group-message.js";
 import { deriveMediaEncryptionKey } from "../../core/media/crypto.js";
-import {
-  GroupSession,
-  type GroupSessionHistory,
-} from "../../client/session/group-session.js";
-import { decodeDeliveredEvidence } from "../../client/session/delivered-payload-store.js";
+import { GroupSession } from "../../client/session/group-session.js";
+import { deserializeApplicationData } from "../../core/application-rumor.js";
 import { GroupRuntime } from "../../client/runtime/group-runtime.js";
 import { linkPublicationRetention } from "../../client/runtime/publication-retention.js";
 import { NostrWelcomeDelivery } from "../../client/transport/nostr/welcome-delivery.js";
 import { NostrGroupPeeler } from "../../client/group/nostr-peeler.js";
-import { InMemoryKeyValueStore } from "../../extra/in-memory-key-value-store.js";
+import { memoryGroupDatabase } from "../../__tests__/helpers/database.js";
+import { groupTreeStore } from "../../client/storage/database/group-batch.js";
+import type { MarmotGroupDatabase } from "../../client/storage/database/types.js";
+
+/** Physical row count of one in-memory table (test-only introspection). */
+function tableSize(database: MarmotGroupDatabase, table: string): number {
+  return (
+    database as unknown as {
+      store: { committed: Record<string, Map<string, unknown>> };
+    }
+  ).store.committed[table].size;
+}
 import { DEFAULT_CONVERGENCE_POLICY } from "../../core/convergence.js";
 import { GroupHistoryTree } from "../history-tree.js";
+import { RumorDatabase } from "../../client/storage/database/message-database.js";
 import { contentDedupId } from "../message-dedup.js";
 import type { RetainedAppliedLink } from "../retained-store.js";
 import type { StateNotification } from "../state-notifications.js";
@@ -81,11 +90,7 @@ function rumor(author: string, ordinal: number) {
   return serializeApplicationRumor(value);
 }
 
-async function fixture(
-  horizon: number,
-  appWindow = 2,
-  history?: GroupSessionHistory,
-) {
+async function fixture(horizon: number, appWindow = 2) {
   const impl = await getCiphersuiteImpl(
     "MLS_128_DHKEMX25519_AES128GCM_SHA256_Ed25519",
     defaultCryptoProvider,
@@ -132,16 +137,11 @@ async function fixture(
     privateKeys: packages[1].privatePackage,
     ratchetTree: undefined,
   });
-  const store = new InMemoryKeyValueStore<Uint8Array>();
-  const rewindStore = new InMemoryKeyValueStore<Uint8Array>();
-  const ingestStateStore = new InMemoryKeyValueStore<Uint8Array>();
+  const database = memoryGroupDatabase();
   let now = 0;
   const options = {
     ciphersuite: impl,
-    store,
-    rewindStore,
-    ingestStateStore,
-    history,
+    database,
     convergencePolicy: {
       ...DEFAULT_CONVERGENCE_POLICY,
       maxRewindCommits: horizon,
@@ -152,7 +152,7 @@ async function fixture(
     scheduler: { setTimer: () => 0, clearTimer: () => {} },
   };
   const tree = new GroupHistoryTree(initial, { snapshotCacheSize: 2 });
-  tree.bindStore(rewindStore);
+  tree.bindStore(groupTreeStore(database));
   const session = new GroupSession({
     ...options,
     state: copy(initial),
@@ -184,9 +184,13 @@ async function fixture(
     await session.save(true);
   };
   const reload = async () =>
-    (await GroupHistoryTree.load(rewindStore, bytesToHex(session.id), {
-      snapshotCacheSize: 2,
-    }))!;
+    (await GroupHistoryTree.load(
+      groupTreeStore(database),
+      bytesToHex(session.id),
+      {
+        snapshotCacheSize: 2,
+      },
+    ))!;
   return {
     impl,
     context,
@@ -202,14 +206,12 @@ async function fixture(
       now += 100;
     },
     reload,
-    store,
-    rewindStore,
-    ingestStateStore,
+    database,
   };
 }
 
 async function drain(
-  session: GroupSession<GroupSessionHistory | undefined>,
+  session: GroupSession,
   events: Parameters<GroupSession["ingest"]>[0],
 ) {
   const results = [];
@@ -464,35 +466,32 @@ describe("sustained recovery-safe retention", () => {
             bytesToHex(f.session.state.confirmationTag),
           );
           await f.settle();
-          const keys = await f.rewindStore.keys();
+          const historyRows = tableSize(f.database, "history");
           const loaded = await f.reload();
-          expect(loaded.tags()).toEqual(f.tree.tags());
+          // A reload orders nodes by (epoch, tag), not insertion order.
+          expect(loaded.tags().sort()).toEqual(f.tree.tags().sort());
           let receivers = 0;
           for (const tag of loaded.tags())
             receivers += (await loaded.stateAt(tag))!.historicalReceiverData
               .size;
           const canonical = f.session.retainedStates();
-          const evidence = decodeDeliveredEvidence(
-            (await f.ingestStateStore.getItem(
-              `${bytesToHex(f.session.id)}/delivered-payloads/v1`,
-            ))!,
-            loaded,
-          );
-          const ingestKeys = await f.ingestStateStore.keys();
+          // Delivery rows that still hold re-adoption evidence.
+          const evidence = await f.database.deliveries.withEvidence();
+          const effectCount = tableSize(f.database, "effects");
           samples.push([
             f.tree.size,
             heavyOwner.size,
-            ...["edge", "state", "commit"].map(
-              (namespace) =>
-                keys.filter((key) => key.includes(`/${namespace}/`)).length,
-            ),
+            // One history row holds a node's edge, snapshot and commit.
+            historyRows,
+            historyRows,
+            historyRows,
             canonical.length,
             sentOwner.size,
             seenOwner.size,
             outerOwner.size,
-            evidence.entries.length,
-            ingestKeys.filter((key) => key.includes("/ingest/wrapper/")).length,
-            ingestKeys.filter((key) => key.includes("/ingest/effect/")).length,
+            evidence.length,
+            tableSize(f.database, "wrappers"),
+            effectCount,
             receivers,
             canonical.reduce(
               (sum, state) => sum + state.historicalReceiverData.size,
@@ -684,20 +683,11 @@ describe("sustained recovery-safe retention", () => {
     }
   });
 
-  it("pins an actual fork-invalidated delivery across two session restarts until its real history retraction succeeds", async () => {
-    let fail = true;
+  it("retracts an actual fork-invalidated delivery atomically so retention can prune its source across restarts", async () => {
     const removed: string[] = [];
-    const history = {
-      saveMessage: async () => {},
-      removeMessage: async (id: string) => {
-        if (fail) throw new Error("retraction unavailable");
-        removed.push(id);
-      },
-      purgeMessages: async () => {
-        throw new Error("no application purge");
-      },
-    };
-    const f = await fixture(1, 0, history);
+    const f = await fixture(1, 0);
+    const rumors = new RumorDatabase(f.session.database);
+    rumors.removed$.subscribe((rumor) => removed.push(rumor.id));
     let session = f.session;
     try {
       const update = (await session.send({ kind: "selfUpdate" })).publish[0];
@@ -705,9 +695,11 @@ describe("sustained recovery-safe retention", () => {
       session.confirmPublished(update.pending);
       await f.runtime.publishApplication(update.envelope);
       const payload = rumor(member.pubkey, 301);
+      const rumorId = deserializeApplicationData(payload).id;
       const work = (await session.send({ kind: "applicationMessage", payload }))
         .publish[0];
       await f.runtime.publishApplication(work.envelope);
+      expect(await f.database.deliveries.countByRumor(rumorId)).toBe(1);
       const source = bytesToHex(session.state.confirmationTag);
       const alternate = await createCommit({
         context: f.context,
@@ -737,6 +729,12 @@ describe("sustained recovery-safe retention", () => {
       expect(results.some((result) => result.kind === "invalidated")).toBe(
         true,
       );
+      // The retraction committed with the switch: no support, no message,
+      // no evidence, and live readers were told.
+      expect(await f.database.deliveries.countByRumor(rumorId)).toBe(0);
+      expect(await f.database.messages.get(rumorId)).toBeUndefined();
+      expect(await f.database.deliveries.withEvidence()).toEqual([]);
+      expect(removed).toEqual([rumorId]);
       for (const result of results)
         if (
           result.kind === "stateInvalidated" ||
@@ -750,51 +748,24 @@ describe("sustained recovery-safe retention", () => {
         await f.runtime.publishApplication(next.envelope);
         await f.settle();
       }
-      const id = bytesToHex(session.id);
-      const key = `${id}/delivered-payloads/v1`;
-      expect(
-        decodeDeliveredEvidence(
-          (await f.ingestStateStore.getItem(key))!,
-          f.tree,
-        ).pending,
-      ).toHaveLength(1);
+      // Nothing pins the abandoned source any more.
+      expect(session.historyTree.hasNode(source)).toBe(false);
+      expect(session.historyTree.size).toBe(2);
       session.dispose();
       for (let restart = 0; restart < 2; restart++) {
         session = new GroupSession({
           ...f.options,
-          state: deserializeClientState((await f.store.getItem(id))!),
+          state: deserializeClientState((await f.database.group()).state!),
           historyTree: await f.reload(),
         });
         await drain(session, []);
         await session.save(true);
-        const evidence = decodeDeliveredEvidence(
-          (await f.ingestStateStore.getItem(key))!,
-          session.historyTree,
-        );
-        expect(evidence.pending).toHaveLength(1);
-        expect(evidence.pending[0].payload).toEqual(payload);
-        expect(session.historyTree.hasNode(source)).toBe(true);
+        expect(session.historyTree.hasNode(source)).toBe(false);
+        expect(await f.database.messages.get(rumorId)).toBeUndefined();
+        expect(await f.database.deliveries.countByRumor(rumorId)).toBe(0);
         if (restart === 0) session.dispose();
       }
-      fail = false;
-      await drain(session, []);
-      f.tick();
-      for (const result of await session.driveConvergence())
-        if (
-          result.kind === "stateInvalidated" ||
-          result.kind === "stateRevalidated"
-        )
-          await session.acknowledgeConvergenceEffect(result);
-      await session.save(true);
-      expect(removed).toHaveLength(1);
-      expect(
-        decodeDeliveredEvidence(
-          (await f.ingestStateStore.getItem(key))!,
-          session.historyTree,
-        ).pending,
-      ).toEqual([]);
-      expect(session.historyTree.hasNode(source)).toBe(false);
-      expect(session.historyTree.size).toBe(2);
+      expect(removed).toEqual([rumorId]);
     } finally {
       session.dispose();
       f.session.dispose();
@@ -853,7 +824,6 @@ describe("sustained recovery-safe retention", () => {
         appPayloadPastEpochLimit: 0,
       };
       await f.tree.publishRetention(await f.tree.prepareRetention(options));
-      await f.tree.resumeRetentionCleanup();
       const loaded = await f.reload();
       const pinned = (await loaded.stateAt(tip))!;
       expect([...pinned.historicalReceiverData.keys()]).toEqual([3n]);
@@ -871,7 +841,6 @@ describe("sustained recovery-safe retention", () => {
       await loaded.publishRetention(
         await loaded.prepareRetention({ ...options, canonicalTipTag: child }),
       );
-      await loaded.resumeRetentionCleanup();
       const released = await f.reload();
       expect(
         (await released.stateAt(tip))!.historicalReceiverData.has(3n),
@@ -906,7 +875,6 @@ describe("sustained recovery-safe retention", () => {
             canonicalTipTag: currentTag,
           }),
         );
-        await released.resumeRetentionCleanup();
         if (step >= 1) {
           expect(released.hasNode(tip)).toBe(false);
           expect(released.size).toBe(3);

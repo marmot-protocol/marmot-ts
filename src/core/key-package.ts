@@ -29,7 +29,7 @@ import {
   produceAccountIdentityProof,
 } from "./components/index.js";
 import { getCredentialPubkey } from "./credential.js";
-import { defaultCapabilities } from "./default-capabilities.js";
+import { getSupportedCapabilities } from "./default-capabilities.js";
 import { LAST_RESORT_EXTENSION_TYPE } from "./protocol.js";
 import { readKeyPackageDictionary } from "./key-package-dictionary.js";
 import { appComponentsEntry } from "./components/dictionary.js";
@@ -108,6 +108,11 @@ export type GenerateKeyPackageOptions = {
    */
   createdAt?: number;
   ciphersuiteImpl: CiphersuiteImpl;
+  /**
+   * The crypto provider whose ciphersuites the default capabilities advertise
+   * when `capabilities` is omitted. Defaults to the ts-mls default provider.
+   */
+  cryptoProvider?: CryptoProvider;
 };
 
 /**
@@ -127,6 +132,7 @@ export async function generateKeyPackage({
   createdAt,
   signatureKeyPair: suppliedSignatureKeyPair,
   ciphersuiteImpl,
+  cryptoProvider,
 }: GenerateKeyPackageOptions): Promise<CompleteKeyPackage> {
   if (credential.credentialType !== defaultCredentialTypes.basic)
     throw new Error("Marmot key packages must use a basic credential");
@@ -136,7 +142,16 @@ export async function generateKeyPackage({
 
   const resolvedCapabilities = capabilities
     ? ensureMarmotCapabilities(capabilities)
-    : defaultCapabilities();
+    : await getSupportedCapabilities(cryptoProvider ?? defaultCryptoProvider);
+  // The KeyPackage's own ciphersuite is always one the client supports.
+  if (
+    !capabilities &&
+    !resolvedCapabilities.ciphersuites.includes(ciphersuiteImpl.id)
+  )
+    resolvedCapabilities.ciphersuites = [
+      ciphersuiteImpl.id,
+      ...resolvedCapabilities.ciphersuites,
+    ];
   const resolvedLifetime = lifetime ?? createDefaultKeyPackageLifetime();
   // WIRE-01 produce path: the cap must hold regardless of how lifetime is
   // supplied. The default is always within cap, so this check only ever

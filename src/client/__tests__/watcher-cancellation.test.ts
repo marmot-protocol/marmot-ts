@@ -1,30 +1,18 @@
 import { PrivateKeyAccount } from "applesauce-accounts/accounts";
 import { describe, expect, it, vi } from "vitest";
 import { MockNetwork } from "../../__tests__/helpers/mock-network.js";
-import { InMemoryKeyValueStore } from "../../extra/in-memory-key-value-store.js";
+import { memoryDatabase } from "../../__tests__/helpers/database.js";
 import { MarmotClient } from "../marmot-client.js";
 import type { StoredKeyPackage } from "../key-package-manager.js";
-import type { SerializedClientState } from "../../core/client-state.js";
 import type { UnreadInvite } from "../invite-manager.js";
-import { GroupRumorHistory } from "../group/group-rumor-history.js";
-import { GroupMediaStore } from "../group/group-media-store.js";
 
 function fixture() {
-  const store = new InMemoryKeyValueStore<StoredKeyPackage>();
+  const database = memoryDatabase();
   const client = new MarmotClient({
-    groupStateStore: new InMemoryKeyValueStore<SerializedClientState>(),
-    keyPackageStore: store,
+    database,
     signer: PrivateKeyAccount.generateNew().signer,
     network: new MockNetwork(),
   });
-  const backend = {
-    queryRumors: async () => [],
-    addRumor: async () => {},
-    removeRumor: async () => {},
-    clear: async () => {},
-  };
-  const history = new GroupRumorHistory(backend);
-  const media = new GroupMediaStore();
   return [
     {
       name: "key packages",
@@ -32,7 +20,7 @@ function fixture() {
         client.keyPackages.watchKeyPackages({ signal }),
       count: () => client.keyPackages.listenerCount("updated"),
       changed: () => client.keyPackages.emit("updated", {} as StoredKeyPackage),
-      block: () => vi.spyOn(store, "keys"),
+      block: () => vi.spyOn(database.account.keyPackages, "all"),
     },
     {
       name: "unread invites",
@@ -54,20 +42,6 @@ function fixture() {
       count: () => client.invites.listenerCount("read"),
       changed: () => client.invites.emit("read", "id"),
       block: () => vi.spyOn(client.invites, "getUnread"),
-    },
-    {
-      name: "history",
-      watch: (signal?: AbortSignal) => history.subscribe(undefined, { signal }),
-      count: () => history.listenerCount("cleared"),
-      changed: () => history.emit("cleared"),
-      block: () => vi.spyOn(backend, "queryRumors"),
-    },
-    {
-      name: "media",
-      watch: (signal?: AbortSignal) => media.subscribe({ signal }),
-      count: () => media.listenerCount("cleared"),
-      changed: () => media.emit("cleared"),
-      block: () => vi.spyOn(media, "listMedia"),
     },
   ];
 }
@@ -160,7 +134,7 @@ describe("public watcher cancellation", () => {
       f.changed();
       resolve([]);
       expect((await first).done).toBe(false);
-      // History and media discard overtaken queries; the other watchers emit another
+      // History discards overtaken queries; the other watchers emit another
       // current snapshot on the next pull.
       if (index < 4) expect((await watcher.next()).done).toBe(false);
       await watcher.return(undefined);
@@ -195,8 +169,7 @@ describe("public watcher cancellation", () => {
 
   it("annotated invitations refresh joinability on key package changes", async () => {
     const client = new MarmotClient({
-      groupStateStore: new InMemoryKeyValueStore<SerializedClientState>(),
-      keyPackageStore: new InMemoryKeyValueStore<StoredKeyPackage>(),
+      database: memoryDatabase(),
       signer: PrivateKeyAccount.generateNew().signer,
       network: new MockNetwork(),
     });
@@ -218,8 +191,7 @@ describe("public watcher cancellation", () => {
 
   it("annotated invitations cancel during validation", async () => {
     const client = new MarmotClient({
-      groupStateStore: new InMemoryKeyValueStore<SerializedClientState>(),
-      keyPackageStore: new InMemoryKeyValueStore<StoredKeyPackage>(),
+      database: memoryDatabase(),
       signer: PrivateKeyAccount.generateNew().signer,
       network: new MockNetwork(),
     });

@@ -4,6 +4,3 @@
 [submodule "marmot"]
 	path = refs/marmot
 	url = https://github.com/marmot-protocol/marmot
-[submodule "mdk"]
-	path = refs/mdk
-	url = https://github.com/marmot-protocol/mdk

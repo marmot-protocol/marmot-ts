@@ -51,6 +51,24 @@ jobs:
       - name: Build Library
         run: pnpm build
 
+      - uses: oven-sh/setup-bun@v2
+
+      - name: Verify packaged applications outside the workspace
+        run: |
+          consumer=$(mktemp -d)
+          pnpm pack --pack-destination "$consumer"
+          pnpm --dir cli pack --pack-destination "$consumer"
+          pnpm --dir tui typecheck
+          pnpm --dir tui pack --pack-destination "$consumer"
+          cd "$consumer"
+          npm install --no-audit --no-fund --ignore-scripts ./*.tgz
+          node_modules/.bin/marmots --version
+          node_modules/.bin/marmotsd --help
+          node_modules/.bin/marmots-tui --help
+
+      - name: Build web demos
+        run: pnpm --dir demos build
+
       - name: Upload Library Artifact
         uses: actions/upload-artifact@v7
         with:

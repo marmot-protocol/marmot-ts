@@ -38,7 +38,6 @@ Thank you for your interest in contributing to marmot-ts! This document provides
 - `pnpm compile` - Compile production TypeScript files
 - `pnpm test` - Run Vitest in watch mode
 - `pnpm vitest run` - Run the runtime test suite once
-- `pnpm conformance:extended` - Run the extended conformance suite
 - `pnpm typecheck:tests` - Strictly typecheck all source, test, and helper TypeScript without emitting files
 - `pnpm format` / `pnpm lint` - Format code / check formatting with Prettier
 - `pnpm prepare` - Build the workspace MLS fork (also runs during installation)
@@ -57,13 +56,12 @@ Before opening a PR, run:
 pnpm check
 ```
 
-This checks formatting, TypeScript (including tests), the runtime tests, and the
+This checks formatting, TypeScript (including tests), runtime tests, and the
 build. Use `pnpm format` to fix formatting. Add or update tests when they protect
 meaningful behavior; retire temporary migration checks when they stop being useful.
 
-CI also runs the runtime tests on supported Node, Bun, and Deno versions, extended
-conformance tests, and packaging/release script tests. Run `pnpm conformance:extended`
-locally when changing protocol behavior, and `pnpm docs:build` when changing docs.
+CI also runs runtime tests on supported Node, Bun, and Deno versions. Run
+`pnpm docs:build` when changing docs.
 The release commands verify the packed tarball before publishing; there is no
 separate consumer smoke harness to run.
 
@@ -72,33 +70,78 @@ separate consumer smoke harness to run.
 For each user-visible library change, add a short description to `## Unreleased` in
 `CHANGELOG.md`. Describe what library users can do or what now works better. Group
 entries under Added, Changed, Fixed, or Breaking changes as appropriate, and include
-migration guidance for breaking changes. Internal-only maintenance does not need an entry.
+migration guidance for breaking changes. Keep each entry to one or two sentences
+with no code blocks, and link to the docs for details. Internal-only maintenance does not need an entry.
+CLI and terminal chat app changes go in `cli/CHANGELOG.md` and `tui/CHANGELOG.md`.
 
 ## Releases
 
-Configure the npm package's GitHub trusted publisher for `marmot-protocol/marmot-ts`,
-workflow `release.yml`, and environment `npm`. Direct publishing is not needed: the
-release workflow authenticates through OIDC and stages the publish with
+The library (`@internet-privacy/marmot-ts`), the CLI (`@internet-privacy/marmots-cli`)
+and the terminal chat app (`@internet-privacy/marmots-tui`) are each published to
+npm by `release.yml`. The apps keep in lock step with the library's major version:
+before 1.0 the 0.x minor counts as the major, so library 0.10.x pairs with CLI and
+TUI 0.10.y. Each app may release its own patches (and its own minors from 1.0 on).
+`scripts/app-release.mjs` enforces this and fails any release where they differ.
+
+For each of the three packages, configure the npm GitHub trusted publisher for
+`marmot-protocol/marmot-ts`, workflow `release.yml`, and environment `npm`, and
+allow it to stage publishes (`npm trust github … --allow-stage-publish`). The
+release workflow authenticates through OIDC and stages each publish with
 `npm stage publish`, so no npm token secret is needed.
 
+A package must exist on npm before a trusted publisher can be configured for it,
+and a version can be staged only once. So the first version of a new package (the
+CLI and TUI at 0.10.0) is published by hand, before its release tag is pushed:
+
+1. After the release commit is merged, check it out, run `pnpm build`, and pack the
+   app from it: `pnpm --dir cli pack` (and `pnpm --dir tui pack`).
+2. `npm stage publish <tarball> --access public`, then approve it (step 6 below).
+3. Configure the package's trusted publisher as above.
+4. Push the release tag. The workflow skips app versions already on npm.
+
+If staging an app fails during a release, the workflow reports it and still
+creates the GitHub release and binaries; stage that app by hand as above.
+
+To release the library, which also releases the apps:
+
 1. Move the Unreleased entries into a section named for the release version and leave
-   an empty `## Unreleased` section for future changes.
-2. Update the root `package.json` version and run `pnpm install --lockfile-only`.
+   an empty `## Unreleased` section for future changes. Do the same in
+   `cli/CHANGELOG.md` and `tui/CHANGELOG.md` for the app versions being released.
+2. Update the root `package.json` version. When this starts a new major (0.x minor
+   before 1.0), set `cli/package.json` and `tui/package.json` to the same major in
+   the same commit (for example 0.10.0). Run `pnpm install --lockfile-only`.
 3. Run `pnpm check` and ensure CI passes.
 4. Commit the release metadata through a PR and merge it into `master`.
-5. Tag the merged commit as `v<version>` (for example, `v0.6.0`) and push the tag.
-   The release workflow verifies the version and changelog, stages the library on
-   npm with provenance, and creates a GitHub release from those notes. Each step is
-   skipped when its result already exists (the version is on npm, or the GitHub
-   release exists), so re-pushing a tag or re-running the workflow does not
-   republish or duplicate a release.
-6. Approve the staged package on npmjs.com (package → Staged Packages → Approve) or
-   with `npm stage approve <stage-id>`; either asks for 2FA. The version is not live
+5. Tag the merged commit as `v<version>` (for example, `v0.10.0`) and push the tag to
+   the GitHub remote (`git push gh v0.10.0`; `origin` is the Nostr remote).
+   The release workflow checks the versions and changelog, stages the library and
+   any CLI or TUI version not yet on npm with provenance, creates a GitHub release
+   from the library's notes (marked latest), and attaches the standalone binaries
+   with a `SHA256SUMS` file. Each step is skipped when its result already exists
+   (the version is on npm, or the GitHub release exists), so re-pushing a tag or
+   re-running the workflow does not republish or duplicate a release. A staged but
+   unapproved version is not "on npm" yet and cannot be staged again, so approve
+   every staged version before re-running a release.
+6. Approve each staged package on npmjs.com (package → Staged Packages → Approve) or
+   with `npm stage approve <stage-id>`; either asks for 2FA. A version is not live
    on npm until it is approved.
 7. Mark the release on Nostr with `ngit release publish <version> --tag v<version>`.
    The manifest at `.ngit/release.yaml` holds the application identity, reads the
    notes for the version from `CHANGELOG.md`, and links the version's npm tarball
    as a platform-agnostic URL asset (nothing is uploaded to Blossom).
+
+To release a patch of one app without a library release, bump its `package.json`
+version within the library's major, add a `## <version>` section to its changelog,
+merge, and push a `marmots-cli-v<version>` or `marmots-tui-v<version>` tag. The
+workflow stages that app on npm, creates a GitHub release from its changelog notes
+(not marked latest, so `releases/latest/download` links keep following library
+releases), and attaches only that app's binaries. Approve the staged package as in
+step 6.
+
+Every push to `master` builds the binaries as workflow artifacts kept for a day,
+so changes without a release version can be tried. They report the package version
+with a `-dev+<sha>` suffix and skip the version lock-step check. To build another
+ref, run the Release binaries workflow by hand with no tag.
 
 `pnpm release` publishes the root library package locally; it does not publish
 workspace packages. `pnpm release-next` continues to publish temporary prereleases
@@ -106,5 +149,17 @@ from the tip of `origin/master`. Log in with `npm login` first. The script build
 and verifies the root package tarball, then publishes that exact tarball under
 `next` (for example, `0.6.1-next.20261007211500`), leaving `latest` unchanged.
 The original package manifest and lockfile are restored on success or failure.
-Run `node --test scripts/__tests__/release-next.test.mjs` to check the release
-flow without publishing.
+Run `pnpm vitest run scripts/__tests__/release-next.test.mjs` to check the
+release flow without publishing.
+
+## Application packages
+
+Build the library with `pnpm build` before working against its package exports.
+From the repository root, `pnpm build:cli` builds the library and CLI, `pnpm cli`
+compiles the library and CLI incrementally and runs `marmots` with any arguments
+forwarded, `pnpm tui` starts terminal chat under Bun, and `pnpm demos` starts the
+browser debugger.
+
+To prepare local tarballs, run `pnpm --dir cli pack` and `pnpm --dir tui pack`
+after building the library. Use pnpm so the `workspace:^` dependency becomes
+`^<library version>` in each archive.

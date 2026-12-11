@@ -24,6 +24,26 @@ await client.groups.send(group.id, createApplicationMessageIntent(rumor));
 
 `client.groups.send` resolves to one publish result per published event. If a [history](/client/history) backend is configured, the sent rumor is saved to it automatically, so you don't need a separate "optimistic echo" path.
 
+## Mention someone
+
+Put the profile's NIP-21 link in the text. `createChatRumor` finds those links and adds a `p` tag for each mentioned pubkey, which is how other clients recognise a mention (NIP-27):
+
+```typescript
+import { npubEncode } from "applesauce-core/helpers/pointers";
+
+const rumor = createChatRumor({
+  pubkey: await client.signer.getPublicKey(),
+  content: `Thanks nostr:${npubEncode(alicePubkey)}!`,
+});
+// rumor.tags === [["p", alicePubkey]]
+```
+
+- `nostr:npub…`, `nostr:nprofile…` and bare `npub1…` links are mentions. Each pubkey is tagged once, in order of first appearance. A `nprofile` link keeps its first relay as the tag's relay hint.
+- A link counts only at the start of the text, after whitespace, or after ` (`. One glued to other characters, such as `@nostr:npub…`, is plain text.
+- Links to events and addresses are not mentions of a person. Applesauce's tagging, which this uses, does tag the pubkey that published a linked address (`nostr:naddr1…`).
+- Tags you pass in come first and are kept. The text is sent as written, and the rumor `id` is computed after tagging.
+- A mention never changes membership: it neither invites the person nor lets them read the group. Agents in a chat use `p` tags to tell when they are addressed, so mentioning an agent can make it answer.
+
 ## Send a custom kind
 
 Any valid unsigned rumor can be sent. Compute its `id` with `getEventHash`; serialization rejects a rumor whose `id` does not match its contents:
@@ -56,16 +76,17 @@ When the group is resolving concurrent commits (`group.convergenceStatus` is not
 
 - backfills the group's kind 445 events from its relays, then opens a live subscription;
 - verifies each event's signature and `h` tag, drops duplicates, and ingests events in order;
+- follows relay and routing id changes made by commits;
 - connects groups that are created, joined, or loaded later, and disconnects groups that are left, removed, destroyed, or unloaded.
 
 ```typescript
-const connection = client.groups.connectAll();
+client.groups.connectAll();
 
 // On shutdown or account switch:
-connection.unsubscribe();
+client.groups.disconnectAll();
 ```
 
-Use `client.groups.connect(groupId)` to connect a single group instead. Both accept `{ signal, fallbackRelays }`. Groups with no relays of their own use `fallbackRelays`; groups with neither are skipped. On memory-constrained devices you can bound backfill with `backfillPageSize` and `backfillMaxPages`.
+Use `client.groups.connect(groupId)` and `client.groups.disconnect(groupId)` to control groups one at a time instead, for example to [keep only recently viewed groups live](/client/groups#keep-only-recent-groups-live). Both `connect` and `connectAll` accept `{ fallbackRelays }`. Groups with no relays of their own use `fallbackRelays`; groups with neither stay idle until a commit gives them relays. Implement the optional [network `backfill`](/client/network#exhaustive-backfill) method to use your transport's history reconciliation. Otherwise, Marmot uses paginated requests, which you can bound with `backfillPageSize` and `backfillMaxPages`; these bounds apply only to the fallback.
 
 ## Handle incoming messages
 
@@ -80,7 +101,7 @@ group.on("applicationMessage", (data) => {
 });
 ```
 
-`applicationMessage` fires only for received messages, not your own sends. For a chat timeline, render from [`group.history.subscribe()`](/client/history#live-timeline) instead: it includes both sent and received messages and refreshes automatically when a message is retracted.
+`applicationMessage` fires only for received messages, not your own sends. For a chat timeline, render from [`group.store.timeline()`](/client/history#live-timeline): it includes both sent and received messages and updates automatically when a message is retracted.
 
 ## Observe ingest results
 
@@ -141,7 +162,7 @@ client.groups.on("ingestResult", async (groupId, result) => {
 After you apply a `stateInvalidated` or `stateRevalidated` result, call `group.session.acknowledgeConvergenceEffect(result)`. Unacknowledged effects are reported again on the next ingest (including after restart) so your app can't miss them.
 :::
 
-Retractions can happen without any new relay event, when a convergence timer settles. Listen on the `ingestResult` event rather than only inspecting results from your own `ingest()` calls. If you render from `group.history.subscribe()`, retracted messages disappear from the timeline automatically.
+Retractions can happen without any new relay event, when a convergence timer settles. Listen on the `ingestResult` event rather than only inspecting results from your own `ingest()` calls. If you render from `group.store.timeline()`, retracted messages disappear from the timeline automatically.
 
 ## Ingest events from a custom transport
 

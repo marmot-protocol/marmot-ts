@@ -64,7 +64,10 @@ async function memberGroup() {
   );
   const context: MlsContext = {
     cipherSuite: impl,
-    authService: { validateCredential: async () => true },
+    authService: {
+      batchSize: 32,
+      validateCredentialBatch: async () => ({ kind: "ok" }),
+    },
   };
   const adminKp = await generateKeyPackage({
     credential: createCredential(adminPubkey),
@@ -134,7 +137,10 @@ async function stageForeignProposal(
   const { message } = await createProposal({
     context: {
       cipherSuite: impl,
-      authService: { validateCredential: async () => true },
+      authService: {
+        batchSize: 32,
+        validateCredentialBatch: async () => ({ kind: "ok" }),
+      },
     },
     state: adminState,
     wireAsPublicMessage: true,

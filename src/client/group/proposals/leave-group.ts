@@ -1,6 +1,7 @@
 /** @module @category Client - Proposals */
 import { ProposalSelfRemove, selfRemoveProposalType } from "ts-mls";
 
+import { membersLackingProposalSupport } from "../../../core/capabilities.js";
 import { getPubkeyLeafNodeIndexes } from "../../../core/group-members.js";
 import { ProposalAction } from "../marmot-group.js";
 
@@ -16,6 +17,10 @@ import { ProposalAction } from "../marmot-group.js";
  * sender regardless of how many leaves they hold; the leaf lookup here only
  * guards that the caller is actually a member.
  *
+ * Throws when a remaining member's leaf does not advertise `self_remove`
+ * (possible in groups not created by marmot-ts, which need not require it):
+ * nobody could commit the proposal, so the member must be removed instead.
+ *
  * @param pubkey - The Nostr public key (hex string) of the member leaving.
  * @returns A {@link ProposalAction} yielding one {@link ProposalSelfRemove}.
  */
@@ -28,8 +33,21 @@ export function proposeLeaveGroup(
     if (leafIndexes.length === 0)
       throw new Error(`Could not find own leaf node in the ratchet tree.`);
 
-    return [
-      { proposalType: selfRemoveProposalType } satisfies ProposalSelfRemove,
-    ];
+    const proposal = {
+      proposalType: selfRemoveProposalType,
+    } satisfies ProposalSelfRemove;
+    // No member could commit a self_remove that a continuing member does
+    // not support, so the leave would stay pending forever.
+    const lacking = membersLackingProposalSupport(
+      state.ratchetTree,
+      proposal,
+      Number(state.privatePath.leafIndex),
+    );
+    if (lacking.length > 0)
+      throw new Error(
+        `Cannot leave this group with self_remove: ${lacking.length} member(s) do not support it. Ask an admin to remove you instead.`,
+      );
+
+    return [proposal];
   };
 }

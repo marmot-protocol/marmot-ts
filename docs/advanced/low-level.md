@@ -76,3 +76,17 @@ await myStore.setItem("group", serializeClientState(clientState));
 ```
 
 From here, sending a message means creating an MLS application message with ts-mls, wrapping it with `createGroupEvent`, and publishing it yourself; receiving means `decryptGroupMessages` followed by ts-mls message processing. That is the work `MarmotClient` already does, so reach for it again once your experiment needs real messaging.
+
+## Upgrading to ts-mls 2
+
+marmot-ts 0.10 bundles ts-mls 2.0.0 (0.9 bundled 2.0.0-rc.14). Group state saved by 0.9 still loads; the changes below matter only if you call MLS APIs directly.
+
+- **Authentication service:** `marmotAuthService` (and any service you pass to ts-mls) implements `validateCredentialBatch(batches)` and `batchSize` instead of `validateCredential(credential, key)`. It resolves to `{ kind: "ok" }` or `{ kind: "error", error }` instead of a boolean. To check one credential, pass `[[{ credential, signaturePublicKey }]]`.
+- **Optional cryptographic backends:** if you installed any, upgrade them to `@hpke/chacha20poly1305` and `@hpke/dhkem-x448` 1.8.1, `@hpke/hybridkem-x-wing` 0.7.1, `@hpke/ml-kem` 0.3.1 and `@noble/post-quantum` 0.7.1.
+- **KeyPackage lifetimes:** a KeyPackage whose lifetime spans more than 120 days is rejected when it is added or found in a group you join. marmot-ts creates KeyPackages valid for at most 84 days.
+- **Types from `/mls`:**
+  - `createUpdateProposal`, `createCommit`, `branchGroup` and `reinitCreateNewGroup` take a `leafNodePatch` instead of `leafNodeExtensions`.
+  - Retained message keys (`GenerationSecret.unusedGenerations`) hold a `KeyAndNonce` instead of a secret.
+  - `Proposal` includes the self-remove proposal, so exhaustive switches over it need a case for `selfRemoveProposalType`.
+  - `createCommit` also returns `newStateOnReject`, `processMessage` results carry `senderLeafIndex`, and crypto failures are `CryptoError`s such as "HPKE open failed" with the original error as `cause`.
+- **Custom proposals:** ts-mls refuses a commit carrying `app_data_update` or `self_remove` unless every remaining member's leaf advertises it. Groups created by marmot-ts require both, but other groups may not.

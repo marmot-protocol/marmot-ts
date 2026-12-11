@@ -22,7 +22,12 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import { hexToBytes } from "@noble/hashes/utils.js";
 
 import { MarmotClient } from "../marmot-client.js";
-import { InMemoryKeyValueStore } from "../../extra/in-memory-key-value-store.js";
+import { memoryDatabase } from "../../__tests__/helpers/database.js";
+import type {
+  GroupTransaction,
+  MarmotDatabase,
+  MarmotGroupDatabase,
+} from "../storage/database/types.js";
 import { MockNetwork } from "../../__tests__/helpers/mock-network.js";
 import { testAccount } from "../../__tests__/helpers/test-accounts.js";
 import {
@@ -30,7 +35,6 @@ import {
   forgeKeyPackage,
 } from "../../__tests__/helpers/account-identity-proof-fixtures.js";
 import { marmotAuthService } from "../../core/auth-service.js";
-import type { SerializedClientState } from "../../core/client-state.js";
 import { getMarmotGroupView } from "../../core/client-state.js";
 import { validateWelcomeGroup } from "../../core/welcome-join.js";
 import { createCredential } from "../../core/credential.js";
@@ -57,7 +61,100 @@ import {
   type GroupBlossomImage,
 } from "../../core/components/index.js";
 import { createDefaultKeyPackageLifetime } from "../../utils/timestamp.js";
-import type { StoredKeyPackage } from "../key-package-manager.js";
+/**
+ * A client database whose group databases report canonical-state writes to
+ * `onState` (inside the transaction, so throwing rolls the write back) and
+ * every group transaction to `groupTransactions`.
+ */
+type InstrumentedDatabase = MarmotDatabase & {
+  onState?: (value: Uint8Array) => void;
+  groupTransactions: ReturnType<typeof vi.fn>;
+};
+function instrumentedDatabase(): InstrumentedDatabase {
+  const base = memoryDatabase();
+  const database: InstrumentedDatabase = {
+    account: base.account,
+    groupTransactions: vi.fn(),
+    groups: {
+      drop: (id) => base.groups.drop(id),
+      open: async (id) => {
+        const inner = await base.groups.open(id);
+        const instrumented: MarmotGroupDatabase = {
+          ...inner,
+          close: () => inner.close(),
+          transaction: <T>(fn: (tx: GroupTransaction) => Promise<T>) => {
+            database.groupTransactions();
+            return inner.transaction((tx) =>
+              fn({
+                ...tx,
+                updateGroup: async (update) => {
+                  if (update.state) database.onState?.(update.state);
+                  return tx.updateGroup(update);
+                },
+              }),
+            );
+          },
+        };
+        return instrumented;
+      },
+    },
+  };
+  return database;
+}
+
+/** A group's stored canonical state. */
+async function storedState(database: MarmotDatabase, id: string) {
+  return (await (await database.groups.open(id)).group()).state;
+}
+
+/** Every stored group (id, state, history root and nodes) or key package row, copied. */
+async function snapshot(
+  storage: MarmotDatabase,
+  table: "groups" | "keyPackages",
+) {
+  if (table === "keyPackages")
+    return (await storage.account.keyPackages.all()).map((row) => [
+      row.ref,
+      structuredClone(row),
+    ]);
+  const groups = [];
+  for (const row of await storage.account.groups.all()) {
+    const db = await storage.groups.open(row.id);
+    const record = await db.group();
+    groups.push([
+      row.id,
+      record.state,
+      record.historyRoot,
+      await db.history.nodes(),
+    ]);
+  }
+  return groups;
+}
+
+/** Ids of the groups whose canonical state is stored. */
+async function storedGroupIds(storage: MarmotDatabase): Promise<string[]> {
+  const ids = [];
+  for (const row of await storage.account.groups.all())
+    if (await storedState(storage, row.id)) ids.push(row.id);
+  return ids;
+}
+
+/** Records every transaction that writes a group's canonical state. */
+function stateWrites(storage: InstrumentedDatabase) {
+  const writes = vi.fn();
+  storage.onState = (value) => writes(value);
+  return writes;
+}
+
+/** Makes the next canonical-state write fail (rolling its transaction back). */
+function failNextStateWrite(storage: InstrumentedDatabase, error: Error) {
+  let failed = false;
+  storage.onState = () => {
+    if (failed) return;
+    failed = true;
+    throw error;
+  };
+}
 
 const SUITE = "MLS_128_DHKEMX25519_AES128GCM_SHA256_Ed25519" as const;
 // Legacy `marmot.account-identity-proof.v2` custom LeafNode extension
@@ -68,19 +165,16 @@ const LEGACY_ACCOUNT_IDENTITY_PROOF_EXTENSION_TYPE = 0xf2f1;
 describe("joinFromWelcome account identity proof profile (CUT-02, D-07)", () => {
   let ciphersuiteImpl: CiphersuiteImpl;
   let mockNetwork: MockNetwork;
-  let inviteeGroupStateStore: InMemoryKeyValueStore<SerializedClientState>;
-  let inviteeKeyPackageStore: InMemoryKeyValueStore<StoredKeyPackage>;
+  let inviteeStorage: InstrumentedDatabase;
   let inviteeClient: MarmotClient;
 
   beforeEach(async () => {
     ciphersuiteImpl = await getCiphersuiteImpl(SUITE, defaultCryptoProvider);
     mockNetwork = new MockNetwork();
-    inviteeGroupStateStore = new InMemoryKeyValueStore<SerializedClientState>();
-    inviteeKeyPackageStore = new InMemoryKeyValueStore<StoredKeyPackage>();
+    inviteeStorage = instrumentedDatabase();
     const inviteeAccount = testAccount(9);
     inviteeClient = new MarmotClient({
-      groupStateStore: inviteeGroupStateStore,
-      keyPackageStore: inviteeKeyPackageStore,
+      database: inviteeStorage,
       signer: inviteeAccount.signer,
       network: mockNetwork,
     });
@@ -197,28 +291,19 @@ describe("joinFromWelcome account identity proof profile (CUT-02, D-07)", () => 
       await inviteeClient.keyPackages.add(inviteeKp);
       const ref = await calculateKeyPackageRef(inviteeKp.publicPackage);
       const beforeGroups = structuredClone(
-        await Promise.all(
-          (await inviteeGroupStateStore.keys()).map(async (key) => [
-            key,
-            await inviteeGroupStateStore.getItem(key),
-          ]),
-        ),
+        await snapshot(inviteeStorage, "groups"),
       );
       const beforePackages = structuredClone(
-        await Promise.all(
-          (await inviteeKeyPackageStore.keys()).map(async (key) => [
-            key,
-            await inviteeKeyPackageStore.getItem(key),
-          ]),
-        ),
+        await snapshot(inviteeStorage, "keyPackages"),
       );
       const beforePrivate = structuredClone(
         await inviteeClient.keyPackages.getPrivateKey(ref),
       );
       const beforeAdopt = vi.fn(async () => {});
       const receipt = vi.spyOn(inviteeClient.keyPackages, "recordConsumption");
-      const save = vi.spyOn(inviteeGroupStateStore, "setItem");
-      const packageWrite = vi.spyOn(inviteeKeyPackageStore, "setItem");
+      const save = inviteeStorage.groupTransactions;
+      save.mockClear();
+      const packageWrite = vi.spyOn(inviteeStorage.account, "transaction");
       const joinedEvent = vi.fn();
       const updatedEvent = vi.fn();
       const loadedEvent = vi.fn();
@@ -251,22 +336,10 @@ describe("joinFromWelcome account identity proof profile (CUT-02, D-07)", () => 
       expect(updatedEvent).not.toHaveBeenCalled();
       expect(loadedEvent).not.toHaveBeenCalled();
       expect(inviteeClient.groups.loaded).toEqual([existing]);
-      expect(
-        await Promise.all(
-          (await inviteeGroupStateStore.keys()).map(async (key) => [
-            key,
-            await inviteeGroupStateStore.getItem(key),
-          ]),
-        ),
-      ).toEqual(beforeGroups);
-      expect(
-        await Promise.all(
-          (await inviteeKeyPackageStore.keys()).map(async (key) => [
-            key,
-            await inviteeKeyPackageStore.getItem(key),
-          ]),
-        ),
-      ).toEqual(beforePackages);
+      expect(await snapshot(inviteeStorage, "groups")).toEqual(beforeGroups);
+      expect(await snapshot(inviteeStorage, "keyPackages")).toEqual(
+        beforePackages,
+      );
       expect(await inviteeClient.keyPackages.getPrivateKey(ref)).toEqual(
         beforePrivate,
       );
@@ -307,7 +380,7 @@ describe("joinFromWelcome account identity proof profile (CUT-02, D-07)", () => 
         welcomeRumor,
       });
       expect(getMarmotGroupView(group.state)?.blossomImage).toEqual(image);
-      expect(await inviteeGroupStateStore.getItem(group.idStr)).not.toBeNull();
+      expect(await storedState(inviteeStorage, group.idStr)).toBeDefined();
       expect(inviteeClient.groups.loaded).toEqual([group]);
       expect(joinedEvent).toHaveBeenCalledExactlyOnceWith(group);
       expect(await inviteeClient.keyPackages.getPrivateKey(ref)).toBeNull();
@@ -352,7 +425,7 @@ describe("joinFromWelcome account identity proof profile (CUT-02, D-07)", () => 
     });
     expect(await inviteeClient.keyPackages.getPrivateKey(ref)).toBeNull();
     expect((await inviteeClient.keyPackages.get(ref))?.used).toBe(true);
-    expect(await inviteeGroupStateStore.getItem(group.idStr)).not.toBeNull();
+    expect(await storedState(inviteeStorage, group.idStr)).toBeDefined();
     const { createApplicationMessage } = await import("ts-mls");
     await expect(
       createApplicationMessage({
@@ -397,13 +470,14 @@ describe("joinFromWelcome account identity proof profile (CUT-02, D-07)", () => 
       const before = structuredClone(
         await inviteeClient.keyPackages.getPrivateKey(ref),
       );
-      const save = vi.spyOn(inviteeGroupStateStore, "setItem");
+      const save = stateWrites(inviteeStorage);
       if (point === "receipt")
         vi.spyOn(
           inviteeClient.keyPackages,
           "recordConsumption",
         ).mockRejectedValueOnce(new Error("receipt write failed"));
-      else save.mockRejectedValueOnce(new Error("adoption write failed"));
+      else
+        failNextStateWrite(inviteeStorage, new Error("adoption write failed"));
       const welcomeRumor = createWelcomeRumor({
         welcome,
         author: admin.pubkey,
@@ -413,7 +487,7 @@ describe("joinFromWelcome account identity proof profile (CUT-02, D-07)", () => 
       await expect(
         inviteeClient.joinGroupFromWelcome({ welcomeRumor }),
       ).rejects.toThrow("write failed");
-      expect(await inviteeGroupStateStore.keys()).toEqual([]);
+      expect(await storedGroupIds(inviteeStorage)).toEqual([]);
       expect(await inviteeClient.keyPackages.getPrivateKey(ref)).toEqual(
         before,
       );
@@ -528,7 +602,7 @@ describe("joinFromWelcome account identity proof profile (CUT-02, D-07)", () => 
         await expect(joinAsInvitee(welcome, inviteeKp)).rejects.toThrow(
           "active admin",
         );
-        expect(await inviteeGroupStateStore.keys()).toEqual([]);
+        expect(await storedGroupIds(inviteeStorage)).toEqual([]);
       }
       expect(await inviteeClient.keyPackages.get(ref)).toEqual(before);
     },
@@ -591,7 +665,7 @@ describe("joinFromWelcome account identity proof profile (CUT-02, D-07)", () => 
       const ref = await calculateKeyPackageRef(inviteeKp.publicPackage);
       const before = structuredClone(await inviteeClient.keyPackages.get(ref));
       await expect(joinAsInvitee(welcome, inviteeKp)).rejects.toThrow();
-      expect(await inviteeGroupStateStore.keys()).toEqual([]);
+      expect(await storedGroupIds(inviteeStorage)).toEqual([]);
       expect(await inviteeClient.keyPackages.get(ref)).toEqual(before);
     },
   );
@@ -624,14 +698,12 @@ describe("joinFromWelcome account identity proof profile (CUT-02, D-07)", () => 
     const ref = await calculateKeyPackageRef(inviteeKp.publicPackage);
     const beforeKey = structuredClone(await inviteeClient.keyPackages.get(ref));
     const beforeGroup = structuredClone(
-      await inviteeGroupStateStore.getItem(group.idStr),
+      await storedState(inviteeStorage, group.idStr),
     );
     await expect(joinAsInvitee(welcome, inviteeKp)).rejects.toThrow(
       "already exists",
     );
-    expect(await inviteeGroupStateStore.getItem(group.idStr)).toEqual(
-      beforeGroup,
-    );
+    expect(await storedState(inviteeStorage, group.idStr)).toEqual(beforeGroup);
     expect(await inviteeClient.keyPackages.get(ref)).toEqual(beforeKey);
   });
 
@@ -677,7 +749,7 @@ describe("joinFromWelcome account identity proof profile (CUT-02, D-07)", () => 
       results.filter((result) => result.status === "rejected"),
     ).toHaveLength(1);
     expect(beforeAdopt).toHaveBeenCalledTimes(1);
-    expect(await inviteeGroupStateStore.keys()).toHaveLength(1);
+    expect(await storedGroupIds(inviteeStorage)).toHaveLength(1);
   });
 
   it("GRP-03: rejects a Welcome into a group that does not require 0x8009 without persisting it", async () => {
@@ -730,7 +802,7 @@ describe("joinFromWelcome account identity proof profile (CUT-02, D-07)", () => 
       name: "AccountIdentityProofError",
       reason: "missing-requirement",
     });
-    expect(await inviteeGroupStateStore.keys()).toEqual([]);
+    expect(await storedGroupIds(inviteeStorage)).toEqual([]);
   });
 
   it("GRP-03: rejects a Welcome when a current non-creator member's proof is invalid without persisting it", async () => {
@@ -785,7 +857,7 @@ describe("joinFromWelcome account identity proof profile (CUT-02, D-07)", () => 
     await expect(joinAsInvitee(welcome, inviteeKp)).rejects.toMatchObject({
       name: "AccountIdentityProofError",
     });
-    expect(await inviteeGroupStateStore.keys()).toEqual([]);
+    expect(await storedGroupIds(inviteeStorage)).toEqual([]);
   });
 
   it("GRP-03: rejects a group that requires both 0xf2f1 and 0x8009 (mixed profile) without persisting it", async () => {
@@ -856,7 +928,7 @@ describe("joinFromWelcome account identity proof profile (CUT-02, D-07)", () => 
       name: "AccountIdentityProofError",
       reason: "mixed-profile",
     });
-    expect(await inviteeGroupStateStore.keys()).toEqual([]);
+    expect(await storedGroupIds(inviteeStorage)).toEqual([]);
   });
 
   it("GRP-03: rejects a group whose creator leaf carries a proof bound to a different signature key", async () => {
@@ -903,6 +975,6 @@ describe("joinFromWelcome account identity proof profile (CUT-02, D-07)", () => 
       name: "AccountIdentityProofError",
       reason: "invalid-proof",
     });
-    expect(await inviteeGroupStateStore.keys()).toEqual([]);
+    expect(await storedGroupIds(inviteeStorage)).toEqual([]);
   });
 });

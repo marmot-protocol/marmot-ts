@@ -27,7 +27,10 @@ import { isAppPayloadExpired } from "../../core/retained-history.js";
 import { deriveMediaEncryptionKey } from "../../core/media/crypto.js";
 import { createSimpleGroup } from "../../core/group.js";
 import { generateKeyPackage } from "../../core/key-package.js";
-import { InMemoryKeyValueStore } from "../../extra/in-memory-key-value-store.js";
+import { memoryTreeStore } from "../../__tests__/helpers/database.js";
+import { memoryGroupDatabase } from "../../client/storage/database/memory.js";
+import type { GroupTransaction } from "../../client/storage/database/types.js";
+import type { HistoryTreeWrite } from "../history-tree-store.js";
 import { GroupHistoryTree } from "../history-tree.js";
 import { retentionFloor } from "../retention.js";
 import { buildTreeBranchSet } from "../tree-convergence.js";
@@ -202,7 +205,7 @@ describe("GroupHistoryTree", () => {
 
   it("pins exact old topology and producing evidence until release, then keeps below/equal/above boundary adjacency", async () => {
     const { tree, tags, oldForkTag } = await extendedFork();
-    const store = new InMemoryKeyValueStore<Uint8Array>();
+    const store = memoryTreeStore();
     tree.bindStore(store);
     const options = {
       canonicalTipTag: tags.at(-1)!,
@@ -217,14 +220,12 @@ describe("GroupHistoryTree", () => {
     expect(pinned.logicalRootTag).toBe(tags[0]);
     expect(pinned.retainedTags).toContain(oldForkTag);
     await tree.publishRetention(pinned);
-    await tree.resumeRetentionCleanup();
     expect(await tree.commitMessageOf(oldForkTag)).toBeDefined();
     const released = await tree.prepareRetention(options);
     expect(released.excludedTags).toContain(tags[3]); // below, epoch 4
     expect(released.retainedTags).toContain(tags[4]); // equal, epoch 5
     expect(released.retainedTags).toContain(tags[5]); // above, epoch 6
     await tree.publishRetention(released);
-    await tree.resumeRetentionCleanup();
     const loaded = (await GroupHistoryTree.load(
       store,
       bytesToHex((await tree.stateAt(tags[4]))!.groupContext.groupId),
@@ -243,14 +244,12 @@ describe("GroupHistoryTree", () => {
     const rootTag = tree.rootTag!;
     const a = tree.recordCommit(rootTag, commitA, childA);
     const b = tree.recordCommit(rootTag, commitB, childB);
-    const store = new InMemoryKeyValueStore<Uint8Array>();
+    const store = memoryTreeStore();
     tree.bindStore(store);
     await tree.flush();
     const gid = bytesToHex(memberE1.groupContext.groupId);
-    const keys = store.keys.bind(store);
-    store.keys = async () => (await keys()).reverse();
+    // Child order comes from the rows' epoch and tag, not the adapter.
     const first = (await GroupHistoryTree.load(store, gid))!;
-    store.keys = keys;
     const second = (await GroupHistoryTree.load(store, gid))!;
     expect(first.childrenOf(rootTag)).toEqual(second.childrenOf(rootTag));
     const before = buildTreeBranchSet(first, a, DEFAULT_CONVERGENCE_POLICY);
@@ -261,7 +260,6 @@ describe("GroupHistoryTree", () => {
         appPayloadPastEpochLimit: 0,
       }),
     );
-    store.keys = async () => (await keys()).reverse();
     const loaded = (await GroupHistoryTree.load(store, gid))!;
     expect(loaded.childrenOf(rootTag)).toEqual(first.childrenOf(rootTag));
     expect(buildTreeBranchSet(loaded, a, DEFAULT_CONVERGENCE_POLICY)).toEqual(
@@ -281,7 +279,7 @@ describe("GroupHistoryTree", () => {
     await empty.publishRetention(emptyPlan);
     const { memberE1 } = await buildFork(impl);
     const single = new GroupHistoryTree(memberE1);
-    const store = new InMemoryKeyValueStore<Uint8Array>();
+    const store = memoryTreeStore();
     single.bindStore(store);
     const plan = await single.prepareRetention({
       canonicalTipTag: single.rootTag!,
@@ -290,7 +288,6 @@ describe("GroupHistoryTree", () => {
     });
     expect(plan.excludedTags).toEqual([]);
     await single.publishRetention(plan);
-    await single.resumeRetentionCleanup();
     expect(
       (await GroupHistoryTree.load(
         store,
@@ -324,7 +321,7 @@ describe("GroupHistoryTree", () => {
       stamp,
     );
     const all = tree.tags();
-    const store = new InMemoryKeyValueStore<Uint8Array>();
+    const store = memoryTreeStore();
     tree.bindStore(store);
     await tree.publishRetention(
       await tree.prepareRetention({
@@ -333,13 +330,12 @@ describe("GroupHistoryTree", () => {
         appPayloadPastEpochLimit: 1,
       }),
     );
-    await tree.resumeRetentionCleanup();
     const loaded = (await GroupHistoryTree.load(
       store,
       bytesToHex(result.newState.groupContext.groupId),
       { snapshotCacheSize: 0 },
     ))!;
-    expect(loaded.tags()).toEqual(all);
+    expect(loaded.tags().sort()).toEqual([...all].sort());
     expect(await loaded.stateAt(tags[0])).toBeDefined();
     expect(await loaded.commitMessageOf(oldForkTag)).toBeDefined();
     expect(await loaded.ownCommitStampOf(tip)).toEqual(stamp);
@@ -379,7 +375,7 @@ describe("GroupHistoryTree", () => {
     });
     const tip = (await tree.stateAt(tags.at(-1)!))!;
     const live = serializeClientState(tip);
-    const store = new InMemoryKeyValueStore<Uint8Array>();
+    const store = memoryTreeStore();
     tree.bindStore(store);
     await tree.publishRetention(
       await tree.prepareRetention({
@@ -388,7 +384,6 @@ describe("GroupHistoryTree", () => {
         appPayloadPastEpochLimit: 2,
       }),
     );
-    await tree.resumeRetentionCleanup();
     const loaded = (await GroupHistoryTree.load(
       store,
       bytesToHex(source.groupContext.groupId),
@@ -424,7 +419,7 @@ describe("GroupHistoryTree", () => {
     const tipTag = tags.at(-1)!;
     const tip = (await tree.stateAt(tipTag))!;
     const sourceEpoch = 3;
-    const store = new InMemoryKeyValueStore<Uint8Array>();
+    const store = memoryTreeStore();
     tree.bindStore(store);
     const options = {
       canonicalTipTag: tipTag,
@@ -443,7 +438,6 @@ describe("GroupHistoryTree", () => {
         ],
       }),
     );
-    await tree.resumeRetentionCleanup();
     const loaded = (await GroupHistoryTree.load(
       store,
       bytesToHex(tip.groupContext.groupId),
@@ -474,7 +468,6 @@ describe("GroupHistoryTree", () => {
     await loaded.publishRetention(
       await loaded.prepareRetention({ ...options, canonicalTipTag: nextTag }),
     );
-    await loaded.resumeRetentionCleanup();
     const completed = (await GroupHistoryTree.load(
       store,
       bytesToHex(tip.groupContext.groupId),
@@ -553,10 +546,9 @@ describe("GroupHistoryTree", () => {
       maxRewindCommits: 2,
       appPayloadPastEpochLimit: 0,
     };
-    const store = new InMemoryKeyValueStore<Uint8Array>();
+    const store = memoryTreeStore();
     tree.bindStore(store);
     await tree.publishRetention(await tree.prepareRetention(options));
-    await tree.resumeRetentionCleanup();
     const loaded = (await GroupHistoryTree.load(
       store,
       bytesToHex(tip.groupContext.groupId),
@@ -579,7 +571,6 @@ describe("GroupHistoryTree", () => {
     await loaded.publishRetention(
       await loaded.prepareRetention({ ...options, canonicalTipTag: nextTag }),
     );
-    await loaded.resumeRetentionCleanup();
     expect((await loaded.stateAt(tipTag))!.historicalReceiverData.has(3n)).toBe(
       true,
     );
@@ -601,7 +592,6 @@ describe("GroupHistoryTree", () => {
           canonicalTipTag: currentTag,
         }),
       );
-      await loaded.resumeRetentionCleanup();
     }
     expect(loaded.hasNode(tipTag)).toBe(false);
     expect(loaded.size).toBe(3);
@@ -611,10 +601,11 @@ describe("GroupHistoryTree", () => {
       );
   });
 
-  it("fails closed on corrupt authoritative closure, boundary, receiver allowlists and required commit bytes", async () => {
+  it("fails closed on corrupt root, closure, boundary and required MLS material", async () => {
     const { tree, tags } = await extendedFork();
     const gid = bytesToHex((await tree.stateAt(tags[0]))!.groupContext.groupId);
-    const store = new InMemoryKeyValueStore<Uint8Array>();
+    const db = memoryGroupDatabase();
+    const store = memoryTreeStore(db);
     tree.bindStore(store);
     await tree.publishRetention(
       await tree.prepareRetention({
@@ -623,48 +614,72 @@ describe("GroupHistoryTree", () => {
         appPayloadPastEpochLimit: 0,
       }),
     );
-    await tree.resumeRetentionCleanup();
-    const original = (await store.getItem(`${gid}/meta`))!;
-    type CheckpointFixture = {
-      boundary: { digest: string };
-      garbage: string[];
-      members: string[];
-      receivers: Record<string, number[]>;
-    };
-    const corruptions = [
-      (value: CheckpointFixture) => {
-        value.boundary.digest = "00".repeat(32);
-      },
-      (value: CheckpointFixture) => {
-        value.garbage.push(value.members[0]);
-      },
-      (value: CheckpointFixture) => {
-        value.receivers[value.members.at(-1)!] = [0];
-      },
-      (value: CheckpointFixture) => {
-        const tag = value.members[1];
-        value.members.splice(1, 1);
-        delete value.receivers[tag];
+    const rootTag = tree.rootTag!;
+    const members = tree.tags();
+    const child = members.find((tag) => tree.parentOf(tag) === rootTag)!;
+    const rows = await db.history.all!();
+    const row = (tag: string) => rows.find((r) => r.tag === tag)!;
+    const restore = () =>
+      db.transaction(async (tx) => {
+        await tx.updateGroup({ historyRoot: rootTag });
+        for (const r of await tx.history.nodes())
+          await tx.history.delete(r.tag);
+        for (const r of rows) await tx.history.put(r);
+      });
+    const corruptions: ((tx: GroupTransaction) => Promise<void>)[] = [
+      // The root names a node that is not stored.
+      (tx) => tx.updateGroup({ historyRoot: "ab".repeat(32) }),
+      // The pruned root's parent reappears as a retained node.
+      (tx) => tx.history.put({ ...row(child), tag: row(rootTag).parentTag! }),
+      // A retained node loses its parent (broken closure).
+      (tx) => tx.history.delete(rootTag),
+      // A child's epoch no longer follows its parent's.
+      (tx) => tx.history.put({ ...row(child), epoch: row(child).epoch + 1 }),
+      // A parent without its producing commit digest.
+      (tx) => {
+        const { commitDigest: _digest, ...rest } = row(child);
+        return tx.history.put(rest);
       },
     ];
     for (const corrupt of corruptions) {
-      const value = JSON.parse(new TextDecoder().decode(original.subarray(1)));
-      corrupt(value);
-      const json = new TextEncoder().encode(JSON.stringify(value));
-      const bytes = new Uint8Array(json.length + 1);
-      bytes[0] = 2;
-      bytes.set(json, 1);
-      await store.setItem(`${gid}/meta`, bytes);
+      await db.transaction(corrupt);
       await expect(GroupHistoryTree.load(store, gid)).rejects.toThrow();
+      await restore();
     }
-    await store.setItem(`${gid}/meta`, original);
-    await store.setItem(`${gid}/commit/${tags[5]}`, Uint8Array.of(1));
-    await expect(GroupHistoryTree.load(store, gid)).rejects.toThrow();
+    const loaded = (await GroupHistoryTree.load(store, gid))!;
+    expect(loaded.tags().sort()).toEqual([...members].sort());
+
+    // MLS material is checked when read: a foreign snapshot or garbage
+    // commit bytes fail closed instead of being served.
+    const state = row(child);
+    await db.transaction((tx) =>
+      tx.history.put({
+        ...state,
+        commit: Uint8Array.of(1),
+      }),
+    );
+    const damaged = (await GroupHistoryTree.load(store, gid))!;
+    await expect(damaged.commitMessageOf(child)).rejects.toThrow();
+    await db.transaction((tx) =>
+      tx.history.put({ ...state, snapshot: row(rootTag).snapshot }),
+    );
+    const swapped = (await GroupHistoryTree.load(store, gid))!;
+    await expect(swapped.stateAt(child)).rejects.toThrow("identity mismatch");
+
+    // A row that disappears after its node loaded fails closed when read,
+    // rather than reading as a node without MLS material.
+    await restore();
+    const lost = (await GroupHistoryTree.load(store, gid))!;
+    await db.transaction((tx) => tx.history.delete(child));
+    await expect(lost.stateAt(child)).rejects.toThrow("history row absent");
+    await expect(lost.commitMessageOf(child)).rejects.toThrow(
+      "history row absent",
+    );
   });
 
   it("fences tree mutation throughout publication and retains failed dirty writes for retry", async () => {
     const { tree, tags } = await extendedFork();
-    const store = new InMemoryKeyValueStore<Uint8Array>();
+    const store = memoryTreeStore();
     tree.bindStore(store);
     const plan = await tree.prepareRetention({
       canonicalTipTag: tags.at(-1)!,
@@ -672,7 +687,8 @@ describe("GroupHistoryTree", () => {
       appPayloadPastEpochLimit: 0,
     });
     const state = (await tree.stateAt(tags.at(-1)!))!;
-    const original = store.setItem.bind(store);
+    // The pre-publication flush commits as one write; fail that write.
+    const original = store.commit.bind(store);
     let release!: () => void;
     let entered!: () => void;
     const waiting = new Promise<void>((resolve) => {
@@ -682,14 +698,14 @@ describe("GroupHistoryTree", () => {
       release = resolve;
     });
     let first = true;
-    store.setItem = async (key, bytes) => {
+    store.commit = async (write: HistoryTreeWrite) => {
       if (first) {
         first = false;
         entered();
         await blocked;
         throw new Error("write failed");
       }
-      return original(key, bytes);
+      return original(write);
     };
     const publication = tree.publishRetention(plan);
     await waiting;
@@ -699,7 +715,7 @@ describe("GroupHistoryTree", () => {
     release();
     await expect(publication).rejects.toThrow("write failed");
     expect(tree.isDirty).toBe(true);
-    store.setItem = original;
+    store.commit = original;
     await tree.flush();
     expect(tree.isDirty).toBe(false);
     tree.updateSnapshot(tags.at(-1)!, state);
@@ -709,9 +725,10 @@ describe("GroupHistoryTree", () => {
   it("keeps a snapshot generation dirtied during an awaited flush retryable", async () => {
     const { memberE1 } = await buildFork(impl);
     const tree = new GroupHistoryTree(memberE1);
-    const store = new InMemoryKeyValueStore<Uint8Array>();
+    const store = memoryTreeStore();
     tree.bindStore(store);
-    const original = store.setItem.bind(store);
+    // Block the flush's atomic write while it carries a snapshot write.
+    const original = store.commit.bind(store);
     let release!: () => void;
     let entered!: () => void;
     const waiting = new Promise<void>((resolve) => {
@@ -721,13 +738,13 @@ describe("GroupHistoryTree", () => {
       release = resolve;
     });
     let first = true;
-    store.setItem = async (key, bytes) => {
-      if (first && key.includes("/state/")) {
+    store.commit = async (write: HistoryTreeWrite) => {
+      if (first && write.rows.size > 0) {
         first = false;
         entered();
         await blocked;
       }
-      return original(key, bytes);
+      return original(write);
     };
     const flushing = tree.flush();
     await waiting;
@@ -739,11 +756,13 @@ describe("GroupHistoryTree", () => {
     await flushing;
     expect(tree.isDirty).toBe(true);
     await tree.flush();
-    expect(
-      await store.getItem(
-        `${bytesToHex(memberE1.groupContext.groupId)}/state/${tree.rootTag}`,
-      ),
-    ).toEqual(serializeClientState(changed));
+    const reloaded = (await GroupHistoryTree.load(
+      store,
+      bytesToHex(memberE1.groupContext.groupId),
+    ))!;
+    expect(await reloaded.snapshotOf(tree.rootTag!)).toEqual(
+      serializeClientState(changed),
+    );
     expect(tree.isDirty).toBe(false);
   });
 
@@ -809,7 +828,7 @@ describe("GroupHistoryTree", () => {
       childTag,
     );
 
-    const store = new InMemoryKeyValueStore<Uint8Array>();
+    const store = memoryTreeStore();
     tree.bindStore(store);
     await tree.flush();
     const restored = (await GroupHistoryTree.load(
@@ -848,7 +867,7 @@ describe("GroupHistoryTree", () => {
     const tagA = tree.recordCommit(rootTag, commitA, childA);
     const tagB = tree.recordCommit(rootTag, commitB, childB);
 
-    const store = new InMemoryKeyValueStore<Uint8Array>();
+    const store = memoryTreeStore();
     tree.bindStore(store);
     expect(tree.isDirty).toBe(true);
     await tree.flush();

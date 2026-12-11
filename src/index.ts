@@ -44,4 +44,8 @@ export type {
   DisbandTombstone,
   DisbandNotificationState,
 } from "./engine/disband-tombstone.js";
-export type { DeliveredAppPayload } from "./engine/delivered-payloads.js";
+export type {
+  DeliveredAppPayload,
+  DeliveryWitness,
+  InvalidatedDelivery,
+} from "./engine/delivered-payloads.js";

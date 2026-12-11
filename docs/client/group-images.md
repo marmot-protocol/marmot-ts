@@ -43,7 +43,11 @@ if (source.kind === "url") {
 }
 ```
 
-The image can change while it downloads, so compare `result.snapshotIdentity` with the current source right before displaying it. Verified images are cached in memory; nothing is persisted. You own the returned bytes and any object URL you create from them.
+The image can change while it downloads, so compare `result.snapshotIdentity` with the current source right before displaying it. The verified current image is kept in the client's media cache (`mediaCache`, in memory unless you configure a persistent backend), so reading it again needs no download, including after an upload by this client; a replaced or cleared image is deleted from the cache at once. You own the returned bytes and any object URL you create from them.
+
+### Caching
+
+Each group keeps at most one image in the media cache: the body verified for the group's current image metadata. A cached image still goes through your profile's byte limits, endpoint resolution and contact policy before `read()` returns it, so one cache serves profiles with different rules. Group images show up as `group-image` in `client.media.usage()`; `client.media.evict()` and the memory cache's limits never remove them, and `client.media.sweep()` deletes any image that is no longer current. A persistent or encrypted cache (see [Cache downloaded media](/client/media#cache-downloaded-media)) keeps the image across restarts. Groups you were removed from and disbanded groups can still read their last image.
 
 ## Replace the image
 

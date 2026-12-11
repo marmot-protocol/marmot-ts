@@ -6,11 +6,25 @@ import {
 } from "../credential.js";
 import { hexToBytes } from "@noble/hashes/utils.js";
 import {
+  AuthenticationService,
+  Credential,
   CredentialBasic,
   CredentialX509,
   defaultCredentialTypes,
 } from "ts-mls";
 import { marmotAuthService } from "../auth-service.js";
+
+/** Runs one credential through the batch authentication API. */
+async function authenticates(
+  service: AuthenticationService,
+  credential: Credential,
+  signaturePublicKey: Uint8Array,
+): Promise<boolean> {
+  const result = await service.validateCredentialBatch([
+    [{ credential, signaturePublicKey }],
+  ]);
+  return result.kind === "ok";
+}
 
 // Real x-only secp256k1 public keys (valid lift_x points), as Marmot account
 // identities MUST be (foundation/identity.md).
@@ -235,7 +249,7 @@ describe("credential integration", () => {
   it("marmotAuthService accepts valid basic credentials (foundation/identity.md)", async () => {
     const credential = createCredential(validPubkey);
     await expect(
-      marmotAuthService.validateCredential(credential, new Uint8Array(32)),
+      authenticates(marmotAuthService, credential, new Uint8Array(32)),
     ).resolves.toBe(true);
   });
 
@@ -246,7 +260,8 @@ describe("credential integration", () => {
     };
 
     await expect(
-      marmotAuthService.validateCredential(
+      authenticates(
+        marmotAuthService,
         nonBasicCredential as any,
         new Uint8Array(32),
       ),
@@ -260,7 +275,7 @@ describe("credential integration", () => {
     };
 
     await expect(
-      marmotAuthService.validateCredential(bad, new Uint8Array(32)),
+      authenticates(marmotAuthService, bad, new Uint8Array(32)),
     ).resolves.toBe(false);
   });
 });

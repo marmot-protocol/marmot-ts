@@ -9,3 +9,6 @@ export * from "./key-package-event-encode.js";
 
 // NIP-09 kind-5 delete builder for KeyPackage events.
 export * from "./key-package-event-delete.js";
+
+// Current-publication-per-slot selection for inviters.
+export { selectCurrentKeyPackages } from "./key-package-event-select.js";

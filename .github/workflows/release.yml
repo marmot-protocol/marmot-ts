@@ -1,21 +1,32 @@
 name: Release
 
+# Tags:
+# - `v<version>`: the core library; also stages the CLI and TUI versions that
+#   are not on npm yet, and attaches all binaries.
+# - `marmots-cli-v<version>` / `marmots-tui-v<version>`: one app only, with
+#   notes from its CHANGELOG.md and only its binaries.
+# scripts/app-release.mjs holds the tag and version rules.
+
 on:
   push:
     tags:
       - "v*"
+      - "marmots-cli-v*"
+      - "marmots-tui-v*"
 
 concurrency: ${{ github.workflow }}-${{ github.ref }}
 
 permissions:
-  contents: write # For creating releases
-  id-token: write # For npm trusted publishing and provenance
+  contents: read
 
 jobs:
   release:
     name: Release
     runs-on: ubuntu-24.04
     environment: npm
+    permissions:
+      contents: write # For creating releases
+      id-token: write # For npm trusted publishing and provenance
     steps:
       - name: Checkout Repo
         uses: actions/checkout@v7
@@ -53,44 +64,98 @@ jobs:
       - name: Setup npm trusted publishing
         run: npm install --global npm@^11.15.0
 
-      - name: Validate release tag and changelog
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.5
+
+      # Fails unless the tag matches the version it names, the CLI and TUI
+      # share the core's major, and the tagged package has changelog notes.
+      - name: Check versions, tag and notes
+        id: plan
         env:
           RELEASE_TAG: ${{ github.ref_name }}
-        run: |
-          node --input-type=module <<'NODE'
-          import fs from "node:fs";
-          const { version } = JSON.parse(fs.readFileSync("package.json", "utf8"));
-          if (process.env.RELEASE_TAG !== `v${version}`) {
-            throw new Error("Release tag must match the package.json version");
-          }
-          const changelog = fs.readFileSync("CHANGELOG.md", "utf8");
-          const heading = `## ${version}`;
-          const sections = changelog.split(/^## /m);
-          const section = sections.find((entry) => entry.split("\n")[0] === version);
-          const notes = section?.slice(version.length).trim();
-          if (!notes) throw new Error(`Missing changelog notes for ${heading}`);
-          fs.writeFileSync("release-notes.md", notes + "\n");
-          NODE
+        run: node scripts/app-release.mjs --tag "$RELEASE_TAG" --notes release-notes.md
 
+      # A core tag stages the library and both apps; an app tag stages that
+      # app. A version already on npm is skipped, so re-running the workflow
+      # never republishes it (staged versions count only once approved). pnpm
+      # pack rewrites the apps' `workspace:^` dependency to `^<core version>`.
+      # Every tarball is installed and run outside the workspace before
+      # anything is staged. App staging failures (for example, an app with no
+      # trusted publisher yet) are reported but do not stop the GitHub release
+      # and binaries; stage those versions by hand.
       - name: Stage npm publish
         env:
-          RELEASE_TAG: ${{ github.ref_name }}
+          KIND: ${{ steps.plan.outputs.kind }}
         run: |
-          if npm view "@internet-privacy/marmot-ts@${RELEASE_TAG#v}" version >/dev/null 2>&1; then
-            echo "Version ${RELEASE_TAG#v} is already on npm; skipping staging"
-          else
-            pnpm build
+          set -euo pipefail
+          packed="$RUNNER_TEMP/packed"
+          mkdir -p "$packed/core" "$packed/apps"
+          published() {
+            local name version
+            name=$(node -p "require('./$1/package.json').name")
+            version=$(node -p "require('./$1/package.json').version")
+            if npm view "$name@$version" version >/dev/null 2>&1; then
+              echo "$name@$version is already on npm; skipping"
+              return 0
+            fi
+            return 1
+          }
+          pnpm build
+          case "$KIND" in
+            core) apps=(cli tui) ;;
+            *) apps=("$KIND") ;;
+          esac
+          pnpm pack --pack-destination "$packed/core"
+          for app in "${apps[@]}"; do
+            pnpm --dir "$app" pack --pack-destination "$packed/apps"
+          done
+          consumer=$(mktemp -d)
+          (
+            cd "$consumer"
+            npm init -y >/dev/null
+            npm install --no-audit --no-fund --ignore-scripts "$packed"/core/*.tgz "$packed"/apps/*.tgz
+            for app in "${apps[@]}"; do
+              case "$app" in
+                cli) node_modules/.bin/marmots --version && node_modules/.bin/marmotsd --help >/dev/null ;;
+                tui) node_modules/.bin/marmots-tui --help >/dev/null ;;
+              esac
+            done
+          )
+          if [ "$KIND" = core ] && ! published .; then
             node scripts/verify-package-tarball.mjs --check-fork-unpublished
             npm stage publish --access public --provenance
           fi
+          for app in "${apps[@]}"; do
+            published "$app" && continue
+            tarball=$(ls "$packed"/apps/*"marmots-$app"-*.tgz)
+            if ! npm stage publish "$tarball" --access public --provenance; then
+              echo "::error::Staging $app failed; stage $tarball by hand (see CONTRIBUTING.md)"
+            fi
+          done
 
       - name: Create GitHub release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           RELEASE_TAG: ${{ github.ref_name }}
+          KIND: ${{ steps.plan.outputs.kind }}
         run: |
           if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
             echo "Release $RELEASE_TAG already exists; skipping creation"
           else
-            gh release create "$RELEASE_TAG" --title "$RELEASE_TAG" --latest --notes-file release-notes.md
+            # Only core releases move `latest`, which the binaries' download
+            # links follow; app-only releases sit beside it.
+            latest=--latest
+            [ "$KIND" = core ] || latest=--latest=false
+            gh release create "$RELEASE_TAG" --verify-tag --title "$RELEASE_TAG" "$latest" --notes-file release-notes.md
           fi
+
+  binaries:
+    name: Binaries
+    needs: release
+    permissions:
+      contents: write # For uploading release assets
+    uses: ./.github/workflows/release-binaries.yml
+    with:
+      tag: ${{ github.ref_name }}

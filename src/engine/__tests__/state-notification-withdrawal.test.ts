@@ -29,11 +29,11 @@ import {
 } from "../../core/group-message.js";
 import { createSimpleGroup } from "../../core/group.js";
 import { generateKeyPackage } from "../../core/key-package.js";
-import { InMemoryKeyValueStore } from "../../extra/in-memory-key-value-store.js";
+import { memoryGroupDatabase } from "../../__tests__/helpers/database.js";
+import { groupRecordStore } from "../../client/storage/database/group-batch.js";
 import type { NostrNetworkInterface } from "../../client/nostr-interface.js";
 import { MarmotGroup } from "../../client/group/marmot-group.js";
-import { ConvergenceEffectLedger } from "../../client/group/wrapper-ledger.js";
-import type { SerializedClientState } from "../../core/client-state.js";
+import { ConvergenceEffectLedger } from "../../client/storage/wrapper-ledger.js";
 import { deriveStateNotifications } from "../state-notifications.js";
 import { MarmotGroupEngine } from "../group-engine.js";
 import type { GroupPeeler, IngestResult } from "../types.js";
@@ -168,7 +168,7 @@ function noNetwork(): NostrNetworkInterface {
 
 describe("state notification derivation + withdrawal (CONV-03, D-10/D-11)", () => {
   it("persists exactly-once withdrawal and revalidation verdicts", async () => {
-    const store = new InMemoryKeyValueStore<Uint8Array>();
+    const store = memoryGroupDatabase();
     const digest = new Uint8Array(32).fill(7);
     const notification = {
       kind: "epochAdvanced" as const,
@@ -176,12 +176,12 @@ describe("state notification derivation + withdrawal (CONV-03, D-10/D-11)", () =
       from: 1,
       to: 2,
     };
-    const first = new ConvergenceEffectLedger(store, "group");
+    const first = new ConvergenceEffectLedger(store);
 
     expect(await first.prepareWithdrawal(digest, 1, [notification])).toBe(true);
     expect(await first.prepareWithdrawal(digest, 1, [notification])).toBe(true);
 
-    const restarted = new ConvergenceEffectLedger(store, "group");
+    const restarted = new ConvergenceEffectLedger(store);
     expect(await restarted.pending()).toEqual([
       {
         kind: "stateInvalidated",
@@ -878,21 +878,18 @@ describe("state notification derivation + withdrawal (CONV-03, D-10/D-11)", () =
     // removal lifecycle is covered by client/group/removal-recovery.test.ts.
     const { memberEpoch1 } = await twoMemberEpoch1Group();
 
-    const store = new InMemoryKeyValueStore<SerializedClientState>();
-    const removedMarkerStore = new InMemoryKeyValueStore<boolean>();
-    const idHex = bytesToHex(memberEpoch1.groupContext.groupId);
-    const removedMarkerKey = `${idHex}/removed`;
+    const database = memoryGroupDatabase();
+    const storage = groupRecordStore(database);
     // Simulate a prior removal already realized (marker set) — exactly the
     // state `#realizeRemovalIfNeeded` leaves behind after a genuine removal.
-    await removedMarkerStore.setItem(removedMarkerKey, true);
+    await storage.update({ removed: true });
 
     const impl = await getCiphersuiteImpl(
       "MLS_128_DHKEMX25519_AES128GCM_SHA256_Ed25519",
       defaultCryptoProvider,
     );
     const group = new MarmotGroup(memberEpoch1, {
-      store,
-      removedMarkerStore,
+      database,
       signer: testAccount(11).signer,
       ciphersuite: impl,
       network: noNetwork(),
@@ -918,25 +915,22 @@ describe("state notification derivation + withdrawal (CONV-03, D-10/D-11)", () =
 
     for await (const _ of group.ingest([])) void _;
 
-    expect(await removedMarkerStore.getItem(removedMarkerKey)).toBe(true);
+    expect((await storage.get()).removed).toBe(true);
   });
 
   it("keeps a legacy removal marker when reconverge reports an unattributed selfRemoved withdrawal", async () => {
     const { memberEpoch1 } = await twoMemberEpoch1Group();
 
-    const store = new InMemoryKeyValueStore<SerializedClientState>();
-    const removedMarkerStore = new InMemoryKeyValueStore<boolean>();
-    const idHex = bytesToHex(memberEpoch1.groupContext.groupId);
-    const removedMarkerKey = `${idHex}/removed`;
-    await removedMarkerStore.setItem(removedMarkerKey, true);
+    const database = memoryGroupDatabase();
+    const storage = groupRecordStore(database);
+    await storage.update({ removed: true });
 
     const impl = await getCiphersuiteImpl(
       "MLS_128_DHKEMX25519_AES128GCM_SHA256_Ed25519",
       defaultCryptoProvider,
     );
     const group = new MarmotGroup(memberEpoch1, {
-      store,
-      removedMarkerStore,
+      database,
       signer: testAccount(11).signer,
       ciphersuite: impl,
       network: noNetwork(),
@@ -964,7 +958,7 @@ describe("state notification derivation + withdrawal (CONV-03, D-10/D-11)", () =
     await group.reconverge();
 
     expect(reconvergeCalls).toBe(1);
-    expect(await removedMarkerStore.getItem(removedMarkerKey)).toBe(true);
+    expect((await storage.get()).removed).toBe(true);
   });
 
   /**

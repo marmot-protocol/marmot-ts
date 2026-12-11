@@ -11,7 +11,11 @@ import {
 import { EventEmitter } from "eventemitter3";
 import { WELCOME_EVENT_KIND } from "../core/protocol.js";
 import { getWelcome } from "../core/welcome.js";
-import type { GenericKeyValueStore } from "../utils/key-value.js";
+import type {
+  InviteRow,
+  InviteState,
+  MarmotAccountDatabase,
+} from "./storage/database/types.js";
 import { logger } from "../utils/debug.js";
 import { getSingletonTagValue } from "../utils/tag-cardinality.js";
 import type {
@@ -34,26 +38,16 @@ export interface ReceivedGiftWrap extends KnownEvent<kinds.GiftWrap> {}
  */
 export interface UnreadInvite extends Rumor {}
 
-/**
- * Discriminated union for entries stored in the invite store.
- */
-export type StoredInviteEntry =
-  | { type: "seen"; ids: string[] }
-  | {
-      type: "received";
-      giftwrap: ReceivedGiftWrap;
-      /** Written before prompting; automatic listening never retries an attempt. */
-      attempted?: boolean;
-      /** Validated transition journal; survives a failed unread write or cleanup. */
-      rumor?: UnreadInvite;
-      /** Permanently invalid plaintext; only source cleanup remains. */
-      invalid?: boolean;
-    }
-  | { type: "unread"; rumor: UnreadInvite };
-
-const SEEN_KEY = "__seen";
-const RECEIVED_PREFIX = "received:";
-const UNREAD_PREFIX = "unread:";
+/** A stored gift wrap awaiting (or partway through) decryption. */
+export type ReceivedInviteRecord = {
+  giftwrap: ReceivedGiftWrap;
+  /** Written before prompting; automatic listening never retries an attempt. */
+  attempted?: boolean;
+  /** Validated transition journal; survives a failed unread write or cleanup. */
+  rumor?: UnreadInvite;
+  /** Permanently invalid plaintext; only source cleanup remains. */
+  invalid?: boolean;
+};
 
 function isGiftWrap(event: NostrEvent): event is KnownEvent<kinds.GiftWrap> {
   return event.kind === kinds.GiftWrap;
@@ -91,8 +85,8 @@ export interface InviteManagerOptions {
   /** Signer for decrypting gift wraps */
   signer: EventSigner;
 
-  /** Storage backend for invite entries */
-  store: GenericKeyValueStore<StoredInviteEntry>;
+  /** The account database; invites live in its `invites` table. */
+  database: MarmotAccountDatabase;
 
   /** The nostr relay pool, used by {@link InviteManager.listen}. */
   network: NostrNetworkInterface;
@@ -125,16 +119,18 @@ export interface InviteManagerOptions {
  * 3. SEEN: Event ID tracked to prevent re-processing
  * 4. (DELETED): Read invites are removed from storage
  *
- * Store layout:
- * - `__seen` key holds a serialized set of all seen event IDs
- * - `received:<eventId>` keys hold gift wraps and optional retry/transition state
- * - `unread:<rumorId>` keys hold decrypted welcome rumors
+ * Storage layout (account `invites` table):
+ * - `received` rows (gift wrap id) hold gift wraps and retry/transition state
+ * - `unread` rows (rumor id) hold decrypted welcome rumors
+ * - `seen` rows (gift wrap id) are tombstones left once a gift wrap is done;
+ *   any row for a gift wrap id marks it seen (deduplication)
  */
 export class InviteManager extends EventEmitter<InviteManagerEvents> {
   private signer: EventSigner;
-  private store: GenericKeyValueStore<StoredInviteEntry>;
+  private database: MarmotAccountDatabase;
+  private received: InviteRecords<ReceivedInviteRecord>;
+  private unread: InviteRecords<UnreadInvite>;
   private network: NostrNetworkInterface;
-  private seenCache: Set<string> | null = null;
   // Snapshot invalidation is separate from the public, non-replayed delivery event.
   private readonly unreadRecovery = new EventEmitter<{ changed: () => void }>();
   // Serialize transitions and reads' acknowledgement within this manager. The
@@ -149,7 +145,47 @@ export class InviteManager extends EventEmitter<InviteManagerEvents> {
   constructor(options: InviteManagerOptions) {
     super();
     this.signer = options.signer;
-    this.store = options.store;
+    this.database = options.database;
+    this.received = new InviteRecords(
+      options.database,
+      "received",
+      (id, record) => ({
+        id,
+        state: "received",
+        receivedAt: record.giftwrap.created_at,
+        giftwrap: record.giftwrap,
+        ...(record.rumor !== undefined
+          ? { rumorId: record.rumor.id, rumor: record.rumor }
+          : {}),
+        ...(record.attempted !== undefined
+          ? { attempted: record.attempted }
+          : {}),
+        ...(record.invalid !== undefined ? { invalid: record.invalid } : {}),
+      }),
+      (row) =>
+        row.giftwrap && isGiftWrap(row.giftwrap)
+          ? {
+              giftwrap: row.giftwrap,
+              ...(row.attempted !== undefined
+                ? { attempted: row.attempted }
+                : {}),
+              ...(row.rumor !== undefined ? { rumor: row.rumor } : {}),
+              ...(row.invalid !== undefined ? { invalid: row.invalid } : {}),
+            }
+          : undefined,
+    );
+    this.unread = new InviteRecords(
+      options.database,
+      "unread",
+      (id, rumor) => ({
+        id,
+        state: "unread",
+        rumorId: rumor.id,
+        receivedAt: rumor.created_at,
+        rumor,
+      }),
+      (row) => row.rumor,
+    );
     this.network = options.network;
     this.#verifyEvent = options.verifyEvent ?? defaultVerifyEvent;
   }
@@ -193,24 +229,6 @@ export class InviteManager extends EventEmitter<InviteManagerEvents> {
     return { unsubscribe: () => sub.unsubscribe() };
   }
 
-  /** Lazily load the seen set from store into memory */
-  private async getSeenSet(): Promise<Set<string>> {
-    if (this.seenCache) return this.seenCache;
-    const entry = await this.store.getItem(SEEN_KEY);
-    if (entry && entry.type === "seen") {
-      this.seenCache = new Set(entry.ids);
-    } else {
-      this.seenCache = new Set();
-    }
-    return this.seenCache;
-  }
-
-  /** Persist the in-memory seen set to the store */
-  private async persistSeen(): Promise<void> {
-    const seen = await this.getSeenSet();
-    await this.store.setItem(SEEN_KEY, { type: "seen", ids: [...seen] });
-  }
-
   /**
    * Ingest a gift wrap event (kind 1059).
    *
@@ -243,20 +261,12 @@ export class InviteManager extends EventEmitter<InviteManagerEvents> {
       return false;
     }
 
-    const seen = await this.getSeenSet();
-    if (seen.has(event.id)) return false;
+    if (await this.database.invites.get(event.id)) return false;
 
     this.#log("ingesting gift wrap %s", event.id);
 
-    // Write data first (crash-safe ordering)
-    await this.store.setItem(`${RECEIVED_PREFIX}${event.id}`, {
-      type: "received",
-      giftwrap: event,
-    });
-
-    // Then update seen index
-    seen.add(event.id);
-    await this.persistSeen();
+    // The received row is also the gift wrap's seen marker.
+    await this.received.set(event.id, { giftwrap: event });
 
     this.emit("received", event);
     return true;
@@ -319,9 +329,9 @@ export class InviteManager extends EventEmitter<InviteManagerEvents> {
     automatic: boolean,
     required = false,
   ): Promise<UnreadInvite | null> {
-    const key = `${RECEIVED_PREFIX}${id}`;
-    const stored = await this.store.getItem(key);
-    if (stored?.type !== "received") {
+    const key = id;
+    const stored = await this.received.get(key);
+    if (!stored) {
       if (required) throw new Error(`Event ${id} not found in received store`);
       return null;
     }
@@ -334,7 +344,7 @@ export class InviteManager extends EventEmitter<InviteManagerEvents> {
 
     try {
       if (entry.invalid) {
-        await this.store.removeItem(key);
+        await this.received.delete(key);
         return null;
       }
       if (!entry.rumor) {
@@ -342,7 +352,7 @@ export class InviteManager extends EventEmitter<InviteManagerEvents> {
         // Persist BEFORE touching the signer. A restart/reconnect must not turn
         // a declined prompt (or an interrupted attempt) into an automatic loop.
         entry = { ...entry, attempted: true };
-        await this.store.setItem(key, entry);
+        await this.received.set(key, entry);
 
         let rumor: UnreadInvite;
         let signerFailed = false;
@@ -380,22 +390,21 @@ export class InviteManager extends EventEmitter<InviteManagerEvents> {
           // Only failures AFTER successful signer calls are permanent payload
           // errors. Persist quarantine before attempting destructive cleanup.
           entry = { ...entry, invalid: true };
-          await this.store.setItem(key, entry);
+          await this.received.set(key, entry);
           report(error);
           this.emit("processed", id);
-          await this.store.removeItem(key);
+          await this.received.delete(key);
           return null;
         }
 
         entry = { ...entry, rumor };
-        await this.store.setItem(key, entry);
+        await this.received.set(key, entry);
       }
       const rumor = entry.rumor!;
-      const unreadKey = `${UNREAD_PREFIX}${rumor.id}`;
-      const existing = await this.store.getItem(unreadKey);
-      const isNew = existing?.type !== "unread";
+      const existing = await this.unread.get(rumor.id);
+      const isNew = !existing;
       if (isNew) {
-        await this.store.setItem(unreadKey, { type: "unread", rumor });
+        await this.unread.set(rumor.id, rumor);
         // Notify as soon as unread is durable, even if source cleanup fails.
         this.emit("decrypted", rumor);
       } else {
@@ -405,7 +414,7 @@ export class InviteManager extends EventEmitter<InviteManagerEvents> {
       }
 
       try {
-        await this.store.removeItem(key);
+        await this.received.delete(key);
         this.emit("processed", giftwrap.id);
       } catch (error) {
         // Unread is already durable. Report cleanup separately without hiding
@@ -438,10 +447,7 @@ export class InviteManager extends EventEmitter<InviteManagerEvents> {
   private async decryptStoredGiftWraps(
     automatic: boolean,
   ): Promise<UnreadInvite[]> {
-    const allKeys = await this.store.keys();
-    const receivedIds = allKeys
-      .filter((k) => k.startsWith(RECEIVED_PREFIX))
-      .map((k) => k.slice(RECEIVED_PREFIX.length));
+    const receivedIds = await this.received.ids();
 
     const newInvites: UnreadInvite[] = [];
     for (const id of receivedIds) {
@@ -467,15 +473,11 @@ export class InviteManager extends EventEmitter<InviteManagerEvents> {
    * @returns Array of unread welcome rumors
    */
   async getUnread(): Promise<UnreadInvite[]> {
-    const allKeys = await this.store.keys();
     const invites: UnreadInvite[] = [];
-
-    for (const key of allKeys) {
-      if (!key.startsWith(UNREAD_PREFIX)) continue;
-      const entry = await this.store.getItem(key);
-      if (entry?.type === "unread") invites.push(entry.rumor);
+    for (const id of await this.unread.ids()) {
+      const rumor = await this.unread.get(id);
+      if (rumor) invites.push(rumor);
     }
-
     return invites;
   }
 
@@ -485,16 +487,11 @@ export class InviteManager extends EventEmitter<InviteManagerEvents> {
    * @returns Array of received invites awaiting decryption
    */
   async getReceived(): Promise<ReceivedGiftWrap[]> {
-    const allKeys = await this.store.keys();
     const invites: ReceivedGiftWrap[] = [];
-
-    for (const key of allKeys) {
-      if (!key.startsWith(RECEIVED_PREFIX)) continue;
-      const entry = await this.store.getItem(key);
-      if (entry?.type === "received" && !entry.invalid)
-        invites.push(entry.giftwrap);
+    for (const id of await this.received.ids()) {
+      const entry = await this.received.get(id);
+      if (entry && !entry.invalid) invites.push(entry.giftwrap);
     }
-
     return invites;
   }
 
@@ -510,15 +507,14 @@ export class InviteManager extends EventEmitter<InviteManagerEvents> {
       // A crash or failed source removal can leave both copies. Retire ALL
       // matching journals before acknowledging unread, or recovery could
       // resurrect an already-read invite. On failure unread remains available.
-      for (const key of await this.store.keys()) {
-        if (!key.startsWith(RECEIVED_PREFIX)) continue;
-        const entry = await this.store.getItem(key);
-        if (entry?.type === "received" && entry.rumor?.id === inviteId) {
-          await this.store.removeItem(key);
+      for (const id of await this.received.ids()) {
+        const entry = await this.received.get(id);
+        if (entry?.rumor?.id === inviteId) {
+          await this.received.delete(id);
           this.emit("processed", entry.giftwrap.id);
         }
       }
-      await this.store.removeItem(`${UNREAD_PREFIX}${inviteId}`);
+      await this.unread.delete(inviteId);
       this.emit("read", inviteId);
     });
   }
@@ -596,12 +592,12 @@ export class InviteManager extends EventEmitter<InviteManagerEvents> {
    * If you need to clear seen events, use clearSeen() or create a fresh store.
    */
   async clear(): Promise<void> {
-    const allKeys = await this.store.keys();
-    for (const key of allKeys) {
-      if (key.startsWith(RECEIVED_PREFIX) || key.startsWith(UNREAD_PREFIX)) {
-        await this.store.removeItem(key);
-      }
-    }
+    const received = await this.database.invites.byState("received");
+    const unread = await this.database.invites.byState("unread");
+    await this.database.transaction(async (tx) => {
+      for (const row of received) await tx.invites.put(seenRow(row));
+      for (const row of unread) await tx.invites.delete(row.id);
+    });
   }
 
   /**
@@ -609,7 +605,52 @@ export class InviteManager extends EventEmitter<InviteManagerEvents> {
    * Warning: This will allow previously processed events to be re-ingested.
    */
   async clearSeen(): Promise<void> {
-    await this.store.removeItem(SEEN_KEY);
-    this.seenCache = null;
+    const seen = await this.database.invites.byState("seen");
+    await this.database.transaction(async (tx) => {
+      for (const row of seen) await tx.invites.delete(row.id);
+    });
+  }
+}
+
+/** The tombstone a finished gift wrap leaves so it is never re-ingested. */
+function seenRow(row: InviteRow): InviteRow {
+  return { id: row.id, state: "seen", receivedAt: row.receivedAt };
+}
+
+/**
+ * Typed records of one invite state. Deleting a `received` record leaves a
+ * `seen` tombstone; deleting an `unread` record removes it.
+ */
+class InviteRecords<T> {
+  constructor(
+    readonly database: MarmotAccountDatabase,
+    readonly state: Exclude<InviteState, "seen">,
+    readonly toRow: (id: string, value: T) => InviteRow,
+    readonly fromRow: (row: InviteRow) => T | undefined,
+  ) {}
+
+  async get(id: string): Promise<T | undefined> {
+    const row = await this.database.invites.get(id);
+    return row?.state === this.state ? this.fromRow(row) : undefined;
+  }
+
+  async set(id: string, value: T): Promise<void> {
+    const row = this.toRow(id, value);
+    await this.database.transaction((tx) => tx.invites.put(row));
+  }
+
+  async delete(id: string): Promise<void> {
+    await this.database.transaction(async (tx) => {
+      const row = await tx.invites.get(id);
+      if (row?.state !== this.state) return;
+      if (this.state === "received") await tx.invites.put(seenRow(row));
+      else await tx.invites.delete(id);
+    });
+  }
+
+  async ids(): Promise<string[]> {
+    return (await this.database.invites.byState(this.state))
+      .map((row) => row.id)
+      .sort();
   }
 }

@@ -34,6 +34,22 @@ for (const node of view.nodes) {
 
 For ad-hoc queries, `group.forkTree` is the live tree, with methods such as `tips()`, `childrenOf(tag)`, `path(tag)`, `lowestCommonAncestor(a, b)`, and `await stateAt(tag)`. See the [API reference](pathname:///reference/index.html).
 
+## List what each epoch changed
+
+`group.commitHistory()` walks the canonical path and describes the commit behind each epoch, oldest first. Use it to explain an epoch change that left the member list untouched, such as another member's key update:
+
+```typescript
+for (const entry of await group.commitHistory()) {
+  entry.epoch; // the epoch this commit produced
+  entry.committer; // the committer's pubkey, when it can be resolved
+  entry.changes; // e.g. [{ type: "keyUpdate", pubkey }]
+}
+```
+
+Each change is one of `memberAdded`, `memberRemoved`, `memberLeft` (a SelfRemove), `keyUpdate` (an Update proposal or an empty self-update commit) or `componentChanged` (group metadata such as the name, admins, relays or retention, with the component's name).
+
+The history covers retained epochs only. The first entry has no `commitDigest` when it is where your history begins (you created or joined the group), and no `changes` when retention pruned the state before it. Fields that cannot be resolved are left out rather than guessed.
+
 ## React to changes
 
 `historyChanged` fires whenever ingestion adds a node, even if the canonical state did not change:

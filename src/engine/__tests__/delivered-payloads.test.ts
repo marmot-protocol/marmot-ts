@@ -17,6 +17,36 @@ const entry = (id: string, epoch: number, stateTag: string) => ({
 });
 
 describe("DeliveredPayloadLedger", () => {
+  it("drops elapsed plaintext but keeps the ciphertext vote until its branch is pruned", () => {
+    const ledger = new DeliveredPayloadLedger<Env>();
+    const expiration = BigInt(Math.floor(Date.now() / 1000)) + 60n;
+    const delivered = { ...entry("vote", 2, "branch"), expiration };
+    ledger.record(delivered);
+    ledger.expire(expiration);
+    expect(ledger.exportEntries()).toEqual([]);
+    expect(ledger.witnesses()[0]).not.toHaveProperty("payload");
+    expect(ledger.envelopes()).toEqual([delivered.envelope]);
+    ledger.commitRetention(["another"]);
+    expect(ledger.envelopes()).toEqual([]);
+  });
+
+  it("retains a pending withdrawal's identity, without its expired plaintext, until acknowledgement", () => {
+    const ledger = new DeliveredPayloadLedger<Env>();
+    const expiration = BigInt(Math.floor(Date.now() / 1000)) + 60n;
+    ledger.record({
+      ...entry("withdraw", 2, "branch"),
+      expiration,
+      rumorId: "rumor",
+    });
+    ledger.invalidatedByRewind(1, new Set(["other"]));
+    const pending = ledger.exportInvalidated();
+    ledger.expire(expiration);
+    expect(ledger.exportInvalidated()).toHaveLength(1);
+    expect(pending[0]).toMatchObject({ stateTag: "branch", rumorId: "rumor" });
+    expect(pending[0]).not.toHaveProperty("payload");
+    ledger.acknowledgeInvalidated(pending);
+    expect(ledger.exportInvalidated()).toEqual([]);
+  });
   it("imports idempotently by transport identity and prunes restored evidence", () => {
     const original = {
       ...entry("restored", 1, "tag-root"),

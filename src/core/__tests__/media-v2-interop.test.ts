@@ -1,13 +1,12 @@
-/** Shared MDK fixture and vectors; adapted from PR #83 by Juraj Bednar. */
+/** Media vectors; adapted from PR #83 by Juraj Bednar. */
 import { describe, expect, it } from "vitest";
 import { chacha20poly1305 } from "@noble/ciphers/chacha.js";
 import { sha256 } from "@noble/hashes/sha2.js";
 import { bytesToHex, hexToBytes } from "@noble/hashes/utils.js";
-import imetaV2Fixture from "../../../refs/mdk/fixtures/encrypted-media/imeta-v2.json" with { type: "json" };
+import mediaFixture from "../../__tests__/fixtures/media-v2-rust.json" with { type: "json" };
 import {
   parseMediaAttachment,
   parseMediaImetaTag,
-  encodeMediaImetaTag,
   getMediaAttachmentOutcomes,
   MediaAttachmentRejection,
   deriveMediaFileKey,
@@ -17,72 +16,6 @@ import {
   ENCRYPTED_MEDIA_VERSION_V1,
   type MediaAttachment,
 } from "../media.js";
-
-type FixtureCase = {
-  name: string;
-  valid: boolean;
-  tag: string[];
-  rejection_kind?: string;
-  error_contains?: string;
-  expected?: {
-    version: string;
-    locators: { kind: string; value: string }[];
-    ciphertext_sha256: string;
-    plaintext_sha256: string;
-    nonce_hex: string;
-    media_type: string;
-    file_name: string;
-    dim: string | null;
-    thumbhash: string | null;
-  };
-};
-
-const CASES = (imetaV2Fixture as { cases: FixtureCase[] }).cases;
-
-describe("MDK shared imeta-v2 fixture", () => {
-  it("has the expected schema", () => {
-    expect((imetaV2Fixture as { schema: string }).schema).toBe(
-      "mdk-encrypted-media-imeta-fixture/v1",
-    );
-    expect(CASES.length).toBeGreaterThan(0);
-  });
-
-  for (const testCase of CASES) {
-    it(`${testCase.name}: ${testCase.valid ? "accepts" : `rejects (${testCase.rejection_kind})`}`, () => {
-      if (!testCase.valid) {
-        let caught: unknown;
-        try {
-          parseMediaAttachment(testCase.tag);
-        } catch (err) {
-          caught = err;
-        }
-        expect(caught).toBeInstanceOf(MediaAttachmentRejection);
-        const rejection = caught as MediaAttachmentRejection;
-        expect(rejection.kind).toBe(testCase.rejection_kind);
-        expect(rejection.message).toContain(testCase.error_contains);
-        return;
-      }
-
-      const expected = testCase.expected!;
-      const parsed = parseMediaAttachment(testCase.tag);
-      expect(parsed).toEqual({
-        version: expected.version,
-        locators: expected.locators,
-        ciphertextSha256: expected.ciphertext_sha256,
-        plaintextSha256: expected.plaintext_sha256,
-        nonce: expected.nonce_hex,
-        mediaType: expected.media_type,
-        filename: expected.file_name,
-        ...(expected.dim !== null ? { dim: expected.dim } : {}),
-        ...(expected.thumbhash !== null
-          ? { thumbhash: expected.thumbhash }
-          : {}),
-      });
-      // Exact wire round-trip, including present-empty optional fields.
-      expect(encodeMediaImetaTag(parsed)).toEqual(testCase.tag);
-    });
-  }
-});
 
 describe("encrypted-media-v2 key derivation and AEAD", () => {
   // MDK encrypted_media_v2_kdf_and_aad_are_independent_from_v1.
@@ -136,7 +69,7 @@ describe("encrypted-media-v2 key derivation and AEAD", () => {
 });
 
 describe("attachment diagnostics", () => {
-  const valid = imetaV2Fixture.cases.find((item) => item.valid)!.tag;
+  const valid = mediaFixture.tag;
 
   it("preserves imeta positions and valid siblings after a rejection", () => {
     const outcomes = getMediaAttachmentOutcomes([

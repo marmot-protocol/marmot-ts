@@ -13,7 +13,7 @@ const inviteSync = await client.invites.listen(inboxRelays);
 inviteSync.unsubscribe();
 ```
 
-Listening on any other relays silently misses invites. Pass a durable `inviteStore` to the client so received and unread invites survive a restart (see [Storage](/client/storage)).
+Listening on any other relays silently misses invites. Received and unread invites are kept in the client's `storage`, so with a durable storage they survive a restart (see [Storage](/client/storage)).
 
 ## Watch for invites
 
@@ -62,27 +62,29 @@ If you use `connectAll()`, the new group starts receiving messages automatically
 
 ## After joining
 
-The library leaves two follow-up steps to you.
+The library publishes a replacement for the key package you joined with. Rotating your leaf key is up to you.
 
 **Rotate your leaf key.** Call `group.selfUpdate()` promptly, and before sending messages if you can, so that keys from the Welcome stop protecting your traffic. The commit is queued until the group settles, so you can call it right after joining.
 
-**Replace the used key package.** Joining marks the consumed key package `used`. A single-use package's private material is deleted at that point; a reusable (last-resort, the default) package keeps it so it can accept more invites. Either way, rotate it so you have a fresh, unused package published, and so reusable private material doesn't linger:
+**Check the replacement key package.** Joining marks the consumed key package `used` and publishes a fresh one into its slot, so you stay invitable. `joinGroupFromWelcome` returns it as `replacementKeyPackage`; if it is undefined, the publish failed, so call `ensurePublished`. A single-use package's private material is deleted when you join. A reusable (last-resort, the default) package keeps it so Welcomes already on their way can still be opened. Remove it to delete that material sooner:
 
 ```typescript
+const { group, replacementKeyPackage } = await client.joinGroupFromWelcome({
+  welcomeRumor,
+});
 await group.selfUpdate();
 
-for (const pkg of await client.keyPackages.list()) {
-  if (pkg.used) await client.keyPackages.rotate(pkg.keyPackageRef);
-}
+if (!replacementKeyPackage)
+  await client.keyPackages.ensurePublished({ relays: outboxRelays });
 ```
 
-`rotate` publishes a replacement in the same slot and deletes the old private material (see [Key Packages](/client/key-packages#rotate-a-used-key-package)).
+See [Key Packages](/client/key-packages#rotate-a-used-key-package) for removing used packages.
 
 ## Complete example
 
 ```typescript
 const inviteSync = await client.invites.listen(inboxRelays);
-const groupSync = client.groups.connectAll();
+client.groups.connectAll();
 
 for await (const invites of client.watchInvites({ signal })) {
   for (const { invite, joinable } of invites) {
@@ -94,15 +96,14 @@ for await (const invites of client.watchInvites({ signal })) {
       continue;
     }
 
-    const { group } = await client.joinGroupFromWelcome({
+    const { group, replacementKeyPackage } = await client.joinGroupFromWelcome({
       welcomeRumor: invite,
     });
     await client.invites.markAsRead(invite.id);
     await group.selfUpdate();
 
-    for (const pkg of await client.keyPackages.list()) {
-      if (pkg.used) await client.keyPackages.rotate(pkg.keyPackageRef);
-    }
+    if (!replacementKeyPackage)
+      await client.keyPackages.ensurePublished({ relays: outboxRelays });
   }
 }
 ```

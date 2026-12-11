@@ -13,6 +13,7 @@ import { defaultMarmotClientConfig } from "./client-config.js";
 import { marmotRequiredCapabilitiesExtension } from "./capabilities.js";
 import {
   adminPolicyEntry,
+  encryptedMediaBlossomDefault,
   encryptedMediaEntry,
   getEncryptedMediaPolicy,
   GROUP_ENCRYPTED_MEDIA_V2_COMPONENT_ID,
@@ -157,7 +158,15 @@ export type SimpleGroupOptions = {
   description?: string;
   adminPubkeys?: string[];
   relays?: string[];
+  /** Full encrypted-media policy. Excludes {@link SimpleGroupOptions.mediaEndpoints}. */
   encryptedMedia?: EncryptedMediaPolicyV2;
+  /**
+   * Blossom server base URLs (for example `https://blossom.example.com`) to
+   * enable encrypted media with. Shorthand for
+   * `encryptedMedia: encryptedMediaBlossomDefault(mediaEndpoints)`. Media is
+   * off when neither option is set.
+   */
+  mediaEndpoints?: string[];
 };
 
 /**
@@ -188,8 +197,14 @@ export async function createSimpleGroup(
     adminPolicyEntry(adminPubkeys),
   ];
 
-  if (options?.encryptedMedia)
-    components.push(encryptedMediaEntry(options.encryptedMedia));
+  if (options?.encryptedMedia && options.mediaEndpoints)
+    throw new Error("Pass either encryptedMedia or mediaEndpoints, not both");
+  const mediaPolicy =
+    options?.encryptedMedia ??
+    (options?.mediaEndpoints
+      ? encryptedMediaBlossomDefault(options.mediaEndpoints)
+      : undefined);
+  if (mediaPolicy) components.push(encryptedMediaEntry(mediaPolicy));
 
   const relays = options?.relays ?? [];
   if (relays.length > 0) {

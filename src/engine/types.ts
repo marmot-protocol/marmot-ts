@@ -102,8 +102,10 @@ export type PendingState = {
   /**
    * Parent state before apply. Required for BOTH commit-producing kinds —
    * `"commit"` and `"selfUpdate"` (CR-09) — because `confirmPublished` records
-   * the applied commit into retained history and the fork tree from it.
-   * Absent only for `"proposal"`.
+   * the applied commit into retained history and the fork tree from it. For a
+   * `"proposal"` it is the state the proposal was created from, so
+   * `confirmPublished` can merge just the staged proposal into the current
+   * state instead of installing a stale snapshot.
    */
   parentState?: ClientState;
   /**
@@ -170,7 +172,12 @@ export type SendIntent =
 
 /** Engine response to {@link MarmotGroupEngine.send}. */
 export type SendResult<TEnvelope> =
-  | { kind: "applicationMessage"; envelope: TEnvelope; newState: ClientState }
+  | {
+      kind: "applicationMessage";
+      envelope: TEnvelope;
+      newState: ClientState;
+      expiration?: bigint;
+    }
   | { kind: "proposal"; envelope: TEnvelope; pending: PendingState }
   | {
       kind: "groupEvolution";
@@ -208,6 +215,8 @@ export type ProcessedIngestResult<TEnvelope> = {
   kind: "processed";
   /** Exact authenticated media source. Absent when source material was pruned. */
   sourceParent?: string;
+  /** Pinned application-plaintext deadline in Unix seconds. */
+  expiration?: bigint;
   result: ProcessMessageResult;
   envelope: TEnvelope;
   message: MlsMessage;
@@ -273,6 +282,7 @@ export type SkippedIngestResult<TEnvelope> = {
   message?: MlsMessage;
   reason:
     | "past-epoch"
+    | "expired-message"
     | "wrong-wireformat"
     | "self-echo"
     | "duplicate"
@@ -347,6 +357,7 @@ export type InvalidatedIngestResult<TEnvelope> = {
   message: MlsMessage;
   /** The decrypted Marmot app payload bytes of the invalidated message. */
   payload?: Uint8Array;
+  expiration?: bigint;
   /** Hex confirmation tag of the losing fork-tree node it decrypted against. */
   tag?: string;
   /** MLS epoch of that fork node. */

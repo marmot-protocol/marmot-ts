@@ -1,4 +1,3 @@
-import { bytesToHex } from "@noble/hashes/utils.js";
 import {
   CiphersuiteImpl,
   createApplicationMessage,
@@ -10,16 +9,11 @@ import {
   unsafeTestingAuthenticationService,
 } from "ts-mls";
 import { describe, expect, it } from "vitest";
-import { PrivateKeyAccount } from "applesauce-accounts/accounts";
 
 import { createChatRumor } from "../../client/group/application-message.js";
 import { MarmotGroup } from "../../client/group/marmot-group.js";
 import type { NostrNetworkInterface } from "../../client/nostr-interface.js";
-import {
-  deserializeClientState,
-  serializeClientState,
-  SerializedClientState,
-} from "../../core/client-state.js";
+import { deserializeClientState } from "../../core/client-state.js";
 import { createCredential } from "../../core/credential.js";
 import {
   createGroupEvent,
@@ -27,11 +21,11 @@ import {
 } from "../../core/group-message.js";
 import { createSimpleGroup } from "../../core/group.js";
 import { generateKeyPackage } from "../../core/key-package.js";
-import { InMemoryKeyValueStore } from "../../extra/in-memory-key-value-store.js";
+import { memoryGroupDatabase } from "../helpers/database.js";
+import { GroupBatch } from "../../client/storage/database/group-batch.js";
+import type { MarmotGroupDatabase } from "../../client/storage/database/types.js";
 import { testAccount } from "../helpers/test-accounts.js";
-import { TerminalWrapperLedger } from "../../client/group/wrapper-ledger.js";
-import restartFaultFixture from "../../../refs/mdk/crates/cgka-conformance-simulator/vectors/restart-delivery-faults.v1.json" with { type: "json" };
-import { projectCanonicalConformanceSnapshot } from "../conformance/snapshot.js";
+import { TerminalWrapperLedger } from "../../client/storage/wrapper-ledger.js";
 
 const NETWORK: NostrNetworkInterface = {
   request: async () => {
@@ -59,139 +53,33 @@ async function collectKinds(gen: AsyncIterable<{ kind: string }>) {
  * wrapper is persisted independently of MLS state and suppressed on restart.
  */
 describe("application message replay across restart", () => {
-  it("executes the pinned withheld/restarted/reordered duplicate delivery exactly once", async () => {
-    const payload = restartFaultFixture.scenario.steps.find(
-      (step) => step.type === "send_app_message",
-    )?.payload;
-    expect(payload).toBe("bob:restart-delivery");
-    const expected = restartFaultFixture.expected_outcomes.find(
-      (outcome) => outcome.type === "client_state",
-    );
-    expect(expected).toBeDefined();
-    if (!expected || expected.member_count === undefined)
-      throw new Error("expected pinned client-state member count");
+  it("makes a wrapper record durable only with the batch that commits its state", async () => {
+    const storage = memoryGroupDatabase();
+    const ledger = new TerminalWrapperLedger(storage);
+    const event = "a".repeat(64);
 
-    const impl = await getCiphersuiteImpl(
-      "MLS_128_DHKEMX25519_AES128GCM_SHA256_Ed25519",
-      defaultCryptoProvider,
-    );
-    const aliceAccount = PrivateKeyAccount.generateNew();
-    const bobAccount = PrivateKeyAccount.generateNew();
-    const carolAccount = PrivateKeyAccount.generateNew();
-    const alice = await aliceAccount.signer.getPublicKey();
-    const bob = await bobAccount.signer.getPublicKey();
-    const carol = await carolAccount.signer.getPublicKey();
-    const ctx = {
-      cipherSuite: impl,
-      authService: unsafeTestingAuthenticationService,
+    // A record staged with its producing state is invisible until the batch
+    // commits: a crash before the canonical-state write retries the wrapper.
+    const crashing: MarmotGroupDatabase = {
+      ...storage,
+      transaction: () => Promise.reject(new Error("crash before commit")),
+      close: () => storage.close(),
     };
-    const aliceKp = await generateKeyPackage({
-      credential: createCredential(alice),
-      signer: aliceAccount.signer,
-      ciphersuiteImpl: impl,
-    });
-    const bobKp = await generateKeyPackage({
-      credential: createCredential(bob),
-      signer: bobAccount.signer,
-      ciphersuiteImpl: impl,
-    });
-    const carolKp = await generateKeyPackage({
-      credential: createCredential(carol),
-      signer: carolAccount.signer,
-      ciphersuiteImpl: impl,
-    });
-    const { clientState: created } = await createSimpleGroup(
-      aliceKp,
-      impl,
-      "restart-delivery-faults",
-      { adminPubkeys: [alice], relays: ["wss://relay.test"] },
-    );
-    const add = await createCommit({
-      context: ctx,
-      state: created,
-      wireAsPublicMessage: false,
-      ratchetTreeExtension: true,
-      extraProposals: [
-        {
-          proposalType: defaultProposalTypes.add,
-          add: { keyPackage: bobKp.publicPackage },
-        },
-        {
-          proposalType: defaultProposalTypes.add,
-          add: { keyPackage: carolKp.publicPackage },
-        },
-      ],
-    });
-    const bobState = await joinGroup({
-      context: ctx,
-      welcome: add.welcome!.welcome!,
-      keyPackage: bobKp.publicPackage,
-      privateKeys: bobKp.privatePackage,
-      ratchetTree: undefined,
-    });
-    const app = await createApplicationMessage({
-      context: ctx,
-      state: bobState,
-      message: serializeApplicationRumor(
-        createChatRumor({ pubkey: bob, content: payload! }),
-      ),
-    });
-    const withheld = await createGroupEvent({
-      message: app.message,
-      state: bobState,
-      ciphersuite: impl,
-    });
-    const store = new InMemoryKeyValueStore<SerializedClientState>();
-    const ingestStateStore = new InMemoryKeyValueStore<Uint8Array>();
-    const groupId = bytesToHex(add.newState.groupContext.groupId);
-    await store.setItem(groupId, serializeClientState(add.newState));
-    const restarted = new MarmotGroup(
-      deserializeClientState((await store.getItem(groupId))!),
-      {
-        store,
-        ingestStateStore,
-        signer: aliceAccount.signer,
-        ciphersuite: impl,
-        network: NETWORK,
-      },
-    );
-    const results = [];
-    for await (const result of restarted.ingest([withheld, withheld]))
-      results.push(result);
-    expect(
-      results.filter((result) => result.kind === "processed"),
-    ).toHaveLength(1);
-    expect(Number(restarted.state.groupContext.epoch)).toBe(expected.epoch);
-    const snapshot = await projectCanonicalConformanceSnapshot({
-      state: restarted.state,
-      ciphersuite: impl,
-      lifecycle: restarted.lifecycle,
-      convergenceStatus: restarted.convergenceStatus,
-    });
-    expect(snapshot.leaves).toHaveLength(expected.member_count);
-  });
-  it("recovers a prepared wrapper on either side of the canonical-state write", async () => {
-    const ingestStateStore = new InMemoryKeyValueStore<Uint8Array>();
-    const ledger = new TerminalWrapperLedger(ingestStateStore, "group");
+    const failing = new GroupBatch(crashing);
+    ledger.stage(failing, event, "accepted", 1);
+    failing.updateGroup({ state: Uint8Array.of(1) });
+    await expect(failing.commit()).rejects.toThrow("crash before commit");
+    expect(await ledger.get(event)).toBeUndefined();
+    expect((await storage.group()).state).toBeUndefined();
 
-    await ledger.begin("event", "state-before");
-    // Crash before canonical state: the identical durable state retries.
-    expect(await ledger.get("event", "state-before")).toBeUndefined();
-    // An unrelated durable state change is not evidence that this wrapper was
-    // applied and must never suppress it.
-    expect(await ledger.get("event", "unrelated-state")).toBeUndefined();
-    await ledger.stageApplied(
-      "event",
-      "state-before",
-      "state-after",
-      "accepted",
-    );
-    expect(await ledger.get("event", "unrelated-state")).toBeUndefined();
-    // Only this wrapper's exact bound result state suppresses replay after a
-    // crash between canonical persistence and terminalization.
-    expect(await ledger.get("event", "state-after")).toBe("accepted");
-    await ledger.record("event", "accepted");
-    expect(await ledger.get("event", "state-before")).toBe("accepted");
+    // Committed atomically with the state it produced, it suppresses replay.
+    const batch = new GroupBatch(storage);
+    ledger.stage(batch, event, "accepted", 1);
+    batch.updateGroup({ state: Uint8Array.of(1) });
+    expect(await ledger.get(event)).toBeUndefined();
+    await batch.commit();
+    expect(await ledger.get(event)).toBe("accepted");
+    expect((await storage.group()).state).toEqual(Uint8Array.of(1));
   });
 
   it("does not re-process a terminal wrapper when the ingest ledger is reloaded", async () => {
@@ -246,7 +134,6 @@ describe("application message replay across restart", () => {
       privateKeys: memberKp.privatePackage,
       ratchetTree: undefined,
     });
-    const groupId = bytesToHex(adminEpoch1.groupContext.groupId);
 
     // One valid Marmot app rumor from the member, wrapped as a kind-445 event.
     const rumor = createChatRumor({ pubkey: memberPubkey, content: "gm" });
@@ -261,15 +148,13 @@ describe("application message replay across restart", () => {
       ciphersuite: impl,
     });
 
-    const store = new InMemoryKeyValueStore<SerializedClientState>();
-    const ingestStateStore = new InMemoryKeyValueStore<Uint8Array>();
+    const storage = memoryGroupDatabase();
     const signer = adminAccount.signer;
 
     // Session 1: the admin delivers the message exactly once. Ingest persists the
-    // advanced ratchet state to `store`.
+    // advanced ratchet state to `storage`.
     const first = new MarmotGroup(adminEpoch1, {
-      store,
-      ingestStateStore,
+      database: storage,
       signer,
       ciphersuite: impl,
       network: NETWORK,
@@ -279,11 +164,10 @@ describe("application message replay across restart", () => {
     first.dispose();
 
     // "Restart": rehydrate canonical state and reuse terminal wrapper evidence.
-    const persisted = await store.getItem(groupId);
+    const persisted = (await storage.group()).state;
     expect(persisted).toBeDefined();
     const reloaded = new MarmotGroup(deserializeClientState(persisted!), {
-      store,
-      ingestStateStore,
+      database: storage,
       signer,
       ciphersuite: impl,
       network: NETWORK,

@@ -8,12 +8,10 @@ import {
 import { beforeEach, describe, expect, it } from "vitest";
 
 import { MarmotClient } from "../../client/marmot-client.js";
-import type { StoredKeyPackage } from "../../client/key-package-manager.js";
 import type { UnreadInvite } from "../../client/invite-manager.js";
-import { SerializedClientState } from "../../core/client-state.js";
 import { ADDRESSABLE_KEY_PACKAGE_KIND } from "../../core/protocol.js";
 import { MockNetwork } from "../helpers/mock-network.js";
-import { InMemoryKeyValueStore } from "../../extra/in-memory-key-value-store.js";
+import { memoryDatabase } from "../helpers/database.js";
 
 describe("invite preview + canJoin (MarmotClient)", () => {
   let adminAccount: ReturnType<typeof PrivateKeyAccount.generateNew>;
@@ -34,15 +32,13 @@ describe("invite preview + canJoin (MarmotClient)", () => {
     mockNetwork = new MockNetwork();
 
     adminClient = new MarmotClient({
-      groupStateStore: new InMemoryKeyValueStore<SerializedClientState>(),
-      keyPackageStore: new InMemoryKeyValueStore<StoredKeyPackage>(),
+      database: memoryDatabase(),
       signer: adminAccount.signer,
       network: mockNetwork,
     });
 
     inviteeClient = new MarmotClient({
-      groupStateStore: new InMemoryKeyValueStore<SerializedClientState>(),
-      keyPackageStore: new InMemoryKeyValueStore<StoredKeyPackage>(),
+      database: memoryDatabase(),
       signer: inviteeAccount.signer,
       network: mockNetwork,
       clientId: "cd".repeat(32),
@@ -94,6 +90,10 @@ describe("invite preview + canJoin (MarmotClient)", () => {
     expect(preview.recipientCount).toBe(1);
     expect(typeof preview.cipherSuite).toBe("number");
     expect(preview.epoch).toBeTypeOf("bigint");
+    const { group } = await inviteeClient.joinGroupFromWelcome({
+      welcomeRumor: welcome,
+    });
+    expect(preview.groupId).toBe(group.idStr);
     expect(preview.group?.name).toBe("Preview Group");
     expect(preview.group?.adminPubkeys).toContain(
       await adminAccount.signer.getPublicKey(),
@@ -109,6 +109,7 @@ describe("invite preview + canJoin (MarmotClient)", () => {
     expect(preview.relays).toContain("wss://mock-relay.test");
     expect(preview.recipientCount).toBe(1);
     // …but the group block requires decrypting with our held KeyPackage.
+    expect(preview.groupId).toBeUndefined();
     expect(preview.group).toBeNull();
   });
 

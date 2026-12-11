@@ -1,6 +1,6 @@
 {
   "name": "@internet-privacy/marmot-ts",
-  "version": "0.9.0",
+  "version": "0.10.0",
   "type": "module",
   "description": "Marmot protocol implementation in TypeScript",
   "main": "dist/index.js",
@@ -8,6 +8,7 @@
   "scripts": {
     "prepare": "pnpm --filter ts-mls build",
     "build": "pnpm run clean && pnpm --filter ts-mls build && pnpm run compile && pnpm run vendor",
+    "build:cli": "pnpm build && pnpm --dir cli build",
     "clean": "rimraf ./dist",
     "compile": "tsc -b tsconfig.build.json",
     "vendor": "node scripts/vendor-ts-mls.mjs",
@@ -18,7 +19,9 @@
     "format": "prettier --write .",
     "test": "vitest",
     "typecheck:tests": "tsc -p tsconfig.tests.json",
-    "conformance:extended": "vitest run --config vitest.extended.config.ts",
+    "cli": "pnpm run compile && pnpm --dir cli build && node cli/dist/main.js",
+    "demos": "pnpm --filter marmot-demos dev",
+    "tui": "pnpm run compile && pnpm --dir tui start",
     "docs": "vitepress dev",
     "docs:dev": "vitepress dev",
     "docs:build": "vitepress build",
@@ -26,7 +29,7 @@
     "docs:preview": "vitepress preview",
     "typedoc:build": "typedoc",
     "typedoc:serve": "pnpx serve .vitepress/dist/reference",
-    "check": "pnpm lint && pnpm typecheck:tests && pnpm vitest run && pnpm build"
+    "check": "pnpm lint && pnpm typecheck:tests && pnpm vitest run && pnpm build:cli"
   },
   "repository": {
     "type": "git",
@@ -89,10 +92,25 @@
       "import": "./dist/audit/index.js",
       "default": "./dist/audit/index.js"
     },
-    "./extra": {
-      "types": "./dist/extra/index.d.ts",
-      "import": "./dist/extra/index.js",
-      "default": "./dist/extra/index.js"
+    "./databases/indexeddb": {
+      "types": "./dist/databases/indexeddb/index.d.ts",
+      "import": "./dist/databases/indexeddb/index.js",
+      "default": "./dist/databases/indexeddb/index.js"
+    },
+    "./databases/sqlite": {
+      "types": "./dist/databases/sqlite/index.d.ts",
+      "import": "./dist/databases/sqlite/index.js",
+      "default": "./dist/databases/sqlite/index.js"
+    },
+    "./databases/filesystem": {
+      "types": "./dist/databases/filesystem/index.d.ts",
+      "import": "./dist/databases/filesystem/index.js",
+      "default": "./dist/databases/filesystem/index.js"
+    },
+    "./databases/migrate-v0.9": {
+      "types": "./dist/databases/migrate-v0-9/index.d.ts",
+      "import": "./dist/databases/migrate-v0-9/index.js",
+      "default": "./dist/databases/migrate-v0-9/index.js"
     },
     "./extra/audit/node": {
       "types": "./dist/extra/audit/node.d.ts",
@@ -112,22 +130,24 @@
     "./package.json": "./package.json"
   },
   "dependencies": {
-    "@hpke/core": "1.9.0",
-    "@noble/ciphers": "^2.2.0",
-    "@noble/curves": "^2.2.0",
-    "@noble/hashes": "^2.2.0",
-    "@scure/base": "^2.2.0",
-    "applesauce-common": "^7.0.0",
-    "applesauce-core": "^7.0.3",
+    "@hpke/core": "1.10.1",
+    "@noble/ciphers": "^2.4.0",
+    "@noble/curves": "^2.5.0",
+    "@noble/hashes": "^2.4.0",
+    "@scure/base": "^2.4.0",
+    "applesauce-common": "^7.1.2",
+    "applesauce-core": "^7.1.3",
     "debug": "^4.4.3",
-    "eventemitter3": "^5.0.4"
+    "eventemitter3": "^5.0.4",
+    "idb": "^8.0.4",
+    "rxjs": "^7.8.2"
   },
   "peerDependencies": {
-    "@hpke/chacha20poly1305": "1.8.0",
-    "@hpke/dhkem-x448": "1.8.0",
-    "@hpke/hybridkem-x-wing": "0.7.0",
-    "@hpke/ml-kem": "0.3.0",
-    "@noble/post-quantum": "0.6.1"
+    "@hpke/chacha20poly1305": "1.8.1",
+    "@hpke/dhkem-x448": "1.8.1",
+    "@hpke/hybridkem-x-wing": "0.7.1",
+    "@hpke/ml-kem": "0.3.1",
+    "@noble/post-quantum": "0.7.1"
   },
   "peerDependenciesMeta": {
     "@hpke/chacha20poly1305": {
@@ -148,14 +168,15 @@
   },
   "devDependencies": {
     "@types/debug": "^4.1.13",
-    "@types/node": "^24.13.2",
-    "applesauce-accounts": "^7.0.2",
-    "prettier": "^3.9.3",
+    "@types/node": "^24.19.4",
+    "applesauce-accounts": "^7.1.0",
+    "fake-indexeddb": "^6.2.8",
+    "prettier": "^3.10.1",
     "rimraf": "~6.0.1",
     "ts-mls": "workspace:*",
-    "typedoc": "^0.28.19",
+    "typedoc": "^0.28.20",
     "typescript": "~6.0.3",
     "vitepress": "2.0.0-alpha.17",
-    "vitest": "^3.2.6"
+    "vitest": "^3.2.7"
   }
 }

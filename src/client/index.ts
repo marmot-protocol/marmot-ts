@@ -1,4 +1,11 @@
 export * from "./nostr-interface.js";
+export {
+  BACKFILL_ASSUMED_MIN_RELAY_CAP,
+  fetchPagedBackfill,
+  type PagedBackfillOptions,
+  type PagedBackfillResult,
+  type RelayBackfillOutcome,
+} from "./group-backfill.js";
 export * from "./marmot-client.js";
 export * from "./key-package-manager.js";
 export type {
@@ -7,9 +14,12 @@ export type {
   PublishKeyPackageOptions,
 } from "./key-package-publisher.js";
 export type { CreateGroupOptions } from "./group-factory.js";
-export type { KeyPackageConsumptionReceipt } from "./key-package-store.js";
+export * from "./storage/index.js";
+export type { BackfillProgress } from "./storage/backfill-cursor.js";
 export type { RejectReason } from "./verify.js";
 export * from "./groups-manager.js";
+export * from "./media-manager.js";
+export * from "./media/index.js";
 export * from "./group/index.js";
 export * from "./invite-manager.js";
 export * from "./runtime/group-runtime.js";
@@ -34,7 +44,6 @@ export {
   type IngestResult,
   type RemovalEvidence,
   type DispositionedIngestResult,
-  type GroupSessionHistory,
   type GroupSessionOptions,
   type ProposalBuilder,
 } from "./session/group-session.js";

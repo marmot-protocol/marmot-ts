@@ -20,7 +20,13 @@ import {
 } from "../../core/key-package-event.js";
 import { ADDRESSABLE_KEY_PACKAGE_KIND } from "../../core/protocol.js";
 import { MockNetwork } from "../../__tests__/helpers/mock-network.js";
-import { InMemoryKeyValueStore } from "../../extra/in-memory-key-value-store.js";
+import { KeyPackageStore } from "../storage/key-package-store.js";
+import { MarmotClient } from "../marmot-client.js";
+import { memoryDatabase } from "../../__tests__/helpers/database.js";
+import type {
+  KeyPackageRow,
+  MarmotAccountDatabase,
+} from "../storage/database/types.js";
 import { generateKeyPackage } from "../../core/key-package.js";
 import { createCredential } from "../../core/credential.js";
 import { createDefaultKeyPackageLifetime } from "../../utils/timestamp.js";
@@ -33,6 +39,8 @@ import {
   getCiphersuiteImpl,
   makeCustomExtension,
   mlsMessageEncoder,
+  keyPackageEncoder,
+  privateKeyPackageEncoder,
   wireformats,
   type CiphersuiteImpl,
 } from "ts-mls";
@@ -43,20 +51,59 @@ import {
 
 const TEST_CLIENT_ID = "ab".repeat(32);
 
+/** The stored key package records of `storage`, for inspection and injection. */
+function keyPackageRecords(storage: MarmotAccountDatabase) {
+  const store = new KeyPackageStore(storage);
+  return {
+    get: (ref: string) => store.get(ref),
+    set: async (ref: string, entry: StoredKeyPackage) => {
+      const row: KeyPackageRow = {
+        ref,
+        publicPackage: encode(keyPackageEncoder, entry.publicPackage),
+        ...(entry.privatePackage
+          ? {
+              privatePackage: encode(
+                privateKeyPackageEncoder,
+                entry.privatePackage,
+              ),
+            }
+          : {}),
+        identifier: entry.identifier,
+        notBefore: Number(
+          entry.publicPackage.leafNode.lifetime?.notBefore ?? 0n,
+        ),
+        used: entry.used === true,
+        published: entry.published ?? [],
+        relays: entry.publicationRelays,
+        consumptionReceipts: (entry.consumptionReceipts ?? []).map(
+          (receipt) => ({
+            groupId: bytesToHex(receipt.groupId),
+            keyPackageRef: bytesToHex(receipt.keyPackageRef),
+            ...(receipt.adoptionTag !== undefined
+              ? { adoptionTag: receipt.adoptionTag }
+              : {}),
+          }),
+        ),
+      };
+      await storage.transaction((tx) => tx.keyPackages.put(row));
+    },
+  };
+}
+
 describe("publication slots and durable routes", () => {
   it("retains explicit observation routes across duplicate tracking and restart", async () => {
     const signer = PrivateKeyAccount.generateNew().signer;
     const network = new MockNetwork();
     const source = new KeyPackageManager({
-      store: new InMemoryKeyValueStore(),
+      database: memoryDatabase().account,
       signer,
       network,
       clientId: "ab".repeat(32),
     });
     const pkg = await source.create({ relays: ["wss://source.test"] });
     const event = network.events[0];
-    const store = new InMemoryKeyValueStore<StoredKeyPackage>();
-    const options = { store, signer, network };
+    const storage = memoryDatabase().account;
+    const options = { database: storage, signer, network };
     const observer = new KeyPackageManager(options);
     expect(await observer.track(event, ["wss://one.test"])).toBe(true);
     expect(
@@ -81,9 +128,10 @@ describe("publication slots and durable routes", () => {
   it("preserves old route-less records on purge failure without using relay tags", async () => {
     const signer = PrivateKeyAccount.generateNew().signer;
     const network = new MockNetwork();
-    const store = new InMemoryKeyValueStore<StoredKeyPackage>();
+    const storage = memoryDatabase().account;
+    const store = keyPackageRecords(storage);
     const manager = new KeyPackageManager({
-      store,
+      database: storage,
       signer,
       network,
       clientId: "ab".repeat(32),
@@ -99,7 +147,7 @@ describe("publication slots and durable routes", () => {
         tags: [...event.tags, ["relays", "wss://untrusted.test"]],
       })),
     };
-    await store.setItem(bytesToHex(pkg.keyPackageRef), stored);
+    await store.set(bytesToHex(pkg.keyPackageRef), stored);
     const sign = vi.spyOn(signer, "signEvent");
     await expect(manager.purge(pkg.keyPackageRef)).rejects.toThrow(
       MissingRelayError,
@@ -111,9 +159,10 @@ describe("publication slots and durable routes", () => {
   it("skips malformed reusable packages before Welcome adoption or consumption", async () => {
     const signer = PrivateKeyAccount.generateNew().signer;
     const network = new MockNetwork();
-    const store = new InMemoryKeyValueStore<StoredKeyPackage>();
+    const storage = memoryDatabase().account;
+    const store = keyPackageRecords(storage);
     const manager = new KeyPackageManager({
-      store,
+      database: storage,
       signer,
       network,
       clientId: "ab".repeat(32),
@@ -132,7 +181,7 @@ describe("publication slots and durable routes", () => {
         ],
       },
     };
-    await store.setItem(bytesToHex(pkg.keyPackageRef), legacy);
+    await store.set(bytesToHex(pkg.keyPackageRef), legacy);
     expect(
       await manager.selectForWelcome({
         cipherSuite: entry.publicPackage.cipherSuite,
@@ -153,14 +202,15 @@ describe("publication slots and durable routes", () => {
     " " + "a".repeat(64),
     "",
   ])("rejects invalid clientId %s before effects", (clientId) => {
-    const store = new InMemoryKeyValueStore<StoredKeyPackage>();
+    const storage = memoryDatabase().account;
     const signer = PrivateKeyAccount.generateNew().signer;
     const sign = vi.spyOn(signer, "signEvent");
-    const set = vi.spyOn(store, "setItem");
+    const set = vi.spyOn(storage, "transaction");
     const network = new MockNetwork();
     const publish = vi.spyOn(network, "publish");
     expect(
-      () => new KeyPackageManager({ store, signer, network, clientId }),
+      () =>
+        new KeyPackageManager({ database: storage, signer, network, clientId }),
     ).toThrow("32 random bytes");
     expect(sign).not.toHaveBeenCalled();
     expect(set).not.toHaveBeenCalled();
@@ -178,13 +228,17 @@ describe("publication slots and durable routes", () => {
   ])(
     "rejects explicit create and rotation slot %s before effects",
     async (identifier) => {
-      const store = new InMemoryKeyValueStore<StoredKeyPackage>();
+      const storage = memoryDatabase().account;
       const signer = PrivateKeyAccount.generateNew().signer;
       const network = new MockNetwork();
-      const manager = new KeyPackageManager({ store, signer, network });
+      const manager = new KeyPackageManager({
+        database: storage,
+        signer,
+        network,
+      });
       const sign = vi.spyOn(signer, "signEvent");
-      const set = vi.spyOn(store, "setItem");
-      const get = vi.spyOn(store, "getItem");
+      const set = vi.spyOn(storage, "transaction");
+      const get = vi.spyOn(storage.keyPackages, "get");
       const publish = vi.spyOn(network, "publish");
       await expect(
         manager.create({ identifier, relays: ["wss://relay.test"] }),
@@ -203,10 +257,15 @@ describe("publication slots and durable routes", () => {
   );
 
   it("rotates after restart using stored routes and retains slot and normalized routes", async () => {
-    const store = new InMemoryKeyValueStore<StoredKeyPackage>();
+    const storage = memoryDatabase().account;
     const signer = PrivateKeyAccount.generateNew().signer;
     const network = new MockNetwork();
-    const options = { store, signer, network, clientId: "ab".repeat(32) };
+    const options = {
+      database: storage,
+      signer,
+      network,
+      clientId: "ab".repeat(32),
+    };
     const first = await new KeyPackageManager(options).create({
       relays: ["wss://relay.test", "wss://relay.test/", "bad-url"],
     });
@@ -227,11 +286,12 @@ describe("publication slots and durable routes", () => {
   });
 
   it("prefers explicit rotation routes and preserves route-less records", async () => {
-    const store = new InMemoryKeyValueStore<StoredKeyPackage>();
+    const storage = memoryDatabase().account;
+    const store = keyPackageRecords(storage);
     const signer = PrivateKeyAccount.generateNew().signer;
     const network = new MockNetwork();
     const manager = new KeyPackageManager({
-      store,
+      database: storage,
       signer,
       network,
       clientId: "ab".repeat(32),
@@ -244,7 +304,7 @@ describe("publication slots and durable routes", () => {
     expect(publish.mock.calls[0][0]).toEqual(["wss://new.test/"]);
     const before = (await manager.get(second.keyPackageRef))!;
     const { publicationRelays: _routes, ...legacy } = before;
-    await store.setItem(bytesToHex(second.keyPackageRef), legacy);
+    await store.set(bytesToHex(second.keyPackageRef), legacy);
     const sign = vi.spyOn(signer, "signEvent");
     await expect(manager.rotate(second.keyPackageRef)).rejects.toThrow(
       "no relay URLs available",
@@ -254,11 +314,11 @@ describe("publication slots and durable routes", () => {
   });
 
   it("purges after restart using the union of local routes and consumption metadata", async () => {
-    const store = new InMemoryKeyValueStore<StoredKeyPackage>();
+    const storage = memoryDatabase().account;
     const signer = PrivateKeyAccount.generateNew().signer;
     const network = new MockNetwork();
     const options = {
-      store,
+      database: storage,
       signer,
       network,
       clientId: "ab".repeat(32),
@@ -294,13 +354,20 @@ describe("publication slots and durable routes", () => {
 describe("durable KeyPackage consumption receipts", () => {
   async function fixture(isLastResort = false) {
     const account = PrivateKeyAccount.generateNew();
-    const store = new InMemoryKeyValueStore<StoredKeyPackage>();
+    const database = memoryDatabase();
+    const storage = database.account;
+    const store = keyPackageRecords(storage);
     let adopted = false;
     const options = {
-      store,
+      database: storage,
       signer: account.signer,
       network: new MockNetwork(),
-      hasAdoptedGroup: async () => adopted,
+      hasAdoptedGroup: async (groupId: Uint8Array, adoptionTag?: string) =>
+        adopted &&
+        (adoptionTag === undefined ||
+          (
+            await (await database.groups.open(bytesToHex(groupId))).group()
+          ).adoptionIds?.includes(adoptionTag) === true),
     };
     const manager = new KeyPackageManager(options);
     const ciphersuiteImpl = await getCiphersuiteImpl(
@@ -318,6 +385,8 @@ describe("durable KeyPackage consumption receipts", () => {
     const groupId = new Uint8Array(32).fill(7);
     return {
       manager,
+      database,
+      storage,
       store,
       options,
       ref,
@@ -330,10 +399,257 @@ describe("durable KeyPackage consumption receipts", () => {
     };
   }
 
+  it("does not retire a failed rejoin receipt merely because the removed group exists", async () => {
+    const f = await fixture();
+    const group = await f.database.groups.open(bytesToHex(f.groupId));
+    await group.transaction((tx) =>
+      tx.updateGroup({ removed: true, adoptionIds: ["11".repeat(32)] }),
+    );
+    f.adopt();
+    const adoptionTag = "22".repeat(32);
+    await f.manager.recordConsumption(
+      f.groupId,
+      f.entry.keyPackageRef,
+      adoptionTag,
+    );
+    // Retrying the same Welcome is idempotent; a different Welcome is distinct.
+    await f.manager.recordConsumption(
+      f.groupId,
+      f.entry.keyPackageRef,
+      adoptionTag,
+    );
+    await f.manager.recordConsumption(
+      f.groupId,
+      f.entry.keyPackageRef,
+      "33".repeat(32),
+    );
+    const restarted = new KeyPackageManager(f.options);
+    expect(await restarted.getPrivateKey(f.ref)).toEqual(f.kp.privatePackage);
+    expect((await restarted.get(f.ref))?.used).toBeUndefined();
+    expect((await restarted.get(f.ref))?.consumptionReceipts).toEqual([
+      { groupId: f.groupId, keyPackageRef: f.entry.keyPackageRef, adoptionTag },
+      {
+        groupId: f.groupId,
+        keyPackageRef: f.entry.keyPackageRef,
+        adoptionTag: "33".repeat(32),
+      },
+    ]);
+  });
+
+  it.each([false, true])(
+    "recovers a matching Welcome adoption after later epochs (reusable: %s)",
+    async (reusable) => {
+      const f = await fixture(reusable);
+      const adoptionTag = "44".repeat(32);
+      await f.manager.recordConsumption(
+        f.groupId,
+        f.entry.keyPackageRef,
+        adoptionTag,
+      );
+      const group = await f.database.groups.open(bytesToHex(f.groupId));
+      await group.transaction((tx) =>
+        tx.updateGroup({
+          adoptionIds: [adoptionTag],
+          removed: false,
+          state: new Uint8Array([1]),
+        }),
+      );
+      f.adopt();
+      // Later canonical state updates must not replace the durable Welcome marker.
+      await group.transaction((tx) =>
+        tx.updateGroup({ state: new Uint8Array([2]) }),
+      );
+      const restarted = new KeyPackageManager(f.options);
+      expect(await restarted.getPrivateKey(f.ref)).toEqual(
+        reusable ? f.kp.privatePackage : null,
+      );
+      expect((await restarted.get(f.ref))?.used).toBe(true);
+      expect((await restarted.get(f.ref))?.consumptionReceipts).toBeUndefined();
+      expect((await group.group()).adoptionIds).toEqual([adoptionTag]);
+      await restarted.finalizeConsumptions();
+      expect((await restarted.get(f.ref))?.consumptionReceipts).toBeUndefined();
+    },
+  );
+
+  it.each([
+    {
+      name: "matching canonical adoption",
+      canonical: true,
+      matches: true,
+      retired: true,
+    },
+    {
+      name: "old removed adoption",
+      canonical: true,
+      matches: false,
+      retired: false,
+    },
+    {
+      name: "terminal shell without canonical state",
+      canonical: false,
+      matches: true,
+      retired: true,
+    },
+  ])(
+    "MarmotClient recovery handles $name",
+    async ({ canonical, matches, retired }) => {
+      const f = await fixture();
+      const adoptionTag = "55".repeat(32);
+      await f.manager.recordConsumption(
+        f.groupId,
+        f.entry.keyPackageRef,
+        adoptionTag,
+      );
+      const id = bytesToHex(f.groupId);
+      await f.database.account.transaction((tx) =>
+        tx.groups.put({ id, status: "active" }),
+      );
+      const group = await f.database.groups.open(id);
+      await group.transaction((tx) =>
+        tx.updateGroup({
+          ...(canonical
+            ? { state: new Uint8Array([1]), removed: !matches }
+            : {
+                disbandTombstone: {
+                  selectedEpoch: 1,
+                  commitDigest: "aa".repeat(32),
+                  actorPubkey: "bb".repeat(32),
+                  notificationState: "delivered",
+                },
+              }),
+          adoptionIds: [matches ? adoptionTag : "66".repeat(32)],
+        }),
+      );
+      const restarted = new MarmotClient({
+        database: f.database,
+        signer: f.options.signer,
+        network: f.options.network,
+      });
+      expect(await restarted.keyPackages.getPrivateKey(f.ref)).toEqual(
+        retired ? null : f.kp.privatePackage,
+      );
+      expect((await restarted.keyPackages.get(f.ref))?.used === true).toBe(
+        retired,
+      );
+    },
+  );
+
+  it("does not retire an initial Welcome whose marker persisted before its first state save", async () => {
+    const f = await fixture();
+    const adoptionTag = "ee".repeat(32);
+    await f.manager.recordConsumption(
+      f.groupId,
+      f.entry.keyPackageRef,
+      adoptionTag,
+    );
+    const id = bytesToHex(f.groupId);
+    const group = await f.database.groups.open(id);
+    await group.transaction((tx) =>
+      tx.updateGroup({ adoptionIds: [adoptionTag] }),
+    );
+    // Simulate interruption between the initial marker write and the first save.
+    // There is no canonical state, terminal evidence or registered account row.
+    const restarted = new MarmotClient({
+      database: f.database,
+      signer: f.options.signer,
+      network: f.options.network,
+    });
+    expect(await restarted.keyPackages.getPrivateKey(f.ref)).toEqual(
+      f.kp.privatePackage,
+    );
+    expect((await restarted.keyPackages.get(f.ref))?.used).toBeUndefined();
+    expect(
+      (await restarted.keyPackages.get(f.ref))?.consumptionReceipts,
+    ).toHaveLength(1);
+    await restarted.keyPackages.finalizeConsumptions();
+    expect(await restarted.keyPackages.getPrivateKey(f.ref)).toEqual(
+      f.kp.privatePackage,
+    );
+    // Once the actual state is durable, the same receipt can safely finish.
+    const reopened = await f.database.groups.open(id);
+    await reopened.transaction((tx) =>
+      tx.updateGroup({ state: new Uint8Array([1]) }),
+    );
+    await restarted.keyPackages.finalizeConsumptions();
+    expect(await restarted.keyPackages.getPrivateKey(f.ref)).toBeNull();
+    expect(
+      (await restarted.keyPackages.get(f.ref))?.consumptionReceipts,
+    ).toBeUndefined();
+  });
+
+  it.each([false, true])(
+    "retires delayed receipts for both committed adoptions after another rejoin (disbanded: %s)",
+    async (disbanded) => {
+      const f = await fixture();
+      const firstTag = "88".repeat(32);
+      const secondTag = "99".repeat(32);
+      const second = await f.manager.create({
+        relays: ["wss://relay.test"],
+        identifier: "aa".repeat(32),
+        isLastResort: false,
+      });
+      const id = bytesToHex(f.groupId);
+      const group = await f.database.groups.open(id);
+      await f.manager.recordConsumption(
+        f.groupId,
+        f.entry.keyPackageRef,
+        firstTag,
+      );
+      await group.transaction((tx) =>
+        tx.updateGroup({ state: new Uint8Array([1]), adoptionIds: [firstTag] }),
+      );
+      // No retirement runs before the second Welcome is durably adopted.
+      await f.manager.recordConsumption(
+        f.groupId,
+        second.keyPackageRef,
+        secondTag,
+      );
+      await group.transaction(async (tx) => {
+        const record = await tx.group();
+        await tx.updateGroup({
+          state: new Uint8Array([2]),
+          adoptionIds: [...(record.adoptionIds ?? []), secondTag],
+        });
+      });
+      if (disbanded)
+        await group.transaction((tx) =>
+          tx.updateGroup({
+            state: null,
+            disbandTombstone: {
+              selectedEpoch: 3,
+              commitDigest: "cc".repeat(32),
+              actorPubkey: "dd".repeat(32),
+              notificationState: "delivered",
+            },
+          }),
+        );
+      await f.database.account.transaction((tx) =>
+        tx.groups.put({ id, status: disbanded ? "disbanded" : "active" }),
+      );
+      const restarted = new MarmotClient({
+        database: f.database,
+        signer: f.options.signer,
+        network: f.options.network,
+      });
+      for (const ref of [f.entry.keyPackageRef, second.keyPackageRef]) {
+        expect(await restarted.keyPackages.getPrivateKey(ref)).toBeNull();
+        expect((await restarted.keyPackages.get(ref))?.used).toBe(true);
+        expect(
+          (await restarted.keyPackages.get(ref))?.consumptionReceipts,
+        ).toBeUndefined();
+      }
+      const reopened = await f.database.groups.open(id);
+      expect((await reopened.group()).adoptionIds).toEqual([
+        firstTag,
+        secondTag,
+      ]);
+    },
+  );
+
   it("leaves pre-adoption receipts and private material unchanged across restart", async () => {
     const f = await fixture();
     await f.manager.recordConsumption(f.groupId, f.entry.keyPackageRef);
-    const before = structuredClone(await f.store.getItem(f.ref));
+    const before = structuredClone(await f.store.get(f.ref));
     expect(before?.consumptionReceipts).toEqual([
       { groupId: f.groupId, keyPackageRef: f.entry.keyPackageRef },
     ]);
@@ -374,36 +690,60 @@ describe("durable KeyPackage consumption receipts", () => {
     expect((await restarted.get(f.ref))?.consumptionReceipts).toBeUndefined();
   });
 
-  it.each(["retirement", "receipt-clear"])(
-    "recovers after a crash during %s persistence",
-    async (point) => {
+  it.each([
+    ["retirement", undefined],
+    ["receipt-clear", undefined],
+    ["retirement", "77".repeat(32)],
+    ["receipt-clear", "77".repeat(32)],
+  ])(
+    "recovers after a crash during %s persistence (adoption: %s)",
+    async (point, adoptionTag) => {
       const f = await fixture();
-      await f.manager.recordConsumption(f.groupId, f.entry.keyPackageRef);
+      await f.manager.recordConsumption(
+        f.groupId,
+        f.entry.keyPackageRef,
+        adoptionTag,
+      );
+      if (adoptionTag !== undefined) {
+        const group = await f.database.groups.open(bytesToHex(f.groupId));
+        await group.transaction((tx) =>
+          tx.updateGroup({ adoptionIds: [adoptionTag] }),
+        );
+      }
       f.adopt();
-      const before = structuredClone(await f.store.getItem(f.ref));
-      const write = f.store.setItem.bind(f.store);
+      const before = structuredClone(await f.store.get(f.ref));
+      const transaction = f.storage.transaction.bind(f.storage);
       const failure = vi
-        .spyOn(f.store, "setItem")
-        .mockImplementation(async (key, value) => {
-          if (
-            value.used &&
-            (point === "retirement" || !value.consumptionReceipts)
-          )
-            throw new Error("simulated crash");
-          return write(key, value);
-        });
+        .spyOn(f.storage, "transaction")
+        .mockImplementation((fn) =>
+          transaction((tx) =>
+            fn({
+              ...tx,
+              keyPackages: {
+                ...tx.keyPackages,
+                put: async (row) => {
+                  if (
+                    row.used &&
+                    (point === "retirement" || !row.consumptionReceipts.length)
+                  )
+                    throw new Error("simulated crash");
+                  return tx.keyPackages.put(row);
+                },
+              },
+            }),
+          ),
+        );
       await expect(f.manager.finalizeConsumptions()).rejects.toThrow(
         "simulated crash",
       );
-      expect((await f.store.getItem(f.ref))?.consumptionReceipts).toEqual(
+      expect((await f.store.get(f.ref))?.consumptionReceipts).toEqual(
         before?.consumptionReceipts,
       );
       if (point === "retirement")
-        expect((await f.store.getItem(f.ref))?.privatePackage).toEqual(
+        expect((await f.store.get(f.ref))?.privatePackage).toEqual(
           before?.privatePackage,
         );
-      else
-        expect((await f.store.getItem(f.ref))?.privatePackage).toBeUndefined();
+      else expect((await f.store.get(f.ref))?.privatePackage).toBeUndefined();
       failure.mockRestore();
       const restarted = new KeyPackageManager(f.options);
       expect(await restarted.getPrivateKey(f.ref)).toBeNull();
@@ -418,7 +758,7 @@ function makeManager(
   clientId?: string,
 ) {
   const manager = new KeyPackageManager({
-    store: new InMemoryKeyValueStore(),
+    database: memoryDatabase().account,
     signer: account.signer,
     network,
     clientId,
@@ -1528,6 +1868,64 @@ describe("KeyPackageManager", () => {
 
       const stored = await manager.get(pkg.keyPackageRef);
       expect(stored?.used).toBe(true);
+    });
+  });
+
+  // -------------------------------------------------------------------------
+  // replaceConsumed()
+  // -------------------------------------------------------------------------
+
+  describe("replaceConsumed()", () => {
+    it("publishes a fresh package into the consumed package's slot and relays", async () => {
+      const { manager } = makeManager(network, account, TEST_CLIENT_ID);
+      const consumed = await manager.create({
+        relays: ["wss://a.test", "wss://b.test"],
+      });
+      await manager.markUsed(consumed.keyPackageRef);
+      const publish = vi.spyOn(network, "publish");
+
+      const replacement = await manager.replaceConsumed(consumed.keyPackageRef);
+
+      expect(replacement?.used).toBeUndefined();
+      expect(replacement?.identifier).toBe(TEST_CLIENT_ID);
+      expect(replacement?.keyPackageRef).not.toEqual(consumed.keyPackageRef);
+      expect(publish).toHaveBeenCalledTimes(1);
+      expect(publish.mock.calls[0]![0]).toEqual([
+        "wss://a.test/",
+        "wss://b.test/",
+      ]);
+      expect(getKeyPackageIdentifier(publish.mock.calls[0]![1])).toBe(
+        TEST_CLIENT_ID,
+      );
+      // The consumed package keeps its private material for in-flight Welcomes.
+      expect(
+        await manager.getPrivateKey(consumed.keyPackageRef),
+      ).not.toBeNull();
+    });
+
+    it("returns the slot's existing unused package without publishing", async () => {
+      const { manager } = makeManager(network, account, TEST_CLIENT_ID);
+      const consumed = await manager.create({ relays: ["wss://relay.test"] });
+      await manager.markUsed(consumed.keyPackageRef);
+      const current = await manager.ensurePublished({
+        relays: ["wss://relay.test"],
+      });
+      const publish = vi.spyOn(network, "publish");
+
+      const replacement = await manager.replaceConsumed(consumed.keyPackageRef);
+
+      expect(replacement?.keyPackageRef).toEqual(current.keyPackageRef);
+      expect(publish).not.toHaveBeenCalled();
+    });
+
+    it("does nothing for an unused or unknown package", async () => {
+      const { manager } = makeManager(network, account, TEST_CLIENT_ID);
+      const pkg = await manager.create({ relays: ["wss://relay.test"] });
+      const publish = vi.spyOn(network, "publish");
+
+      expect(await manager.replaceConsumed(pkg.keyPackageRef)).toBeUndefined();
+      expect(await manager.replaceConsumed("a".repeat(64))).toBeUndefined();
+      expect(publish).not.toHaveBeenCalled();
     });
   });
 

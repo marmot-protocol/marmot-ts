@@ -1,5 +1,6 @@
 /** @module @category Client - Group Manager */
 import { EventSigner } from "applesauce-core";
+import type { MediaCacheStore } from "./media/store.js";
 import type { NostrEvent } from "applesauce-core/helpers/event";
 import { bytesToHex } from "@noble/hashes/utils.js";
 import {
@@ -11,7 +12,6 @@ import {
   defaultCryptoProvider,
   Welcome,
 } from "ts-mls";
-import type { SerializedClientState } from "../core/client-state.js";
 import type { ConvergencePolicy } from "../core/convergence.js";
 import { GroupHistoryTree } from "../engine/history-tree.js";
 import { MarmotGroupEngine } from "../engine/group-engine.js";
@@ -22,14 +22,9 @@ import type { AuditContextOptions, AuditSink } from "../audit/index.js";
 import { createCredential } from "../core/credential.js";
 import { createSimpleGroup, SimpleGroupOptions } from "../core/group.js";
 import { generateKeyPackage } from "../core/key-package.js";
-import type { GenericKeyValueStore } from "../utils/key-value.js";
-import {
-  BaseGroupHistory,
-  BaseGroupMedia,
-  GroupHistoryFactory,
-  GroupMediaFactory,
-  MarmotGroup,
-} from "./group/marmot-group.js";
+import { groupTreeStore } from "./storage/database/group-batch.js";
+import type { GroupStorageHandle } from "./storage/group-registry.js";
+import { MarmotGroup } from "./group/marmot-group.js";
 import { createInviteIntent } from "./group/invite.js";
 import { NostrGroupPeeler } from "./group/nostr-peeler.js";
 import type { WelcomeRecipient } from "./transport/nostr/welcome-delivery.js";
@@ -38,20 +33,9 @@ import type { NostrNetworkInterface } from "./nostr-interface.js";
 import { isValidRelayUrl } from "../utils/relay-url.js";
 
 /** Options accepted by {@link GroupFactory}. */
-export type GroupFactoryOptions<
-  THistory extends BaseGroupHistory | undefined = undefined,
-  TMedia extends BaseGroupMedia | undefined = undefined,
-> = {
-  store: GenericKeyValueStore<SerializedClientState>;
-  ingestStateStore: GenericKeyValueStore<Uint8Array>;
-  lifecycleStore: GenericKeyValueStore<Uint8Array>;
-  /** Dedicated store for the per-group rewind-history blob (optional). */
-  rewindStore?: GenericKeyValueStore<Uint8Array>;
-  /**
-   * Persisted removed-inactive marker store (D-12) inherited by new groups;
-   * see {@link MarmotGroupOptions.removedMarkerStore}.
-   */
-  removedMarkerStore?: GenericKeyValueStore<boolean>;
+export type GroupFactoryOptions = {
+  /** Registers a new group and opens its database (see `GroupRegistry.prepare`). */
+  prepare: (state: ClientState) => Promise<GroupStorageHandle>;
   signer: EventSigner;
   network: NostrNetworkInterface;
   /** Optional forensic audit sink inherited by new groups. */
@@ -59,8 +43,6 @@ export type GroupFactoryOptions<
   /** Required when `audit` is set; contains stable engine/account/session metadata. */
   auditContext?: AuditContextOptions;
   cryptoProvider?: CryptoProvider;
-  historyFactory?: GroupHistoryFactory<THistory>;
-  mediaFactory?: GroupMediaFactory<TMedia>;
   /** Convergence policy applied to newly created/imported groups. */
   convergencePolicy?: ConvergencePolicy;
   /** Ingestion-pool tuning applied to newly created/imported groups. */
@@ -71,6 +53,8 @@ export type GroupFactoryOptions<
    * Defaults to applesauce's `verifyEvent`.
    */
   verifyEvent?: VerifyEventMethod;
+  /** The client's media cache, holding new groups' current image. */
+  mediaStore?: MediaCacheStore;
 };
 
 /** Options for creating a group through {@link GroupsManager.create}. */
@@ -114,32 +98,20 @@ type FoundingCreateResult = {
  * seam (darkmatter's `do_create_group`). The factory only constructs and
  * persists; caching/eventing is the registry's job.
  */
-export class GroupFactory<
-  THistory extends BaseGroupHistory | undefined = any,
-  TMedia extends BaseGroupMedia | undefined = any,
-> {
-  readonly #store: GenericKeyValueStore<SerializedClientState>;
-  readonly #ingestStateStore: GenericKeyValueStore<Uint8Array>;
-  readonly #lifecycleStore: GenericKeyValueStore<Uint8Array>;
-  readonly #rewindStore?: GenericKeyValueStore<Uint8Array>;
-  readonly #removedMarkerStore?: GenericKeyValueStore<boolean>;
+export class GroupFactory {
+  readonly #prepare: (state: ClientState) => Promise<GroupStorageHandle>;
   readonly #signer: EventSigner;
   readonly #network: NostrNetworkInterface;
   readonly #audit?: AuditSink;
   readonly #auditContext?: AuditContextOptions;
   readonly #cryptoProvider: CryptoProvider;
-  readonly #historyFactory: GroupHistoryFactory<THistory>;
-  readonly #mediaFactory: GroupMediaFactory<TMedia>;
   readonly #convergencePolicy?: ConvergencePolicy;
   readonly #ingestionPool?: IngestionPoolOptions;
   readonly #verifyEvent: VerifyEventMethod;
+  readonly #mediaStore?: MediaCacheStore;
 
-  constructor(options: GroupFactoryOptions<THistory, TMedia>) {
-    this.#store = options.store;
-    this.#ingestStateStore = options.ingestStateStore;
-    this.#lifecycleStore = options.lifecycleStore;
-    this.#rewindStore = options.rewindStore;
-    this.#removedMarkerStore = options.removedMarkerStore;
+  constructor(options: GroupFactoryOptions) {
+    this.#prepare = options.prepare;
     this.#convergencePolicy = options.convergencePolicy;
     this.#ingestionPool = options.ingestionPool;
     this.#signer = options.signer;
@@ -147,10 +119,8 @@ export class GroupFactory<
     this.#audit = options.audit;
     this.#auditContext = options.auditContext;
     this.#cryptoProvider = options.cryptoProvider ?? defaultCryptoProvider;
-    this.#historyFactory =
-      options.historyFactory as GroupHistoryFactory<THistory>;
-    this.#mediaFactory = options.mediaFactory as GroupMediaFactory<TMedia>;
     this.#verifyEvent = options.verifyEvent ?? defaultVerifyEvent;
+    this.#mediaStore = options.mediaStore;
   }
 
   /** Resolves a ciphersuite implementation from a name (defaults to X25519/AES128). */
@@ -182,7 +152,7 @@ export class GroupFactory<
   async create(
     name: string,
     options?: CreateGroupOptions,
-  ): Promise<MarmotGroup<THistory, TMedia>> {
+  ): Promise<MarmotGroup> {
     assertFoundingInviteeRelays(options?.invitees, options?.relays);
 
     const ciphersuiteImpl = await this.#getCiphersuiteImpl(
@@ -194,6 +164,7 @@ export class GroupFactory<
     const keyPackage = await generateKeyPackage({
       credential,
       ciphersuiteImpl,
+      cryptoProvider: this.#cryptoProvider,
       signer: this.#signer,
     });
 
@@ -218,33 +189,35 @@ export class GroupFactory<
           )
         : undefined;
 
-    const group = new MarmotGroup<THistory, TMedia>(
-      founding?.state ?? clientState,
-      {
-        ciphersuite: ciphersuiteImpl,
-        store: this.#store,
-        ingestStateStore: this.#ingestStateStore,
-        lifecycleStore: this.#lifecycleStore,
-        rewindStore: this.#rewindStore,
-        removedMarkerStore: this.#removedMarkerStore,
-        convergencePolicy: this.#convergencePolicy,
-        ingestionPool: this.#ingestionPool,
-        signer: this.#signer,
-        network: this.#network,
-        audit: this.#audit,
-        auditContext: this.#auditContext,
-        history: this.#historyFactory,
-        media: this.#mediaFactory,
-        retained: founding?.retained,
-        historyTree: founding?.historyTree,
-      },
-    );
+    const state = founding?.state ?? clientState;
+    const handle = await this.#prepare(state);
+    const { database, dropDatabase } = handle;
+    const group = new MarmotGroup(state, {
+      ciphersuite: ciphersuiteImpl,
+      database,
+      dropDatabase,
+      mediaStore: this.#mediaStore,
+      convergencePolicy: this.#convergencePolicy,
+      ingestionPool: this.#ingestionPool,
+      signer: this.#signer,
+      network: this.#network,
+      audit: this.#audit,
+      auditContext: this.#auditContext,
+      retained: founding?.retained,
+      historyTree: founding?.historyTree,
+    });
     // GroupSession only binds a tree it created itself (its own fresh
     // GroupHistoryTree) — a supplied tree must be bound here before saving,
     // or save()'s history.flush() would throw.
-    if (founding && this.#rewindStore)
-      founding.historyTree.bindStore(this.#rewindStore);
-    await group.save(true);
+    if (founding) founding.historyTree.bindStore(groupTreeStore(database));
+    try {
+      await group.save(true);
+    } catch (error) {
+      group.dispose();
+      await handle.abort().catch(() => undefined);
+      throw error;
+    }
+    await handle.complete();
 
     // D-05/D-07/D-12: fan out directly, bypassing GroupRuntime entirely — no
     // GroupPublishWork, no GroupEffects, no GroupRuntime publish call. Never

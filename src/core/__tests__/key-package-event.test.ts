@@ -24,10 +24,12 @@ import {
   checkKeyPackageProposalsTag,
   createDeleteKeyPackageEvent,
   createKeyPackageEvent,
+  filterDeletedKeyPackages,
   getKeyPackage,
   getKeyPackageIdentifier,
   getKeyPackageLifetime,
   getKeyPackageNostrPubkey,
+  selectCurrentKeyPackages,
 } from "../key-package-event.js";
 import { ADDRESSABLE_KEY_PACKAGE_KIND } from "../protocol.js";
 import { testAccount } from "../../__tests__/helpers/test-accounts.js";
@@ -195,7 +197,6 @@ describe("createKeyPackageEvent", () => {
     const event = await createKeyPackageEvent({
       keyPackage: keyPackage.publicPackage,
       identifier: testD,
-      relays: ["wss://relay.example.com"],
     });
 
     expect(event.kind).toBe(ADDRESSABLE_KEY_PACKAGE_KIND);
@@ -238,7 +239,6 @@ describe("createKeyPackageEvent", () => {
     const event = await createKeyPackageEvent({
       keyPackage: keyPackage.publicPackage,
       identifier: testD,
-      relays: ["wss://relay.example.com"],
     });
 
     // NIP-70 protected tag should be opt-in
@@ -436,7 +436,6 @@ describe("createKeyPackageEvent", () => {
     const event = await createKeyPackageEvent({
       keyPackage: originalKeyPackage.publicPackage,
       identifier: testD,
-      relays: ["wss://relay.example.com"],
     });
 
     // Mock the event as if it came from a relay
@@ -1133,5 +1132,91 @@ describe("evaluateKeyPackageForGroup — Lifetime check (WIRE-01)", () => {
       );
       expect(result.eligible).toBe(true);
     });
+  });
+});
+
+describe("filterDeletedKeyPackages", () => {
+  it("accepts a newer replacement, ignores foreign deletions and matches every a tag through its timestamp", async () => {
+    const signer = testAccount(0).signer;
+    const pubkey = await signer.getPublicKey();
+    const slot = `30443:${pubkey}:${mockD}`;
+    const candidate = {
+      kind: 30443,
+      tags: [["d", mockD]],
+      content: "",
+      created_at: 10,
+    };
+    const before = await signer.signEvent(candidate);
+    const after = await signer.signEvent({ ...candidate, created_at: 11 });
+    const deletion = await signer.signEvent({
+      kind: 5,
+      tags: [
+        ["a", "unrelated"],
+        ["a", slot, "wss://hint.example"],
+        ["e", after.id],
+      ],
+      content: "",
+      created_at: 10,
+    });
+    const foreign = await testAccount(1).signer.signEvent({
+      kind: 5,
+      tags: [["a", slot]],
+      content: "",
+      created_at: 12,
+    });
+    expect(
+      filterDeletedKeyPackages([after, before, foreign, deletion]),
+    ).toEqual([after]);
+  });
+});
+
+describe("selectCurrentKeyPackages", () => {
+  it("keeps the newest publication per author and slot, newest first", async () => {
+    const signer = testAccount(0).signer;
+    const other = testAccount(1).signer;
+    const otherD = "b".repeat(64);
+    const publish = (s: typeof signer, d: string, created_at: number) =>
+      s.signEvent({ kind: 30443, tags: [["d", d]], content: "", created_at });
+    const old = await publish(signer, mockD, 10);
+    const replacement = await publish(signer, mockD, 20);
+    const secondDevice = await publish(signer, otherD, 15);
+    const otherAccount = await publish(other, mockD, 5);
+    const deletedSlot = await publish(signer, "c".repeat(64), 30);
+    const deletion = await signer.signEvent({
+      kind: 5,
+      tags: [["a", `30443:${deletedSlot.pubkey}:${"c".repeat(64)}`]],
+      content: "",
+      created_at: 30,
+    });
+
+    expect(
+      selectCurrentKeyPackages([
+        old,
+        otherAccount,
+        deletion,
+        deletedSlot,
+        secondDevice,
+        replacement,
+      ]),
+    ).toEqual([replacement, secondDevice, otherAccount]);
+  });
+
+  it("breaks a timestamp tie by the lower event id", async () => {
+    const signer = testAccount(0).signer;
+    const a = await signer.signEvent({
+      kind: 30443,
+      tags: [["d", mockD]],
+      content: "a",
+      created_at: 10,
+    });
+    const b = await signer.signEvent({
+      kind: 30443,
+      tags: [["d", mockD]],
+      content: "b",
+      created_at: 10,
+    });
+    const lower = a.id < b.id ? a : b;
+    expect(selectCurrentKeyPackages([a, b])).toEqual([lower]);
+    expect(selectCurrentKeyPackages([b, a])).toEqual([lower]);
   });
 });

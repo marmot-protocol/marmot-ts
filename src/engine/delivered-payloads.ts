@@ -1,5 +1,6 @@
 /** @module @category Engine */
 import type { MlsMessage } from "ts-mls";
+import { expirationIsDue } from "./message-expiration.js";
 
 /**
  * One application payload delivered (yielded `processed` / `accepted`) on a
@@ -23,7 +24,20 @@ export interface DeliveredAppPayload<TEnvelope> {
   transportId?: string;
   /** Canonical inner identity, only when strict decoding succeeds. */
   rumorId?: string;
+  expiration?: bigint;
 }
+
+/** Ciphertext-only convergence evidence, safe to retain after app expiry. */
+export type DeliveryWitness<TEnvelope> = Pick<
+  DeliveredAppPayload<TEnvelope>,
+  "epoch" | "stateTag" | "envelope" | "transportId" | "rumorId" | "expiration"
+>;
+
+/** The rewind outbox retains attribution after releasing expired plaintext. */
+export type InvalidatedDelivery<TEnvelope> = Omit<
+  DeliveredAppPayload<TEnvelope>,
+  "payload"
+> & { payload?: Uint8Array };
 
 /**
  * A bounded ledger of application payloads already delivered as `accepted`,
@@ -44,7 +58,11 @@ export interface DeliveredAppPayload<TEnvelope> {
  */
 export class DeliveredPayloadLedger<TEnvelope> {
   #closed = false;
-  readonly #invalidated = new Set<DeliveredAppPayload<TEnvelope>>();
+  readonly #invalidated = new Set<InvalidatedDelivery<TEnvelope>>();
+  readonly #witnesses = new Map<
+    string,
+    Map<string | TEnvelope, DeliveryWitness<TEnvelope>>
+  >();
   readonly #entries = new Map<
     string,
     Map<MlsMessage, DeliveredAppPayload<TEnvelope>>
@@ -65,6 +83,7 @@ export class DeliveredPayloadLedger<TEnvelope> {
   /** Retained transport envelopes used as witnesses by later fork passes. */
   envelopes(): TEnvelope[] {
     const envelopes: TEnvelope[] = [];
+    for (const entry of this.witnesses()) envelopes.push(entry.envelope);
     for (const branch of this.#entries.values())
       for (const entry of branch.values()) envelopes.push(entry.envelope);
     return envelopes;
@@ -78,12 +97,12 @@ export class DeliveredPayloadLedger<TEnvelope> {
   }
 
   /** Complete rewind outbox, retained until the owner durably records it. */
-  exportInvalidated(): DeliveredAppPayload<TEnvelope>[] {
+  exportInvalidated(): InvalidatedDelivery<TEnvelope>[] {
     return [...this.#invalidated];
   }
 
   acknowledgeInvalidated(
-    entries: Iterable<DeliveredAppPayload<TEnvelope>>,
+    entries: Iterable<InvalidatedDelivery<TEnvelope>>,
   ): void {
     for (const entry of entries) this.#invalidated.delete(entry);
   }
@@ -107,6 +126,10 @@ export class DeliveredPayloadLedger<TEnvelope> {
   /** Remembers a delivered application payload. */
   record(entry: DeliveredAppPayload<TEnvelope>): void {
     if (this.#closed) return;
+    if (expirationIsDue(entry.expiration)) {
+      this.rememberWitness(entry);
+      return;
+    }
     let branch = this.#entries.get(entry.stateTag);
     if (!branch) {
       branch = new Map();
@@ -115,10 +138,56 @@ export class DeliveredPayloadLedger<TEnvelope> {
     if (!branch.has(entry.message)) branch.set(entry.message, entry);
   }
 
+  /** Release plaintext whose authenticated source deadline has passed. */
+  expire(now: bigint): void {
+    const due = (entry: { expiration?: bigint }) =>
+      entry.expiration !== undefined && entry.expiration <= now;
+    for (const [tag, branch] of this.#entries) {
+      for (const [message, entry] of branch)
+        if (due(entry)) {
+          this.rememberWitness(entry);
+          branch.delete(message);
+        }
+      if (!branch.size) this.#entries.delete(tag);
+    }
+    for (const entry of this.#invalidated) if (due(entry)) delete entry.payload;
+  }
+
+  rememberWitness({
+    stateTag,
+    epoch,
+    envelope,
+    transportId,
+    rumorId,
+    expiration,
+  }: DeliveryWitness<TEnvelope>): void {
+    if (this.#closed) return;
+    let branch = this.#witnesses.get(stateTag);
+    if (!branch) {
+      branch = new Map();
+      this.#witnesses.set(stateTag, branch);
+    }
+    branch.set(transportId ?? envelope, {
+      stateTag,
+      epoch,
+      envelope,
+      transportId,
+      rumorId,
+      expiration,
+    });
+  }
+
+  witnesses() {
+    return [...this.#witnesses.values()].flatMap((branch) => [
+      ...branch.values(),
+    ]);
+  }
+
   /** Permanently discard plaintext on destruction, including late deliveries. */
   destroy(): void {
     this.#closed = true;
     this.#entries.clear();
+    this.#witnesses.clear();
     this.#invalidated.clear();
   }
 
@@ -133,12 +202,16 @@ export class DeliveredPayloadLedger<TEnvelope> {
     forkEpoch: number,
     canonicalTags: ReadonlySet<string>,
   ): DeliveredAppPayload<TEnvelope>[] {
+    this.expire(BigInt(Math.floor(Date.now() / 1000)));
     const invalidated: DeliveredAppPayload<TEnvelope>[] = [];
+    for (const { stateTag, epoch } of this.witnesses())
+      if (epoch > forkEpoch && !canonicalTags.has(stateTag))
+        this.#witnesses.delete(stateTag);
     for (const [stateTag, branch] of this.#entries) {
       for (const [message, entry] of branch) {
         if (entry.epoch > forkEpoch && !canonicalTags.has(entry.stateTag)) {
           invalidated.push(entry);
-          this.#invalidated.add(entry);
+          this.#invalidated.add({ ...entry });
           branch.delete(message);
         }
       }
@@ -153,6 +226,8 @@ export class DeliveredPayloadLedger<TEnvelope> {
    * payload still nameable by a fork candidate loses its retraction record.
    */
   pruneBelow(epoch: number): void {
+    for (const entry of this.witnesses())
+      if (entry.epoch < epoch) this.#witnesses.delete(entry.stateTag);
     for (const [stateTag, branch] of this.#entries) {
       for (const [message, entry] of branch)
         if (entry.epoch < epoch) branch.delete(message);
@@ -163,6 +238,8 @@ export class DeliveredPayloadLedger<TEnvelope> {
   /** Only the published tree membership may release completed delivery evidence. */
   commitRetention(tags: readonly string[]): void {
     const keep = new Set(tags);
+    for (const tag of this.#witnesses.keys())
+      if (!keep.has(tag)) this.#witnesses.delete(tag);
     for (const tag of this.#entries.keys())
       if (!keep.has(tag)) this.#entries.delete(tag);
   }

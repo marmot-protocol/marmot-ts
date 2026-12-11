@@ -1,11 +1,10 @@
 import { PrivateKeyAccount } from "applesauce-accounts/accounts";
 import { describe, expect, it, vi } from "vitest";
 import { MockNetwork } from "../../__tests__/helpers/mock-network.js";
-import { InMemoryKeyValueStore } from "../../extra/in-memory-key-value-store.js";
+import { memoryDatabase } from "../../__tests__/helpers/database.js";
 import {
   KeyPackageManager,
   MissingSlotIdentifierError,
-  type StoredKeyPackage,
 } from "../key-package-manager.js";
 import type { PublishResponse } from "../nostr-interface.js";
 
@@ -16,10 +15,15 @@ const OPTIONS = { identifier: SLOT, relays: [TARGET] };
 
 function fixture(clientId: string | undefined = SLOT) {
   const network = new MockNetwork();
-  const store = new InMemoryKeyValueStore<StoredKeyPackage>();
+  const storage = memoryDatabase().account;
   const signer = PrivateKeyAccount.generateNew().signer;
-  const manager = new KeyPackageManager({ store, signer, network, clientId });
-  return { manager, network, store, signer };
+  const manager = new KeyPackageManager({
+    database: storage,
+    signer,
+    network,
+    clientId,
+  });
+  return { manager, network, storage, signer };
 }
 
 describe("KeyPackage relay acknowledgements", () => {
@@ -56,7 +60,7 @@ describe("KeyPackage relay acknowledgements", () => {
 
     for (const operation of ["purge", "rotate"] as const) {
       it(`preserves the old bundle on ${operation} ${name}`, async () => {
-        const { manager, network, store, signer } = fixture();
+        const { manager, network, storage, signer } = fixture();
         const old = await manager.create(OPTIONS);
         const before = await manager.get(old.keyPackageRef);
         vi.spyOn(network, "publish").mockResolvedValue(responses);
@@ -67,7 +71,7 @@ describe("KeyPackage relay acknowledgements", () => {
           responses,
         });
         const restarted = new KeyPackageManager({
-          store,
+          database: storage,
           signer,
           network,
           clientId: SLOT,
@@ -143,15 +147,95 @@ describe("ensurePublished slot isolation", () => {
   });
 
   it("does not infer a missing device identity from another stored slot", async () => {
-    const { manager, store, signer, network } = fixture();
+    const { manager, storage, signer, network } = fixture();
     await manager.create(OPTIONS);
     const unconfigured = new KeyPackageManager({
-      store,
+      database: storage,
       signer,
       network,
     });
     await expect(
       unconfigured.ensurePublished({ relays: [TARGET] }),
     ).rejects.toBeInstanceOf(MissingSlotIdentifierError);
+  });
+});
+
+describe("ensurePublished relay coverage", () => {
+  const SECOND = "wss://second.test/";
+  it("retries an unacknowledged bundle across a restart without losing its private material", async () => {
+    const { manager, network, storage, signer } = fixture();
+    const publish = vi.spyOn(network, "publish").mockResolvedValueOnce({});
+    await expect(manager.ensurePublished(OPTIONS)).rejects.toMatchObject({
+      name: "KeyPackagePublishError",
+    });
+    const [pending] = await manager.list();
+    const restarted = new KeyPackageManager({
+      database: storage,
+      signer,
+      network,
+      clientId: SLOT,
+    });
+    const confirmed = await restarted.ensurePublished(OPTIONS);
+    expect(confirmed.keyPackageRef).toEqual(pending.keyPackageRef);
+    expect(confirmed.published).toHaveLength(1);
+    expect(await restarted.getPrivateKey(pending.keyPackageRef)).not.toBeNull();
+    await restarted.ensurePublished(OPTIONS);
+    expect(publish).toHaveBeenCalledTimes(2);
+    expect(await restarted.count()).toBe(1);
+  });
+
+  it("requires an ACK from newly added destinations and replays the same signed event", async () => {
+    const { manager, network } = fixture();
+    const original = await manager.ensurePublished(OPTIONS);
+    const event = network.events[0];
+    const publish = vi
+      .spyOn(network, "publish")
+      .mockResolvedValueOnce({ [TARGET]: { from: TARGET, ok: true } });
+    const options = { identifier: SLOT, relays: [TARGET, SECOND] };
+    await expect(manager.ensurePublished(options)).rejects.toMatchObject({
+      name: "KeyPackagePublishError",
+      relays: [SECOND],
+      event,
+    });
+    expect(
+      (await manager.get(original.keyPackageRef))?.publicationRelays,
+    ).toEqual([TARGET]);
+    expect((await manager.ensurePublished(options)).keyPackageRef).toEqual(
+      original.keyPackageRef,
+    );
+    expect(publish).toHaveBeenCalledTimes(2);
+    for (const [targets, signed] of publish.mock.calls) {
+      expect(targets).toEqual([SECOND]);
+      expect(JSON.stringify(signed)).toBe(JSON.stringify(event));
+    }
+    await manager.ensurePublished(options);
+    expect(publish).toHaveBeenCalledTimes(2);
+  });
+
+  it("requires a fresh ACK when the requested subset could exclude the previous acknowledgement", async () => {
+    const { manager, network } = fixture();
+    const publish = vi
+      .spyOn(network, "publish")
+      .mockResolvedValueOnce({ [TARGET]: { from: TARGET, ok: true } });
+    await manager.ensurePublished({ ...OPTIONS, relays: [TARGET, SECOND] });
+    publish.mockResolvedValueOnce({});
+    await expect(
+      manager.ensurePublished({ ...OPTIONS, relays: [SECOND] }),
+    ).rejects.toMatchObject({ name: "KeyPackagePublishError" });
+    expect(publish.mock.calls[1][0]).toEqual([SECOND]);
+    expect(JSON.stringify(publish.mock.calls[1][1])).toBe(
+      JSON.stringify(publish.mock.calls[0][1]),
+    );
+  });
+
+  it("publishes a single fresh package for concurrent startup requests", async () => {
+    const { manager, network } = fixture();
+    const [a, b] = await Promise.all([
+      manager.ensurePublished(OPTIONS),
+      manager.ensurePublished(OPTIONS),
+    ]);
+    expect(a.keyPackageRef).toEqual(b.keyPackageRef);
+    expect(network.events).toHaveLength(1);
+    expect(await manager.count()).toBe(1);
   });
 });

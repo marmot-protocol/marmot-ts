@@ -15,7 +15,11 @@ import {
   Welcome,
 } from "ts-mls";
 
-import { getKeyPackageLifetime } from "../core/key-package-event.js";
+import {
+  getKeyPackageLifetime,
+  getKeyPackageIdentifier,
+  getKeyPackageReference,
+} from "../core/key-package-event.js";
 import { validateKeyPackageSlot } from "../core/key-package-event-encode.js";
 import { isReusableKeyPackage } from "../core/key-package.js";
 import {
@@ -23,19 +27,13 @@ import {
   KEY_PACKAGE_MLS_VERSION_TAG,
 } from "../core/protocol.js";
 import { logger } from "../utils/debug.js";
-import { GenericKeyValueStore } from "../utils/key-value.js";
+import type { MarmotAccountDatabase } from "./storage/database/types.js";
 import { getSingletonTagValue } from "../utils/tag-cardinality.js";
 import {
   isLifetimeCurrentWithGrace,
   isLifetimeValid,
   isLifetimeWithinCap,
 } from "../utils/timestamp.js";
-import {
-  KeyPackageNotFoundError,
-  KeyPackageRotatePreconditionError,
-  MissingRelayError,
-  MissingSlotIdentifierError,
-} from "./key-package-errors.js";
 import {
   KeyPackagePublisher,
   type KeyPackagePublisherOptions,
@@ -47,7 +45,7 @@ import {
   LocalKeyPackage,
   StoredKeyPackage,
   WelcomeKeyPackageCandidate,
-} from "./key-package-store.js";
+} from "./storage/key-package-store.js";
 import { NostrNetworkInterface } from "./nostr-interface.js";
 import {
   defaultVerifyEvent,
@@ -56,15 +54,8 @@ import {
   type VerifyEventMethod,
 } from "./verify.js";
 
-// Re-export the storage entry types and errors from their dedicated modules so
-// existing imports from this module keep working.
-export {
-  KeyPackageNotFoundError,
-  KeyPackagePublishError,
-  KeyPackageRotatePreconditionError,
-  MissingRelayError,
-  MissingSlotIdentifierError,
-} from "./key-package-errors.js";
+// Re-export the storage entry types, publisher, and publish error from their
+// dedicated modules so existing imports from this module keep working.
 export {
   KeyPackageStore,
   type KeyPackageStoreEvents,
@@ -73,11 +64,66 @@ export {
   type StoredKeyPackage,
   type TrackedKeyPackage,
   type WelcomeKeyPackageCandidate,
-} from "./key-package-store.js";
+} from "./storage/key-package-store.js";
 export {
   KeyPackagePublisher,
+  KeyPackagePublishError,
   type KeyPackagePublisherOptions,
 } from "./key-package-publisher.js";
+
+// ---------------------------------------------------------------------------
+// Errors
+// ---------------------------------------------------------------------------
+
+/**
+ * Thrown by {@link KeyPackageManager.create} when no relay URLs are provided.
+ * Callers can catch this specifically to prompt the user for relay configuration.
+ */
+export class MissingRelayError extends Error {
+  constructor() {
+    super("At least one relay URL is required to publish a key package");
+    this.name = "MissingRelayError";
+  }
+}
+
+/**
+ * Thrown by {@link KeyPackageManager.create} when no slot identifier (`d` tag)
+ * can be determined — neither passed in options nor set as `clientId` on the
+ * manager. Set `clientId` on the manager or pass `d` in the options.
+ */
+export class MissingSlotIdentifierError extends Error {
+  constructor() {
+    super(
+      "Cannot create key package: no slot identifier available. Pass 'd' in options or set 'clientId' on the manager.",
+    );
+    this.name = "MissingSlotIdentifierError";
+  }
+}
+
+/**
+ * Thrown by {@link KeyPackageManager.rotate} when the given key package
+ * reference is not found in the local store.
+ */
+export class KeyPackageNotFoundError extends Error {
+  constructor(refHex: string) {
+    super(`Key package not found: ${refHex}`);
+    this.name = "KeyPackageNotFoundError";
+  }
+}
+
+/**
+ * Thrown by {@link KeyPackageManager.rotate} when no relay URLs can be
+ * determined for the replacement key package — neither passed explicitly
+ * nor recoverable from the old package's local publication routes.
+ */
+export class KeyPackageRotatePreconditionError extends Error {
+  constructor() {
+    super(
+      "Cannot rotate: no relay URLs available. Pass relays in options or retain local publication routes for the old key package.",
+    );
+    this.name = "KeyPackageRotatePreconditionError";
+  }
+}
 
 // ---------------------------------------------------------------------------
 // Option types
@@ -146,10 +192,18 @@ export type KeyPackageManagerEvents = {
 
 /** Options for creating a new KeyPackageManager */
 export type KeyPackageManagerOptions = {
-  /** The backend to store and load the key packages from */
-  store: GenericKeyValueStore<StoredKeyPackage>;
-  /** Confirms durable adoption when recovering consumption receipts on startup/retry. */
-  hasAdoptedGroup?: (groupId: Uint8Array) => Promise<boolean>;
+  /** The account database; key packages (with private keys) live in `keyPackages`. */
+  database: MarmotAccountDatabase;
+  /**
+   * Confirms durable adoption on startup/retry. When `adoptionTag` is supplied,
+   * require the group's persisted Welcome adoption IDs to contain it and
+   * canonical state or a disband tombstone to exist. Retain IDs across rejoins
+   * and disband so delayed retirement can still finish.
+   */
+  hasAdoptedGroup?: (
+    groupId: Uint8Array,
+    adoptionTag?: string,
+  ) => Promise<boolean>;
   /** Default `d` tag value for {@link KeyPackageManager.create} and {@link KeyPackageManager.rotate}. Falls back to this when no explicit `d` is passed. */
   clientId?: string;
   /** The signer used for the clients identity */
@@ -194,9 +248,9 @@ export class KeyPackageManager extends EventEmitter<KeyPackageManagerEvents> {
    */
   readonly #verifyEvent: VerifyEventMethod;
   #log = logger.extend("KeyPackageManager");
-  readonly #hasAdoptedGroup:
-    ((groupId: Uint8Array) => Promise<boolean>) | undefined;
+  readonly #hasAdoptedGroup: KeyPackageManagerOptions["hasAdoptedGroup"];
   #ready: Promise<void> = Promise.resolve();
+  #ensureWork: Promise<void> = Promise.resolve();
   #consumptionWork: Promise<void> = Promise.resolve();
 
   constructor(options: KeyPackageManagerOptions) {
@@ -204,7 +258,7 @@ export class KeyPackageManager extends EventEmitter<KeyPackageManagerEvents> {
     if (options.clientId !== undefined)
       validateKeyPackageSlot(options.clientId);
     this.clientId = options.clientId;
-    this.#store = new KeyPackageStore(options.store, options.cryptoProvider);
+    this.#store = new KeyPackageStore(options.database, options.cryptoProvider);
     this.#publisher = new KeyPackagePublisher({
       signer: options.signer,
       network: options.network,
@@ -326,9 +380,9 @@ export class KeyPackageManager extends EventEmitter<KeyPackageManagerEvents> {
   /**
    * Ensures the requested slot has at least one unused, current KeyPackage published,
    * so peers can always invite it. A no-op (returning the existing unused
-   * current KeyPackage) when one already exists; otherwise creates and
-   * publishes a fresh one to `options.relays` via {@link create}. Idempotent —
-   * safe to call on every startup.
+   * current KeyPackage) when a recorded publication covers the requested relay
+   * set. An unpublished bundle is retried with the same key material. Changed
+   * destinations receive the existing signed event, preserving its address and ID.
    *
    * Local selection requires the signed leaf lifetime to include the current
    * time (inclusive bounds, without inbound clock-skew grace) and fit the
@@ -347,9 +401,24 @@ export class KeyPackageManager extends EventEmitter<KeyPackageManagerEvents> {
   async ensurePublished(
     options: CreateKeyPackageOptions,
   ): Promise<ListedKeyPackage> {
+    // Concurrent callers for a slot must see the publication completed by their
+    // predecessor. A rejected attempt leaves its private bundle available for retry.
+    const work = this.#ensureWork.then(() => this.#ensurePublished(options));
+    this.#ensureWork = work.then(
+      () => {},
+      () => {},
+    );
+    return work;
+  }
+
+  async #ensurePublished(
+    options: CreateKeyPackageOptions,
+  ): Promise<ListedKeyPackage> {
     const identifier = options.identifier ?? this.clientId;
     if (identifier === undefined) throw new MissingSlotIdentifierError();
     validateKeyPackageSlot(identifier);
+    const relays = normalizeKeyPackageRelays(options.relays);
+    if (!relays.length) throw new MissingRelayError();
     const existing = await this.list();
     const unused = existing.find((pkg) => {
       if (pkg.identifier !== identifier || pkg.used || pkg.nonCurrent)
@@ -374,12 +443,82 @@ export class KeyPackageManager extends EventEmitter<KeyPackageManagerEvents> {
         return false;
       }
     });
-    if (unused) return unused;
-    // Replace the same addressable publication slot without deleting any old
-    // private bundle: a delayed Welcome may still reference it.
-    return this.create({
-      ...options,
-      identifier,
+    if (!unused) {
+      // A delayed Welcome may still reference an expired or previously used bundle.
+      return this.create({ ...options, identifier, relays });
+    }
+    const ref = bytesToHex(unused.keyPackageRef);
+    const previous = unused.published?.find(
+      (event) =>
+        getKeyPackageIdentifier(event) === identifier &&
+        getKeyPackageReference(event) === ref,
+    );
+    const known = unused.publicationRelays ?? [];
+    const added = relays.filter((relay) => !known.includes(relay));
+    if (
+      previous &&
+      !added.length &&
+      known.every((relay) => relays.includes(relay))
+    )
+      return unused;
+
+    // Prior routes include attempted and observed destinations. A narrower set
+    // might exclude the only relay that ACKed, so require an ACK there too.
+    // NIP-01 relays can safely receive the exact same signed event repeatedly.
+    const targets = previous && added.length ? added : relays;
+    let signed = previous;
+    if (signed) await this.#publisher.republish(signed, targets);
+    else
+      signed = await this.#publisher.publish({
+        keyPackage: unused.publicPackage,
+        identifier,
+        relays: targets,
+        client: options.client,
+        protected: options.protected,
+      });
+    await this.#store.addPublished(ref, signed, targets);
+    this.emit("published", ref, signed.id, targets);
+    const stored = await this.#store.get(ref);
+    if (!stored) throw new KeyPackageNotFoundError(ref);
+    return {
+      ...unused,
+      published: stored.published,
+      publicationRelays: stored.publicationRelays,
+    };
+  }
+
+  /**
+   * Publishes a fresh KeyPackage into the slot of a consumed one, on the
+   * relays the consumed one was published to (`foundation/key-packages.md`,
+   * "Refreshing a slot"). The new kind-30443 event replaces the consumed one
+   * on those relays, so inviters stop selecting it. The consumed package's
+   * private material is kept for Welcomes already in flight.
+   *
+   * Delegates to {@link ensurePublished}, so a slot that already holds an
+   * unused current KeyPackage gets no new one.
+   *
+   * Deviation from MDK: MDK marks the replacement due and retries it from its
+   * maintenance loop, deleting the consumed private material after a grace
+   * period. Here the caller publishes once; a failed publish is retried by the
+   * next {@link ensurePublished}, and the material stays until removed.
+   *
+   * @returns The slot's unused KeyPackage, or `undefined` when `ref` is not a
+   *   used KeyPackage this client published.
+   */
+  async replaceConsumed(
+    ref: Uint8Array | string,
+  ): Promise<ListedKeyPackage | undefined> {
+    const stored = await this.get(ref);
+    if (
+      !stored?.used ||
+      stored.identifier === undefined ||
+      !stored.published?.length ||
+      !stored.publicationRelays?.length
+    )
+      return undefined;
+    return this.ensurePublished({
+      identifier: stored.identifier,
+      relays: stored.publicationRelays,
     });
   }
 
@@ -587,25 +726,25 @@ export class KeyPackageManager extends EventEmitter<KeyPackageManagerEvents> {
    * (`0x8009`) carry `nonCurrent: true` (D-09) — see {@link ensurePublished}.
    */
   async list(): Promise<ListedKeyPackage[]> {
-    await this.#ready;
+    await this.#whenReady();
     return this.#store.snapshot();
   }
 
   /** Returns the number of locally stored key packages. */
   async count(): Promise<number> {
-    await this.#ready;
+    await this.#whenReady();
     return this.#store.count();
   }
 
   /** Checks whether a key package exists in local private key storage. */
   async has(ref: Uint8Array | string): Promise<boolean> {
-    await this.#ready;
+    await this.#whenReady();
     return this.#store.has(ref);
   }
 
   /** Retrieves the full key package from the store. */
   async get(ref: Uint8Array | string): Promise<StoredKeyPackage | null> {
-    await this.#ready;
+    await this.#whenReady();
     return this.#store.get(ref);
   }
 
@@ -619,7 +758,7 @@ export class KeyPackageManager extends EventEmitter<KeyPackageManagerEvents> {
   async getPrivateKey(
     ref: Uint8Array | string,
   ): Promise<PrivateKeyPackage | null> {
-    await this.#ready;
+    await this.#whenReady();
     return this.#store.getPrivateKey(ref);
   }
 
@@ -690,11 +829,28 @@ export class KeyPackageManager extends EventEmitter<KeyPackageManagerEvents> {
     return this.#store.markUsed(ref);
   }
 
+  /**
+   * Waits for consumption recovery. If the last attempt failed (for example a
+   * transient storage error), retries it, so one failure does not block every
+   * later read and join.
+   */
+  async #whenReady(): Promise<void> {
+    try {
+      await this.#ready;
+    } catch {
+      await this.finalizeConsumptions();
+    }
+  }
+
   /** Records an intent after all Welcome checks and before durable adoption. */
-  async recordConsumption(groupId: Uint8Array, ref: Uint8Array): Promise<void> {
-    await this.#ready;
+  async recordConsumption(
+    groupId: Uint8Array,
+    ref: Uint8Array,
+    adoptionTag?: string,
+  ): Promise<void> {
+    await this.#whenReady();
     const work = this.#consumptionWork.then(() =>
-      this.#store.recordConsumption(groupId, ref),
+      this.#store.recordConsumption(groupId, ref, adoptionTag),
     );
     this.#consumptionWork = work.catch(() => {});
     return work;

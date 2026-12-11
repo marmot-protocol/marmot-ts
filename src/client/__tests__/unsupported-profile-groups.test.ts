@@ -20,15 +20,13 @@ import { beforeEach, describe, expect, it } from "vitest";
 import { bytesToHex } from "@noble/hashes/utils.js";
 
 import { MarmotClient } from "../marmot-client.js";
-import { InMemoryKeyValueStore } from "../../extra/in-memory-key-value-store.js";
+import { memoryDatabase } from "../../__tests__/helpers/database.js";
+import type { MarmotDatabase } from "../storage/database/types.js";
 import { MockNetwork } from "../../__tests__/helpers/mock-network.js";
 import { testAccount } from "../../__tests__/helpers/test-accounts.js";
 import { dropAccountIdentityProofRequirement } from "../../__tests__/helpers/account-identity-proof-fixtures.js";
 import { marmotAuthService } from "../../core/auth-service.js";
-import {
-  serializeClientState,
-  type SerializedClientState,
-} from "../../core/client-state.js";
+import { serializeClientState } from "../../core/client-state.js";
 import { createCredential } from "../../core/credential.js";
 import {
   adminPolicyEntry,
@@ -36,11 +34,6 @@ import {
 } from "../../core/components/index.js";
 import { createGroup, createSimpleGroup } from "../../core/group.js";
 import { generateKeyPackage } from "../../core/key-package.js";
-import {
-  disbandRequestKey,
-  encodeDisbandRequest,
-} from "../../engine/disband-request.js";
-import type { StoredKeyPackage } from "../key-package-manager.js";
 
 const SUITE = "MLS_128_DHKEMX25519_AES128GCM_SHA256_Ed25519" as const;
 // Legacy `marmot.account-identity-proof.v2` custom LeafNode extension
@@ -139,7 +132,7 @@ function fakeGroupEvent(groupId: Uint8Array): NostrEvent {
 
 describe("stored groups outside the account identity proof profile (D-11, D-12)", () => {
   let mockNetwork: MockNetwork;
-  let groupStateStore: InMemoryKeyValueStore<SerializedClientState>;
+  let storage: MarmotDatabase;
   let client: MarmotClient;
   let currentId: string;
   let neitherId: string;
@@ -147,7 +140,7 @@ describe("stored groups outside the account identity proof profile (D-11, D-12)"
 
   beforeEach(async () => {
     mockNetwork = new MockNetwork();
-    groupStateStore = new InMemoryKeyValueStore<SerializedClientState>();
+    storage = memoryDatabase();
 
     const { adminAccount, state: currentState } = await currentProfileGroup();
     const { state: neitherState } = await neitherProfileGroup();
@@ -157,19 +150,22 @@ describe("stored groups outside the account identity proof profile (D-11, D-12)"
     neitherId = bytesToHex(neitherState.groupContext.groupId);
     mixedId = bytesToHex(mixedState.groupContext.groupId);
 
-    await groupStateStore.setItem(
-      currentId,
-      serializeClientState(currentState),
-    );
-    await groupStateStore.setItem(
-      neitherId,
-      serializeClientState(neitherState),
-    );
-    await groupStateStore.setItem(mixedId, serializeClientState(mixedState));
+    for (const [id, state] of [
+      [currentId, currentState],
+      [neitherId, neitherState],
+      [mixedId, mixedState],
+    ] as const) {
+      await storage.account.transaction((tx) =>
+        tx.groups.put({ id, status: "active" }),
+      );
+      const db = await storage.groups.open(id);
+      await db.transaction((tx) =>
+        tx.updateGroup({ state: serializeClientState(state) }),
+      );
+    }
 
     client = new MarmotClient({
-      groupStateStore,
-      keyPackageStore: new InMemoryKeyValueStore<StoredKeyPackage>(),
+      database: storage,
       signer: adminAccount.signer,
       network: mockNetwork,
     });
@@ -251,23 +247,30 @@ describe("stored groups outside the account identity proof profile (D-11, D-12)"
 
   it("destroy() removes an unsupported group's stored state, publishing/removing nothing beforehand", async () => {
     await client.groups.loadAll();
-    expect(await groupStateStore.getItem(neitherId)).not.toBeNull();
+    expect(
+      (await (await storage.groups.open(neitherId)).group()).state,
+    ).toBeDefined();
 
     await client.groups.destroy(neitherId);
 
-    expect(await groupStateStore.getItem(neitherId)).toBeNull();
+    expect(await storage.account.groups.get(neitherId)).toBeUndefined();
+    expect(
+      (await (await storage.groups.open(neitherId)).group()).state,
+    ).toBeUndefined();
     expect(
       client.groups.loaded.some((g) => bytesToHex(g.id) === neitherId),
     ).toBe(false);
   });
 
   it("does not disband an unsupported group with a persisted pending disband request during load", async () => {
-    await groupStateStore.setItem(
-      disbandRequestKey(neitherId),
-      encodeDisbandRequest({
-        status: "pending",
-        requestedAtMs: Date.now(),
-        lastPreparedEpoch: null,
+    const neitherDb = await storage.groups.open(neitherId);
+    await neitherDb.transaction(async (tx) =>
+      tx.updateGroup({
+        disbandRequest: {
+          status: "pending",
+          requestedAtMs: Date.now(),
+          lastPreparedEpoch: null,
+        },
       }),
     );
 

@@ -16,13 +16,12 @@ import { describe, expect, it } from "vitest";
 import { MarmotGroup } from "../../client/group/marmot-group.js";
 import type { IngestResult } from "../../client/session/group-session.js";
 import type { NostrNetworkInterface } from "../../client/nostr-interface.js";
-import { SerializedClientState } from "../../core/client-state.js";
 import { createCredential } from "../../core/credential.js";
 import { createGroupEvent } from "../../core/group-message.js";
-import { getGroupMembers } from "../../core/group-members.js";
+import { getGroupMemberPubkeys } from "../../core/group-members.js";
 import { createSimpleGroup } from "../../core/group.js";
 import { generateKeyPackage } from "../../core/key-package.js";
-import { InMemoryKeyValueStore } from "../../extra/in-memory-key-value-store.js";
+import { memoryGroupDatabase } from "../helpers/database.js";
 import { testAccount } from "../helpers/test-accounts.js";
 
 const RELAY = "wss://relay.test";
@@ -54,7 +53,7 @@ function marmotGroup(
   network: NostrNetworkInterface = recordingNetwork(published),
 ) {
   return new MarmotGroup(state, {
-    store: new InMemoryKeyValueStore<SerializedClientState>(),
+    database: memoryGroupDatabase(),
     signer: {
       getPublicKey: async () => pubkey,
       signEvent: async () => {
@@ -317,7 +316,7 @@ describe("SelfRemove member departure (B6)", () => {
     );
     expect(adminGroup.lifecycle).toBe("Stable");
     // "e" is gone from the admin's view; "a" and "d" remain.
-    const adminMembers = getGroupMembers(adminGroup.state);
+    const adminMembers = getGroupMemberPubkeys(adminGroup.state);
     expect(adminMembers).toContain(adminPubkey);
     expect(adminMembers).toContain(dPubkey);
     expect(adminMembers).not.toContain(ePubkey);
@@ -331,7 +330,7 @@ describe("SelfRemove member departure (B6)", () => {
     expect(dGroup.state.confirmationTag).toEqual(
       adminGroup.state.confirmationTag,
     );
-    expect(getGroupMembers(dGroup.state)).not.toContain(ePubkey);
+    expect(getGroupMemberPubkeys(dGroup.state)).not.toContain(ePubkey);
 
     // "e" applies the commit removing it and detects it is no longer a member.
     // Build from the post-proposal state so e holds its own self_remove in

@@ -104,19 +104,33 @@ export async function deriveMediaEncryptionKey(
   ciphersuite: CiphersuiteImpl,
   attachment: MediaCryptoFields,
 ): Promise<Uint8Array> {
-  const mediaSecret = await mlsExporter(
-    clientState.keySchedule.exporterSecret,
-    MLS_EXPORTER_LABEL,
-    MLS_EXPORTER_CONTEXT,
-    32,
-    ciphersuite,
-  );
+  const mediaSecret = await exportMediaSecret(clientState, ciphersuite);
 
   try {
     return deriveMediaFileKey(mediaSecret, attachment);
   } finally {
     mediaSecret.fill(0);
   }
+}
+
+/**
+ * Exports the 32-byte source-epoch media secret
+ * `MLS-Exporter("marmot", "encrypted-media", 32)` of a state. Every
+ * attachment sent in that state derives its file key from it with
+ * {@link deriveMediaFileKey}. Secret: never log or transmit it, and zero it
+ * when done.
+ */
+export function exportMediaSecret(
+  clientState: ClientState,
+  ciphersuite: CiphersuiteImpl,
+): Promise<Uint8Array> {
+  return mlsExporter(
+    clientState.keySchedule.exporterSecret,
+    MLS_EXPORTER_LABEL,
+    MLS_EXPORTER_CONTEXT,
+    32,
+    ciphersuite,
+  );
 }
 
 /** Derive from a retained 32-byte source-epoch media exporter, never a file key. */

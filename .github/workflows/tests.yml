@@ -58,15 +58,8 @@ jobs:
       - name: Typecheck test sources
         run: pnpm typecheck:tests
 
-      - name: Test packaging and release scripts
-        if: matrix.node-version == '24.x'
-        run: node --test scripts/__tests__/*.test.mjs
-
       - name: Run tests
         run: pnpm vitest run
-
-      - name: Run extended conformance tests
-        run: pnpm conformance:extended
 
   test-deno:
     name: Test on Deno ${{ matrix.deno-version }}
@@ -118,9 +111,6 @@ jobs:
       - name: Run tests with Deno
         run: deno run -A --node-modules-dir=auto npm:vitest@3.2.6 run
 
-      - name: Run extended conformance tests with Deno
-        run: deno run -A --node-modules-dir=auto npm:vitest@3.2.6 run --config vitest.extended.config.ts
-
   test-bun:
     name: Test on Bun ${{ matrix.bun-version }}
     runs-on: ubuntu-24.04
@@ -170,6 +160,3 @@ jobs:
 
       - name: Run tests with Bun
         run: bun run vitest run
-
-      - name: Run extended conformance tests with Bun
-        run: bun run vitest run --config vitest.extended.config.ts

@@ -41,6 +41,7 @@ export function ingestResultDisposition<TEnvelope>(
       const reason = result.reason;
       switch (reason) {
         case "past-epoch":
+        case "expired-message":
           return disposition.stale(inputCategories.alreadyApplied);
         case "self-echo":
           return disposition.stale(inputCategories.ownEcho);

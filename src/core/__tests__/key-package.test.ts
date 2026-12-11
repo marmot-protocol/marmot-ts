@@ -188,7 +188,6 @@ describe("canonical KeyPackage publication", () => {
     const event = await createKeyPackageEvent({
       keyPackage: kp,
       identifier: "ab".repeat(32),
-      relays: ["wss://relay.test"],
     });
     expect(event.tags.some((t) => t[0] === "relays" || t[0] === "relay")).toBe(
       false,

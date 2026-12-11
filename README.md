@@ -10,7 +10,7 @@ TypeScript implementation of the [Marmot protocol](https://github.com/marmot-pro
 - 🔐 **End-to-end encrypted** group messaging using MLS (RFC 9420)
 - 🌐 **Decentralized** — groups operate across Nostr relays
 - 🔑 **Key package lifecycle** — publishing, rotation, deletion
-- 📦 **Storage-agnostic** — bring any `GenericKeyValueStore` backend (LocalForage, IndexedDB, in-memory, …)
+- 📦 **Storage-agnostic** — one typed database per group plus an account database, with built-in IndexedDB, SQLite and in-memory adapters; message history is queryable through real indexes
 - 🔌 **Network-agnostic** — works with any Nostr client library
 - 📱 **Cross-platform** — browsers, Node.js (v20+), Bun (v1.1+), and Deno (v2+)
 
@@ -36,21 +36,18 @@ npm install @internet-privacy/marmot-ts
 pnpm add @internet-privacy/marmot-ts
 ```
 
+The separate `@internet-privacy/marmots-cli` package provides the `marmots` CLI for creating groups, exchanging invites, and watching incoming messages from a development agent. See the [CLI walkthrough](docs/guide/cli.md).
+
 ## Concepts
 
 A `MarmotClient` needs four things to operate:
 
 1. **A signer** (`EventSigner`, from `applesauce-core`) — signs Nostr events on behalf of the user, including the `0x8009` account identity proof carried on every key package's LeafNode.
 2. **A network interface** (`NostrNetworkInterface`) — publishes, requests, and subscribes to events on relays.
-3. **A group state store** — persists serialized MLS group state (`GenericKeyValueStore<SerializedClientState>`).
-4. **A key package store** — persists local key package material (`GenericKeyValueStore<StoredKeyPackage>`).
-
-The stores share a single interface: `GenericKeyValueStore<T>`.
+3. **A database** (`MarmotDatabase`) — persists each group's state, fork history and message history, plus key packages (with private keys) and invites.
 
 You can optionally supply:
 
-- **`inviteStore`** — persists received invites; defaults to an in-memory store.
-- **`historyFactory`** — wires a per-group message history backend (see [`GroupRumorHistory`](docs/client/history.md)).
 - **`clientId`** — a stable `d`-tag slot: 32 random bytes encoded as 64 lowercase hex characters, persisted and reused for your kind 30443 key packages.
 
 The client exposes three managers — `client.groups`, `client.keyPackages`, and `client.invites` — plus `client.network` and the `joinGroupFromWelcome` entry point.
@@ -58,32 +55,16 @@ The client exposes three managers — `client.groups`, `client.keyPackages`, and
 ## Storage
 
 ```ts
-interface GenericKeyValueStore<T> {
-  getItem(key: string): Promise<T | null>;
-  setItem(key: string, value: T): Promise<T>;
-  removeItem(key: string): Promise<void>;
-  clear(): Promise<void>;
-  keys(): Promise<string[]>;
-}
+import { memoryDatabase } from "@internet-privacy/marmot-ts";
+import { indexedDBDatabase } from "@internet-privacy/marmot-ts/databases/indexeddb";
+import { sqliteDatabase } from "@internet-privacy/marmot-ts/databases/sqlite";
+
+const database = memoryDatabase(); // tests and short-lived processes
+// const database = indexedDBDatabase({ prefix: `marmot:${pubkey}` });
+// const database = sqliteDatabase({ execute: (sql, params) => ... });
 ```
 
-Any backend that matches this shape works. [LocalForage](https://github.com/localForage/localForage) instances satisfy it directly:
-
-```ts
-import localforage from "localforage";
-
-const groupStateStore = localforage.createInstance({ name: "marmot-groups" });
-const keyPackageStore = localforage.createInstance({ name: "marmot-keys" });
-```
-
-For tests or short-lived processes, the library ships an in-memory implementation under the `./extra` subpath:
-
-```ts
-import { InMemoryKeyValueStore } from "@internet-privacy/marmot-ts/extra";
-
-const groupStateStore = new InMemoryKeyValueStore();
-const keyPackageStore = new InMemoryKeyValueStore();
-```
+Each group gets its own database of typed tables (state, fork history, processed events, messages and their deliveries), and the account database holds key packages, invites and the group list. See [Storage](docs/client/storage.md) for the contract and for writing your own adapter.
 
 ## Quick Start
 
@@ -99,8 +80,7 @@ const clientId = bytesToHex(randomBytes(32));
 const client = new MarmotClient({
   signer, // your EventSigner (e.g. from applesauce-core)
   network, // your NostrNetworkInterface implementation
-  groupStateStore, // GenericKeyValueStore<SerializedClientState>
-  keyPackageStore, // GenericKeyValueStore<StoredKeyPackage>
+  database, // MarmotDatabase
   clientId, // persisted random slot; arbitrary device labels are rejected
 });
 ```
@@ -229,15 +209,20 @@ subscription.subscribe({
 
 The `exports` map exposes the library as focused subpaths:
 
-| Import path                          | Contents                                                                                        |
-| ------------------------------------ | ----------------------------------------------------------------------------------------------- |
-| `@internet-privacy/marmot-ts`        | The common surface — re-exports `./client`, `./core`, and `./utils`                             |
-| `@internet-privacy/marmot-ts/client` | `MarmotClient`, `MarmotGroup`, managers, intents, history, network                              |
-| `@internet-privacy/marmot-ts/core`   | Protocol/crypto/state primitives with no app I/O                                                |
-| `@internet-privacy/marmot-ts/engine` | `MarmotGroupEngine` and the convergence/ingest state machine                                    |
-| `@internet-privacy/marmot-ts/extra`  | Optional stores — `InMemoryKeyValueStore`, encrypted store, history backend                     |
-| `@internet-privacy/marmot-ts/utils`  | Encoding, key-value, Nostr, relay-url, and timestamp helpers                                    |
-| `@internet-privacy/marmot-ts/mls`    | The forked [`ts-mls`](https://github.com/hzrd149/ts-mls) MLS engine, bundled inside the package |
+| Import path                                                            | Contents                                                                                        |
+| ---------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------- |
+| `@internet-privacy/marmot-ts`                                          | The common surface — re-exports `./client`, `./core`, and `./utils`                             |
+| `@internet-privacy/marmot-ts/client`                                   | `MarmotClient`, `MarmotGroup`, managers, intents, history, network                              |
+| `@internet-privacy/marmot-ts/core`                                     | Protocol/crypto/state primitives with no app I/O                                                |
+| `@internet-privacy/marmot-ts/engine`                                   | `MarmotGroupEngine` and the convergence/ingest state machine                                    |
+| `@internet-privacy/marmot-ts/databases/indexeddb`                      | `indexedDBDatabase` storage adapter for browsers and workers                                    |
+| `@internet-privacy/marmot-ts/databases/sqlite`                         | `sqliteDatabase` storage adapter for any SQLite driver                                          |
+| `@internet-privacy/marmot-ts/databases/filesystem`                     | `fileSystemMediaCache` for caching media on disk                                                |
+| `@internet-privacy/marmot-ts/databases/migrate-v0.9`                   | `migrateV09Database` for copying v0.9 data into a v0.10 database                                |
+| `@internet-privacy/marmot-ts/audit`                                    | Audit event types, sinks and recorders                                                          |
+| `@internet-privacy/marmot-ts/extra/audit/node`, `/extra/audit/browser` | Audit log writers for Node.js and browsers                                                      |
+| `@internet-privacy/marmot-ts/utils`                                    | Encoding, Nostr, relay-url, and timestamp helpers                                               |
+| `@internet-privacy/marmot-ts/mls`                                      | The forked [`ts-mls`](https://github.com/hzrd149/ts-mls) MLS engine, bundled inside the package |
 
 Import MLS primitives (ciphersuites, `ClientState`, `processMessage`, and so on) from
 `@internet-privacy/marmot-ts/mls`, not from a separately installed `ts-mls`. npm `ts-mls`

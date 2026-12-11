@@ -2,7 +2,6 @@ import { describe, expect, it } from "vitest";
 
 import {
   createDefaultKeyPackageLifetime,
-  createThreeMonthLifetime,
   isLifetimeCurrentWithGrace,
   isLifetimeWithinCap,
 } from "../timestamp.js";
@@ -17,13 +16,6 @@ describe("createDefaultKeyPackageLifetime", () => {
     // notBefore === now - 3600, within a ±2s tolerance on the now-read.
     expect(lifetime.notBefore).toBeGreaterThanOrEqual(before - 3600n - 2n);
     expect(lifetime.notBefore).toBeLessThanOrEqual(after - 3600n + 2n);
-  });
-});
-
-describe("createThreeMonthLifetime (deprecated alias)", () => {
-  it("still resolves and produces the identical capped lifetime (D-07/D-09)", () => {
-    const lifetime = createThreeMonthLifetime();
-    expect(lifetime.notAfter - lifetime.notBefore).toBe(7257600n);
   });
 });
 

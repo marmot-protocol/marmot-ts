@@ -116,11 +116,11 @@ function verifyManifest(tarballPath) {
   }
 
   const expectedOptionalPeers = {
-    "@hpke/chacha20poly1305": "1.8.0",
-    "@hpke/dhkem-x448": "1.8.0",
-    "@hpke/hybridkem-x-wing": "0.7.0",
-    "@hpke/ml-kem": "0.3.0",
-    "@noble/post-quantum": "0.6.1",
+    "@hpke/chacha20poly1305": "1.8.1",
+    "@hpke/dhkem-x448": "1.8.1",
+    "@hpke/hybridkem-x-wing": "0.7.1",
+    "@hpke/ml-kem": "0.3.1",
+    "@noble/post-quantum": "0.7.1",
   };
   const peerDeps = pkg.peerDependencies || {};
   const peerMeta = pkg.peerDependenciesMeta || {};
@@ -136,9 +136,9 @@ function verifyManifest(tarballPath) {
   }
 
   const hpkeCore = (pkg.dependencies || {})["@hpke/core"];
-  if (hpkeCore !== "1.9.0") {
+  if (hpkeCore !== "1.10.1") {
     fail(
-      `expected dependencies["@hpke/core"] === "1.9.0", found ${JSON.stringify(hpkeCore)}`,
+      `expected dependencies["@hpke/core"] === "1.10.1", found ${JSON.stringify(hpkeCore)}`,
     );
   }
 

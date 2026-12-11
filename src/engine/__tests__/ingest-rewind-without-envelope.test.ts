@@ -161,6 +161,7 @@ async function runRefusedPoolRewind(options?: {
           actionTaken: "accept",
           consumed: [],
           aad: new Uint8Array(),
+          senderLeafIndex: undefined,
         },
         tipCommitMessage: undefined,
         notifications: APPLIED,
@@ -176,6 +177,7 @@ async function runRefusedPoolRewind(options?: {
             actionTaken: "reject",
             consumed: [],
             aad: new Uint8Array(),
+            senderLeafIndex: undefined,
           },
         })),
       };

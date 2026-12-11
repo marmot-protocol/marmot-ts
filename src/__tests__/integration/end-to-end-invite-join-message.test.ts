@@ -4,20 +4,16 @@ import { getEventHash } from "applesauce-core/helpers/event";
 import { beforeEach, describe, expect, it } from "vitest";
 import { createApplicationMessageIntent } from "../../client/group/application-message.js";
 import { MarmotClient } from "../../client/marmot-client.js";
-import {
-  getNostrGroupIdHex,
-  SerializedClientState,
-} from "../../core/client-state.js";
+import { getNostrGroupIdHex } from "../../core/client-state.js";
 import { deserializeApplicationData } from "../../core/group-message.js";
 import {
   ADDRESSABLE_KEY_PACKAGE_KIND,
   GROUP_EVENT_KIND,
   WELCOME_EVENT_KIND,
 } from "../../core/protocol.js";
-import type { StoredKeyPackage } from "../../client/key-package-manager.js";
 import { unixNow } from "../../utils/nostr.js";
 import { MockNetwork } from "../helpers/mock-network.js";
-import { InMemoryKeyValueStore } from "../../extra/in-memory-key-value-store.js";
+import { memoryDatabase } from "../helpers/database.js";
 
 // NOTE: we use the shared test helper MockNetwork, not an inline version.
 
@@ -41,15 +37,13 @@ describe("End-to-end: invite, join, first message", () => {
     mockNetwork = new MockNetwork();
 
     adminClient = new MarmotClient({
-      groupStateStore: new InMemoryKeyValueStore<SerializedClientState>(),
-      keyPackageStore: new InMemoryKeyValueStore<StoredKeyPackage>(),
+      database: memoryDatabase(),
       signer: adminAccount.signer,
       network: mockNetwork,
     });
 
     inviteeClient = new MarmotClient({
-      groupStateStore: new InMemoryKeyValueStore<SerializedClientState>(),
-      keyPackageStore: new InMemoryKeyValueStore<StoredKeyPackage>(),
+      database: memoryDatabase(),
       signer: inviteeAccount.signer,
       network: mockNetwork,
       clientId: "cd".repeat(32),
@@ -124,10 +118,12 @@ describe("End-to-end: invite, join, first message", () => {
     const keyPackageEventId = welcomeRumor.tags.find((t) => t[0] === "e")?.[1];
     expect(keyPackageEventId).toBe(signedKeyPackageEvent.id);
 
-    // Join the group — returns { group }
-    const { group: inviteeGroup } = await inviteeClient.joinGroupFromWelcome({
-      welcomeRumor,
-    });
+    // Join the group
+    const {
+      group: inviteeGroup,
+      consumedKeyPackageRef,
+      replacementKeyPackage,
+    } = await inviteeClient.joinGroupFromWelcome({ welcomeRumor });
 
     // Invitee joins at the same epoch as admin (no automatic self-update).
     // The post-join self-update (`protocol-core/joining.md`) is the caller's responsibility.
@@ -136,13 +132,26 @@ describe("End-to-end: invite, join, first message", () => {
     );
 
     // The consumed key package is marked as used; private material is retained.
-    // The caller can rotate it via client.keyPackages.rotate(ref) when ready.
-    expect(await inviteeClient.keyPackages.count()).toBe(1);
-    const listedPkgs = await inviteeClient.keyPackages.list();
-    expect(listedPkgs.some((p) => p.used)).toBe(true);
+    expect(consumedKeyPackageRef).toEqual(inviteePkg.keyPackageRef);
+    expect(
+      (await inviteeClient.keyPackages.get(inviteePkg.keyPackageRef))?.used,
+    ).toBe(true);
 
-    // The caller can now rotate the consumed key package to clean up relays
-    expect(inviteePkg.keyPackageRef).toBeDefined();
+    // Joining published a fresh package into the same slot, replacing the
+    // consumed kind-30443 event on its relays.
+    expect(replacementKeyPackage).toBeDefined();
+    expect(replacementKeyPackage!.used).toBeUndefined();
+    expect(replacementKeyPackage!.identifier).toBe(inviteePkg.identifier);
+    expect(replacementKeyPackage!.keyPackageRef).not.toEqual(
+      inviteePkg.keyPackageRef,
+    );
+    const slotEvents = mockNetwork.events.filter(
+      (e) =>
+        e.kind === ADDRESSABLE_KEY_PACKAGE_KIND && e.pubkey === inviteePubkey,
+    );
+    expect(slotEvents).toHaveLength(2);
+    expect(slotEvents[1]!.tags).toContainEqual(["d", inviteePkg.identifier]);
+    expect(await inviteeClient.keyPackages.count()).toBe(2);
 
     // Step 5: Invitee ingests group events to catch up
     // Extract nostr group ID from extensions

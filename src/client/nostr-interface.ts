@@ -14,15 +14,6 @@ export interface PublishResponse {
   uncertain?: boolean;
 }
 
-/** Generic interface for a writable nostr relay pool */
-export interface NostrPoolWrite {
-  /** Publish an event to the given relays */
-  publish(
-    relays: string[],
-    event: NostrEvent,
-  ): Promise<Record<string, PublishResponse>>;
-}
-
 /** Interop Observable interfaces */
 export interface Observer<T> {
   next: (value: T) => void;
@@ -36,24 +27,45 @@ export interface Subscribable<T> {
   subscribe(observer: Partial<Observer<T>>): Unsubscribable;
 }
 
-/** Generic interface for a readable nostr pool */
-export interface NostrPoolRead {
-  /** Make a single request to the given relays with filters */
-  request(relays: string[], filters: Filter | Filter[]): Promise<NostrEvent[]>;
-  /** Open a subscription to the given relays and filters */
-  subscription(
-    relays: string[],
-    filters: Filter | Filter[],
-  ): Subscribable<NostrEvent[]>;
+/** Options for a historical backfill. Retrieval policy belongs to the adapter. */
+export type SyncPair = Pick<NostrEvent, "id" | "created_at">;
+
+export interface BackfillOptions {
+  /** Durable wrapper inventory for the exact requested range. */
+  getSyncPairs?: () => Promise<SyncPair[]>;
+  /** Abort must stop underlying requests and reject the operation. */
+  signal?: AbortSignal;
 }
 
-/** Merged interface for a nostr relay pool */
-export interface NostrPool extends NostrPoolWrite, NostrPoolRead {}
+/** Outcome for one requested relay, keyed by the exact requested URL. */
+export type RelayBackfillResult = {
+  relay: string;
+  /** IDs in `events` retrieved from, or confirmed present on, this relay. */
+  eventIds: string[];
+  /** Newest durable inventory pair confirmed present by this relay. */
+  confirmedPair?: SyncPair;
+} & (
+  | { status: "complete" }
+  | { status: "incomplete"; reason?: string }
+  | { status: "failed"; error?: unknown }
+  | { status: "skipped"; reason?: string }
+);
+
+/** History available for ingestion, with explicit per-relay completeness. */
+export interface BackfillResult {
+  /**
+   * All matching events available for ingestion, including cached events used
+   * in reconciliation. Cached does not mean durably ingested by Marmot.
+   * Deduplicate only verified copies: an invalid copy must not hide a valid one.
+   */
+  events: NostrEvent[];
+  /** One outcome for every requested relay; partial failures preserve events. */
+  relays: RelayBackfillResult[];
+}
 
 /**
  * Interface for group-specific nostr operations.
  * This is the only network interface used by MarmotGroup.
- * It includes all NostrPool methods plus group-specific operations.
  */
 export interface NostrNetworkInterface {
   /** Publish an event to the given relays */
@@ -65,7 +77,25 @@ export interface NostrNetworkInterface {
   /** Make a single request to the given relays with filters */
   request(relays: string[], filters: Filter | Filter[]): Promise<NostrEvent[]>;
 
-  /** Open a subscription to the given relays and filters */
+  /**
+   * Exhaust a historical filter using pagination, reconciliation, or another
+   * retrieval strategy. `complete` means the range was exhausted, not merely
+   * that a stream ended. `filter.limit` must not truncate the history.
+   * When absent, Marmot uses its paginated request fallback.
+   */
+  backfill?(
+    relays: string[],
+    filter: Filter,
+    options?: BackfillOptions,
+  ): Promise<BackfillResult>;
+
+  /**
+   * Open a live subscription to the given relays and filters. It should stay
+   * open until unsubscribed: reconnect and resubscribe after relay
+   * disconnects or `CLOSED` messages where the transport can. If the
+   * observable errors or completes anyway, Marmot backfills from its stored
+   * cursors and opens a new subscription after a short delay.
+   */
   subscription(
     relays: string[],
     filters: Filter | Filter[],

@@ -289,6 +289,3 @@ export function verifyApplicationRumorAuthorship(
   }
   return rumor;
 }
-
-/** @deprecated Kept for internal compatibility. Prefer `deserializeApplicationData`. */
-export const deserializeApplicationRumor = deserializeApplicationData;

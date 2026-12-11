@@ -1,6 +1,6 @@
 /** @module @category Client - Marmot Client */
-import { watchCurrent } from "../utils/watch-current.js";
 import { bytesToHex } from "@noble/hashes/utils.js";
+import { watchCurrent } from "../utils/watch-current.js";
 import { isRumor, Rumor } from "applesauce-common/helpers/gift-wrap";
 import { EventSigner } from "applesauce-core";
 import {
@@ -10,10 +10,7 @@ import {
   GroupInfo,
   Welcome,
 } from "ts-mls";
-import {
-  getMarmotGroupView,
-  SerializedClientState,
-} from "../core/client-state.js";
+import { getMarmotGroupView } from "../core/client-state.js";
 import type { ConvergencePolicy } from "../core/convergence.js";
 import type { IngestionPoolOptions } from "../engine/ingestion-pool.js";
 import type { AuditContextOptions, AuditSink } from "../audit/index.js";
@@ -26,27 +23,20 @@ import {
   readWelcomeGroupInfo,
 } from "../core/welcome.js";
 import { logger } from "../utils/debug.js";
-import type { GenericKeyValueStore } from "../utils/key-value.js";
-import {
-  BaseGroupHistory,
-  BaseGroupMedia,
-  GroupHistoryFactory,
-  GroupMediaFactory,
-  MarmotGroup,
-} from "./group/marmot-group.js";
+import type { MarmotDatabase } from "./storage/database/types.js";
+import { MarmotGroup } from "./group/marmot-group.js";
 import { GroupsManager } from "./groups-manager.js";
-import {
-  InviteManager,
-  StoredInviteEntry,
-  type UnreadInvite,
-} from "./invite-manager.js";
-import type { StoredKeyPackage } from "./key-package-manager.js";
+import { MediaManager } from "./media-manager.js";
+import { createBlossomMediaTransport } from "./group/media-blob-transport.js";
+import type { MediaBlobTransport } from "./group/media-transfer.js";
+import type { MediaCacheBackend } from "./media/media-cache.js";
+import { InviteManager, type UnreadInvite } from "./invite-manager.js";
 import {
   KeyPackageManager,
   type KeyPackageManagerOptions,
+  type ListedKeyPackage,
 } from "./key-package-manager.js";
 import type { NostrNetworkInterface } from "./nostr-interface.js";
-import { InMemoryKeyValueStore } from "../extra/in-memory-key-value-store.js";
 import { defaultVerifyEvent, type VerifyEventMethod } from "./verify.js";
 
 const log = logger.extend("client");
@@ -74,7 +64,9 @@ export interface WelcomePreview {
   cipherSuite?: number;
   /** Number of recipients the Welcome targets. */
   recipientCount?: number;
-  /** Group epoch from the previewed GroupInfo. */
+  /** Hex MLS group ID from the decrypted GroupInfo. */
+  groupId?: string;
+  /** Epoch of the Welcome's GroupInfo; the group may have advanced since. */
   epoch?: bigint;
   /** Decrypted group metadata, or null when unavailable. */
   group: WelcomePreviewGroup | null;
@@ -87,14 +79,7 @@ export interface AnnotatedInvite {
   joinable: boolean;
 }
 
-export type IngestPersistenceCapability =
-  | { kind: "durable" }
-  | { kind: "ephemeral"; reason: "ingest_state_store_omitted" };
-
-export type MarmotClientOptions<
-  THistory extends BaseGroupHistory | undefined = undefined,
-  TMedia extends BaseGroupMedia | undefined = undefined,
-> = {
+export type MarmotClientOptions = {
   /**
    * The signer used for the client's Nostr identity. Also signs the kind-450
    * account identity proof carried by every KeyPackage and leaf this client
@@ -103,37 +88,14 @@ export type MarmotClientOptions<
   signer: EventSigner;
   /** The capabilities to use for the client */
   capabilities?: Capabilities;
-  /** The backend to store and load the groups from */
-  groupStateStore: GenericKeyValueStore<SerializedClientState>;
   /**
-   * Durable backend for group lifecycle intent and terminal records. When
-   * omitted, lifecycle records share the `groupStateStore` from
-   * {@link MarmotClientOptions} through a
-   * disband-key-scoped adapter.
+   * Where the client persists everything: one database per group (protocol
+   * state, fork history, ingest ledgers, lifecycle records and decrypted
+   * messages) plus an account database (key packages including private keys,
+   * invites and the group list). See {@link MarmotDatabase} for the adapter
+   * contract. Use {@link memoryDatabase} only for tests and demos.
    */
-  lifecycleStore?: GenericKeyValueStore<Uint8Array>;
-  /** Durable terminal-wrapper and convergence-effect evidence. */
-  ingestStateStore?: GenericKeyValueStore<Uint8Array>;
-  /**
-   * Dedicated backend for the per-group full-fork history tree (the single
-   * persisted source for fork recovery and the {@link MarmotGroup.forkTree}
-   * API) and exact pending commit publication records. When provided, the tree
-   * and pending private MLS states are persisted so recovery survives a
-   * restart; back it with the same durable (ideally encrypted) backend as
-   * `groupStateStore`. Optional — when omitted, history is in-memory only and is
-   * rebuilt from the current tip after each restart.
-   */
-  rewindStore?: GenericKeyValueStore<Uint8Array>;
-  /**
-   * Dedicated backend for the persisted removed-inactive marker (D-12), keyed
-   * by group-id hex like `groupStateStore`. When provided, the fact that an
-   * involuntary removal was already realized survives a restart, so the
-   * `removed` event fires exactly once across process boundaries and a
-   * re-convergence that supersedes the removing commit can clear it durably.
-   * Back it with the same durable backend as `groupStateStore`. Optional —
-   * when omitted, realization is in-memory-only and does not survive a restart.
-   */
-  removedMarkerStore?: GenericKeyValueStore<boolean>;
+  database: MarmotDatabase;
   /**
    * Convergence policy applied to every group: branch selection and the
    * `maxRewindCommits` rollback horizon. Keep the finite profile-1 default
@@ -150,10 +112,6 @@ export type MarmotClientOptions<
    * (e.g. a large `maxSize` and a very large `maxRewindCommits`).
    */
   ingestionPool?: IngestionPoolOptions;
-  /** The backend for key package private material and publish tracking */
-  keyPackageStore: GenericKeyValueStore<StoredKeyPackage>;
-  /** Key value store for the {@link InviteManager} class, if non is provided an {@link InMemoryKeyValueStore} is used */
-  inviteStore?: GenericKeyValueStore<StoredInviteEntry>;
   /** The crypto provider to use for cryptographic operations */
   cryptoProvider?: CryptoProvider;
   /** Load a persisted installation signing identity for KeyPackages. */
@@ -182,56 +140,56 @@ export type MarmotClientOptions<
    * encoding so key packages share a stable addressable slot on relays.
    */
   clientId?: string;
-} & (THistory extends undefined
-  ? {}
-  : {
-      /** The group history interface to be passed to group instance */
-      historyFactory: GroupHistoryFactory<THistory>;
-    }) &
-  (TMedia extends undefined
-    ? {}
-    : {
-        /** The group media interface to be passed to group instance */
-        mediaFactory: GroupMediaFactory<TMedia>;
-      });
+  /**
+   * Blob transport for {@link MarmotClient.media}. Defaults to
+   * `createBlossomMediaTransport({ signer })`, which only contacts HTTPS
+   * servers on public hosts.
+   */
+  mediaTransport?: MediaBlobTransport;
+  /**
+   * Where `client.media` keeps decrypted media and group images, for as long
+   * as their messages are stored. Defaults to {@link memoryMediaCache}
+   * (64 MiB, evicted least-recently-used). A persistent backend holds
+   * plaintext of private messages: protect it like the database.
+   */
+  mediaCache?: MediaCacheBackend;
+};
 
-export class MarmotClient<
-  THistory extends BaseGroupHistory | undefined = any,
-  TMedia extends BaseGroupMedia | undefined = any,
-> {
+export class MarmotClient {
   /** The signer used for the clients identity */
   readonly signer: EventSigner;
-  /** The capabilities to use for the client */
+  /**
+   * The capabilities passed in the options, or else {@link defaultCapabilities},
+   * which lists the ciphersuites of the default crypto provider. Without
+   * explicit capabilities, generated KeyPackages advertise exactly the
+   * ciphersuites the configured `cryptoProvider` supports.
+   */
   readonly capabilities: Capabilities;
   /** The nostr relay pool to use for the client */
   readonly network: NostrNetworkInterface;
   /** Manages key package lifecycle: local storage, publishing, and rotation */
   readonly keyPackages: KeyPackageManager;
   /** Manages group lifecycle: persistence, caching, creation, loading, leaving */
-  readonly groups: GroupsManager<THistory, TMedia>;
+  readonly groups: GroupsManager;
   /** Manages invite lifecycle: ingestion, decryption, and storage */
   readonly invites: InviteManager;
-  readonly ingestPersistence: IngestPersistenceCapability;
+  /** Sends, lists and downloads encrypted media attachments in groups. */
+  readonly media: MediaManager;
+  /** The client's account and per-group databases. */
+  readonly database: MarmotDatabase;
 
   /** Crypto provider for cryptographic operations */
   public cryptoProvider: CryptoProvider;
 
-  constructor(options: MarmotClientOptions<THistory, TMedia>) {
+  constructor(options: MarmotClientOptions) {
     this.signer = options.signer;
     this.capabilities = options.capabilities ?? defaultCapabilities();
     this.network = options.network;
     this.cryptoProvider = options.cryptoProvider ?? defaultCryptoProvider;
     const verifyEvent = options.verifyEvent ?? defaultVerifyEvent;
-    const ingestStateStore =
-      options.ingestStateStore ?? new InMemoryKeyValueStore<Uint8Array>();
-    const lifecycleStore =
-      options.lifecycleStore ??
-      lifecycleStoreFromGroupState(options.groupStateStore);
-    this.ingestPersistence = options.ingestStateStore
-      ? { kind: "durable" }
-      : { kind: "ephemeral", reason: "ingest_state_store_omitted" };
+    this.database = options.database;
     this.keyPackages = new KeyPackageManager({
-      store: options.keyPackageStore,
+      database: options.database.account,
       signer: options.signer,
       network: options.network,
       clientId: options.clientId,
@@ -239,24 +197,24 @@ export class MarmotClient<
       capabilities: options.capabilities,
       getSignatureKeyPair: options.getSignatureKeyPair,
       verifyEvent,
-      hasAdoptedGroup: async (groupId) =>
-        (await options.groupStateStore.getItem(bytesToHex(groupId))) !== null,
+      hasAdoptedGroup: async (groupId, adoptionTag) => {
+        if (adoptionTag === undefined) return this.groups.has(groupId);
+        const database = await this.database.groups.open(bytesToHex(groupId));
+        try {
+          const record = await database.group();
+          return (
+            (record.state !== undefined ||
+              record.disbandTombstone !== undefined) &&
+            record.adoptionIds?.includes(adoptionTag) === true
+          );
+        } finally {
+          await database.close();
+        }
+      },
     });
 
-    const historyFactory = (
-      "historyFactory" in options ? options.historyFactory : undefined
-    ) as GroupHistoryFactory<THistory>;
-    const mediaFactory = (
-      "mediaFactory" in options ? options.mediaFactory : undefined
-    ) as GroupMediaFactory<TMedia>;
-
-    this.groups = new GroupsManager<THistory, TMedia>({
-      store: options.groupStateStore,
-      ingestStateStore,
-      lifecycleStore,
-      ingestPersistence: this.ingestPersistence,
-      rewindStore: options.rewindStore,
-      removedMarkerStore: options.removedMarkerStore,
+    this.groups = new GroupsManager({
+      database: options.database,
       convergencePolicy: options.convergencePolicy,
       ingestionPool: options.ingestionPool,
       signer: this.signer,
@@ -264,17 +222,37 @@ export class MarmotClient<
       audit: options.audit,
       auditContext: options.auditContext,
       cryptoProvider: this.cryptoProvider,
-      historyFactory,
-      mediaFactory,
       verifyEvent,
+      mediaCache: options.mediaCache,
+    });
+
+    this.media = new MediaManager({
+      groups: this.groups,
+      transport:
+        options.mediaTransport ??
+        createBlossomMediaTransport({ signer: this.signer }),
     });
 
     this.invites = new InviteManager({
       signer: this.signer,
-      store: options.inviteStore || new InMemoryKeyValueStore(),
+      database: options.database.account,
       network: this.network,
       verifyEvent,
     });
+  }
+
+  /**
+   * Releases loaded groups and their connections and revokes media object
+   * URLs, without deleting persisted state. Safe to call repeatedly. The
+   * injected database, network and media cache remain owned by the caller
+   * and are not closed.
+   *
+   * Do not reuse this client after disposal. Caller-owned invite listeners and
+   * watchers should still be stopped with their handles or AbortSignals.
+   */
+  dispose(): void {
+    this.media.dispose();
+    this.groups.dispose();
   }
 
   // ---------------------------------------------------------------------------
@@ -366,6 +344,7 @@ export class MarmotClient<
     try {
       const groupInfo = await this.readInviteGroupInfo(invite);
       if (groupInfo) {
+        preview.groupId = bytesToHex(groupInfo.groupContext.groupId);
         preview.epoch = groupInfo.groupContext.epoch;
         const view = getMarmotGroupView(groupInfo);
         if (view) {
@@ -434,20 +413,27 @@ export class MarmotClient<
    * 4. Persists the resulting ClientState via `this.groups.adoptClientState()`
    * 5. Finalizes a durable consumption receipt: retires single-use private
    *    material and retains reusable packages marked as used
-   * 6. Returns a MarmotGroup instance
+   * 6. Publishes a fresh KeyPackage into the consumed package's slot
+   *    ({@link KeyPackageManager.replaceConsumed}); a failed publish is logged
+   *    and leaves `replacementKeyPackage` undefined
+   * 7. Returns a MarmotGroup instance
    *
-   * After joining, callers can list used key packages with
-   * `(await client.keyPackages.list()).filter(p => p.used)` and rotate them
-   * via `client.keyPackages.rotate(ref)` to publish fresh ones to relays.
+   * When `replacementKeyPackage` is undefined, call
+   * `client.keyPackages.ensurePublished()` so the account stays invitable.
    *
-   * @returns Promise resolving to the joined group
+   * @returns The joined group, the consumed KeyPackageRef, and the slot's
+   *   replacement KeyPackage
    * @throws Error if no matching KeyPackage is found or if joining fails
    */
   async joinGroupFromWelcome(options: {
     /** The unwrapped kind 444 rumor event containing the Welcome message */
     welcomeRumor: Rumor;
   }): Promise<{
-    group: MarmotGroup<THistory, TMedia>;
+    group: MarmotGroup;
+    /** The KeyPackageRef the Welcome consumed. */
+    consumedKeyPackageRef: Uint8Array | null;
+    /** The unused KeyPackage now published in the consumed package's slot. */
+    replacementKeyPackage?: ListedKeyPackage;
   }> {
     const { welcomeRumor } = options;
     log("joining group from welcome rumor %s", welcomeRumor.id);
@@ -469,13 +455,24 @@ export class MarmotClient<
       welcome,
       candidates,
       ciphersuiteImpl,
-      beforeAdopt: (groupId, ref) =>
-        this.keyPackages.recordConsumption(groupId, ref),
+      beforeAdopt: (groupId, ref, adoptionTag) =>
+        this.keyPackages.recordConsumption(groupId, ref, adoptionTag),
     });
 
     // Receipt retirement follows durable group adoption. A crash between stores
     // delays cleanup until manager startup/retry; it never consumes rejected keys.
-    if (consumedKeyPackageRef) await this.keyPackages.finalizeConsumptions();
+    let replacementKeyPackage: ListedKeyPackage | undefined;
+    if (consumedKeyPackageRef) {
+      await this.keyPackages.finalizeConsumptions();
+      // foundation/key-packages.md "Refreshing a slot": a consumed KeyPackage
+      // stays selectable on relays until a new one replaces it in its slot.
+      replacementKeyPackage = await this.keyPackages
+        .replaceConsumed(consumedKeyPackageRef)
+        .catch((error: unknown) => {
+          log("failed to replace consumed key package: %O", error);
+          return undefined;
+        });
+    }
 
     log("joined group %s", group.idStr);
 
@@ -484,24 +481,6 @@ export class MarmotClient<
     // secrecy. Doing it automatically here caused the joining member to fork off
     // to a new epoch before other members could ingest the commit.
 
-    return { group };
+    return { group, consumedKeyPackageRef, replacementKeyPackage };
   }
-}
-
-function lifecycleStoreFromGroupState(
-  store: GenericKeyValueStore<SerializedClientState>,
-): GenericKeyValueStore<Uint8Array> {
-  const isLifecycleKey = (key: string) => key.includes("/disband/");
-  return {
-    getItem: (key) => store.getItem(key),
-    setItem: (key, value) => store.setItem(key, value),
-    removeItem: (key) => store.removeItem(key),
-    async clear() {
-      for (const key of await store.keys())
-        if (isLifecycleKey(key)) await store.removeItem(key);
-    },
-    async keys() {
-      return (await store.keys()).filter(isLifecycleKey);
-    },
-  };
 }

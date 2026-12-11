@@ -11,13 +11,12 @@ import {
 import { describe, expect, it } from "vitest";
 
 import { MarmotGroup } from "../../client/group/marmot-group.js";
-import { GroupRegistry } from "../../client/group-registry.js";
+import { GroupRegistry } from "../../client/storage/group-registry.js";
 import type { NostrNetworkInterface } from "../../client/nostr-interface.js";
-import { SerializedClientState } from "../../core/client-state.js";
 import { createCredential } from "../../core/credential.js";
 import { createSimpleGroup } from "../../core/group.js";
 import { generateKeyPackage } from "../../core/key-package.js";
-import { InMemoryKeyValueStore } from "../../extra/in-memory-key-value-store.js";
+import { memoryDatabase, memoryGroupDatabase } from "../helpers/database.js";
 import { testAccount } from "../helpers/test-accounts.js";
 
 const RELAY = "wss://mock-relay.test";
@@ -101,8 +100,7 @@ describe("selfUpdate commit persistence (CR-09)", () => {
   it("emits historyChanged once after each locally confirmed commit", async () => {
     const { impl, memberE1 } = await buildMemberState();
     const group = new MarmotGroup(memberE1, {
-      store: new InMemoryKeyValueStore<SerializedClientState>(),
-      rewindStore: new InMemoryKeyValueStore<Uint8Array>(),
+      database: memoryGroupDatabase(),
       signer: SIGNER,
       ciphersuite: impl,
       network: ackingNetwork(),
@@ -117,8 +115,15 @@ describe("selfUpdate commit persistence (CR-09)", () => {
     expect(sizes).toEqual([beforeSelfUpdate + 1]);
 
     const beforeCommit = group.session.historyTree.size;
-    await group.submitIntent({ kind: "commit", actorPubkey: MEMBER });
-    expect(sizes).toEqual([beforeSelfUpdate + 1, beforeCommit + 1]);
+    await Promise.all([
+      group.submitIntent({ kind: "commit", actorPubkey: MEMBER }),
+      group.submitIntent({ kind: "commit", actorPubkey: MEMBER }),
+    ]);
+    expect(sizes).toEqual([
+      beforeSelfUpdate + 1,
+      beforeCommit + 1,
+      beforeCommit + 2,
+    ]);
   });
   /**
    * A selfUpdate IS a commit: it advances the epoch and produces a new
@@ -142,13 +147,16 @@ describe("selfUpdate commit persistence (CR-09)", () => {
     const groupId = bytesToHex(memberE1.groupContext.groupId);
     const parentTag = bytesToHex(memberE1.confirmationTag);
 
-    const store = new InMemoryKeyValueStore<SerializedClientState>();
-    const rewindStore = new InMemoryKeyValueStore<Uint8Array>();
+    const storage = memoryDatabase();
+    const { database } = await new GroupRegistry({
+      database: storage,
+      signer: SIGNER,
+      network: ackingNetwork(),
+    }).prepare(memberE1);
 
     // Session 1: join state, then selfUpdate through the real send/publish path.
     const first = new MarmotGroup(memberE1, {
-      store,
-      rewindStore,
+      database,
       signer: SIGNER,
       ciphersuite: impl,
       network: ackingNetwork(),
@@ -173,10 +181,7 @@ describe("selfUpdate commit persistence (CR-09)", () => {
 
     // Session 2: restart through the real load path.
     const registry = new GroupRegistry({
-      store,
-      ingestStateStore: new InMemoryKeyValueStore<Uint8Array>(),
-      lifecycleStore: new InMemoryKeyValueStore<Uint8Array>(),
-      rewindStore,
+      database: storage,
       signer: SIGNER,
       network: ackingNetwork(),
     });
@@ -207,7 +212,7 @@ describe("selfUpdate commit persistence (CR-09)", () => {
     const { impl, memberE1 } = await buildMemberState();
 
     const group = new MarmotGroup(memberE1, {
-      store: new InMemoryKeyValueStore<SerializedClientState>(),
+      database: memoryGroupDatabase(),
       signer: SIGNER,
       ciphersuite: impl,
       network: ackingNetwork(),

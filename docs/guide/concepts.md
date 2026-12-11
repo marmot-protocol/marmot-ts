@@ -34,17 +34,17 @@ ts-mls   RFC 9420 MLS (bundled fork)
 
 Most apps only need `MarmotClient`. Drop to lower layers when you need control the client does not give you; see [Low-level APIs](/advanced/low-level).
 
-| Import                                                                 | Use it for                                                                            |
-| ---------------------------------------------------------------------- | ------------------------------------------------------------------------------------- |
-| `@internet-privacy/marmot-ts`                                          | Everything most apps need: client, core and utils, plus the main engine classes       |
-| `@internet-privacy/marmot-ts/client`                                   | `MarmotClient`, `MarmotGroup`, managers, network types, message helpers               |
-| `@internet-privacy/marmot-ts/core`                                     | Protocol building blocks with no I/O                                                  |
-| `@internet-privacy/marmot-ts/engine`                                   | The full engine surface, for custom transports or persistence                         |
-| `@internet-privacy/marmot-ts/mls`                                      | The bundled ts-mls fork (ciphersuites, crypto provider, MLS types)                    |
-| `@internet-privacy/marmot-ts/extra`                                    | Optional helpers: in-memory and encrypted key/value stores, key/value history backend |
-| `@internet-privacy/marmot-ts/audit`                                    | Audit event types and helpers for forensic logging                                    |
-| `@internet-privacy/marmot-ts/extra/audit/node`, `/extra/audit/browser` | Ready-made audit log writers for Node.js and browsers                                 |
-| `@internet-privacy/marmot-ts/utils`                                    | Encoding, key/value, relay URL and Nostr helpers                                      |
+| Import                                                                 | Use it for                                                                      |
+| ---------------------------------------------------------------------- | ------------------------------------------------------------------------------- |
+| `@internet-privacy/marmot-ts`                                          | Everything most apps need: client, core and utils, plus the main engine classes |
+| `@internet-privacy/marmot-ts/client`                                   | `MarmotClient`, `MarmotGroup`, managers, network types, message helpers         |
+| `@internet-privacy/marmot-ts/core`                                     | Protocol building blocks with no I/O                                            |
+| `@internet-privacy/marmot-ts/engine`                                   | The full engine surface, for custom transports or persistence                   |
+| `@internet-privacy/marmot-ts/mls`                                      | The bundled ts-mls fork (ciphersuites, crypto provider, MLS types)              |
+| `@internet-privacy/marmot-ts/databases/indexeddb`, `/databases/sqlite` | Storage adapters: `indexedDBDatabase()` and `sqliteDatabase()`                  |
+| `@internet-privacy/marmot-ts/audit`                                    | Audit event types and helpers for forensic logging                              |
+| `@internet-privacy/marmot-ts/extra/audit/node`, `/extra/audit/browser` | Ready-made audit log writers for Node.js and browsers                           |
+| `@internet-privacy/marmot-ts/utils`                                    | Encoding, key/value, relay URL and Nostr helpers                                |
 
 ## Event kinds
 
@@ -71,4 +71,4 @@ Most apps only need `MarmotClient`. Drop to lower layers when you need control t
 - **Admin policy**: commits that change membership or metadata are rejected unless an admin made them.
 - **Verified input**: inbound events have their signatures checked before they reach the protocol layer.
 
-Your Nostr signer and your stores remain part of your trust boundary: anyone who can read `groupStateStore` or `keyPackageStore` can read the group. See [Storage](/client/storage).
+Your Nostr signer and your stores remain part of your trust boundary: anyone who can read the client's `storage` can read the group. See [Storage](/client/storage).

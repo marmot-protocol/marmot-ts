@@ -37,7 +37,11 @@ import { serializeApplicationRumor } from "../../core/application-rumor.js";
 import { createCredential } from "../../core/credential.js";
 import { createSimpleGroup } from "../../core/group.js";
 import { generateKeyPackage } from "../../core/key-package.js";
-import type { GenericKeyValueStore } from "../../utils/key-value.js";
+import { memoryTreeStore } from "../../__tests__/helpers/database.js";
+import type {
+  HistoryTreeStore,
+  HistoryTreeWrite,
+} from "../history-tree-store.js";
 import {
   MarmotGroupEngine,
   type MarmotGroupEngineOptions,
@@ -56,27 +60,25 @@ function deferred() {
   return { promise, resolve };
 }
 
-class MemoryStore implements GenericKeyValueStore<Uint8Array> {
-  readonly values = new Map<string, Uint8Array>();
+/** Memory tree store with hooks around every durable write (`commit`). */
+class MemoryStore implements HistoryTreeStore {
+  readonly #inner = memoryTreeStore();
   beforeWrite?: () => Promise<void>;
-  afterWrite?: (value: Uint8Array) => Promise<void>;
-  async getItem(key: string) {
-    return this.values.get(key)?.slice() ?? null;
+  /** Runs after a write has landed, so a rejection reports a committed write. */
+  afterWrite?: (write: HistoryTreeWrite) => Promise<void>;
+  root() {
+    return this.#inner.root();
   }
-  async setItem(key: string, value: Uint8Array) {
+  nodes() {
+    return this.#inner.nodes();
+  }
+  row(tag: string) {
+    return this.#inner.row(tag);
+  }
+  async commit(write: HistoryTreeWrite) {
     await this.beforeWrite?.();
-    this.values.set(key, value.slice());
-    await this.afterWrite?.(value);
-    return value;
-  }
-  async removeItem(key: string) {
-    this.values.delete(key);
-  }
-  async keys() {
-    return [...this.values.keys()];
-  }
-  async clear() {
-    this.values.clear();
+    await this.#inner.commit(write);
+    await this.afterWrite?.(write);
   }
 }
 
@@ -779,8 +781,11 @@ describe("settled engine retention", () => {
     await advance(engine);
     await engine.history.flush();
     const root = engine.history.rootTag;
-    store.afterWrite = async (value) => {
-      if (value[0] === 2) throw new Error("forwarded checkpoint rejected");
+    // Reject the retention commit (root move plus pruned-node deletes) only
+    // after it has landed.
+    store.afterWrite = async (write) => {
+      if (write.root !== undefined && write.deletes.size)
+        throw new Error("forwarded checkpoint rejected");
     };
     let plan!: Awaited<ReturnType<typeof engine.history.prepareRetention>>;
     await expect(
@@ -991,7 +996,6 @@ describe("settled engine retention", () => {
       entered.resolve();
       await release.promise;
       await publish(plan);
-      await engine.history.resumeRetentionCleanup();
       return plan;
     });
     await entered.promise;

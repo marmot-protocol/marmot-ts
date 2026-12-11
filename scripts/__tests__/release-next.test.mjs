@@ -3,7 +3,13 @@ import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { test } from "node:test";
+import { test as baseTest } from "vitest";
+
+// The script under test invokes the Node executable, which Bun and Deno
+// cannot stand in for, so skip these tests on those runtimes.
+const test = baseTest.skipIf(
+  Boolean(process.versions.bun || process.versions.deno),
+);
 
 const script = path.resolve("scripts/release-next.sh");
 

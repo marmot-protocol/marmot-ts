@@ -34,6 +34,7 @@ beforeAll(async () => {
       actionTaken: "accept",
       consumed: [],
       aad: new Uint8Array(),
+      senderLeafIndex: undefined,
     },
   };
 });

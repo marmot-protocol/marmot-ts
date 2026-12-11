@@ -1,6 +1,8 @@
 /** @module @category Client - Group */
 import type { Rumor } from "applesauce-common/helpers/gift-wrap";
 import { getEventHash } from "applesauce-core/helpers/event";
+import type { EventTemplate } from "applesauce-core/helpers/event";
+import { tagPubkeyMentions } from "applesauce-core/operations/content";
 
 import { serializeApplicationRumor } from "../../core/group-message.js";
 import { unixNow } from "../../utils/nostr.js";
@@ -12,7 +14,10 @@ export type CreateChatRumorOptions = {
   pubkey: string;
   /** The text content of the chat message. */
   content: string;
-  /** Optional Nostr tags to include on the rumor. */
+  /**
+   * Optional Nostr tags to include on the rumor. They come first, in this
+   * order; the `p` tags for mentions in the content are appended.
+   */
   tags?: string[][];
   /** Override the rumor `created_at`; defaults to the current unix time. */
   created_at?: number;
@@ -25,15 +30,33 @@ export type CreateChatRumorOptions = {
  * Marmot protocol. Pair it with {@link createApplicationMessageIntent} and
  * drive the result through {@link GroupSession.send} /
  * {@link GroupsManager.send}.
+ *
+ * Profile links in the content are tagged as mentions, the way NIP-27 readers
+ * expect: each `nostr:npub…` or `nostr:nprofile…` link adds one `p` tag for
+ * that pubkey, once per pubkey, after the tags passed in
+ * {@link CreateChatRumorOptions.tags}. A `nprofile` link keeps its first relay
+ * as the tag's relay hint. The content is sent as written.
  */
 export function createChatRumor(options: CreateChatRumorOptions): Rumor {
+  const created_at = options.created_at ?? unixNow();
+  // The operation copies the draft and its tags; `options.tags` is untouched.
+  // It reads only the content and tags, so the draft needs no pubkey.
+  const tagged: EventTemplate | Promise<EventTemplate> = tagPubkeyMentions()({
+    kind: 9,
+    created_at,
+    content: options.content,
+    tags: options.tags ?? [],
+  });
+  // An EventOperation may return a promise; this one never does.
+  if (tagged instanceof Promise)
+    throw new TypeError("tagPubkeyMentions returned a promise");
   const rumor: Rumor = {
     id: "",
     kind: 9,
     pubkey: options.pubkey,
-    created_at: options.created_at ?? unixNow(),
+    created_at,
     content: options.content,
-    tags: options.tags ?? [],
+    tags: tagged.tags,
   };
   rumor.id = getEventHash(rumor);
   return rumor;

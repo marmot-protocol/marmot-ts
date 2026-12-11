@@ -2,23 +2,86 @@
 
 ## Unreleased
 
+## 0.10.0
+
+### Breaking changes
+
+- **Live groups replace connection handles.** Switch a group live with `client.groups.connect(groupId)` and off with `disconnect(groupId)`, and read the state with `isLive()`, `live` and the `liveChanged` event; every live group now follows relay and routing changes made by commits. Both calls are idempotent, and `connectAll()` keeps connecting new groups until `disconnectAll()`.
+  - Migration: replace the returned handles and the removed `signal` option with `disconnect()` and `disconnectAll()`, and connect the groups you need at startup. See [Migrate from connection handles](docs/client/groups.md#migrate-from-connection-handles).
+- **A typed database per group.** `MarmotClient` takes a single `database: MarmotDatabase` (an account database plus one per group) instead of the separate stores and `historyFactory`, so storage queries run in your database and fork history, replay protection and removal state are always persisted.
+  - Migration: use `memoryDatabase()`, `indexedDBDatabase()` or `sqliteDatabase(connection)`, or implement `MarmotDatabase` (see [Storage](docs/client/storage.md)). Run `migrateV09Database()` once to keep existing data (see [Migrating from v0.9](docs/client/migrating-from-v0.9.md)).
+- **Key-value stores and the `extra` entry point are removed.** `GenericKeyValueStore`, `InMemoryKeyValueStore`, `EncryptedKeyValueStore` and `client.ingestPersistence` are gone; encryption at rest is now the storage layer's job.
+  - Migration: replace the key-value stores with a database adapter from `@internet-privacy/marmot-ts/databases/*` (or `memoryDatabase()`) and the key-value history factory with `group.store`; audit writers stay at `/extra/audit/node` and `/extra/audit/browser`.
+- **Managers and groups take databases.** `KeyPackageManager` and `InviteManager` take the account `database` instead of `store`, `MarmotGroup` and `GroupSession` take their group `database`, and the `THistory`/`TMedia` type parameters are gone.
+  - Migration: pass the database, and replace `StoredInviteEntry` with `ReceivedInviteRecord`.
+- **Use `group.store` for messages.** Message history now lives in the group database and is exposed as an applesauce `AsyncRumorStore`; `BaseGroupHistory`, `GroupRumorHistory`, `GroupHistoryFactory`, `GroupSessionHistory` and `makeKeyValueRumorHistoryFactory` are removed.
+  - Migration: drop `historyFactory`, and replace `group.history.queryRumors()` with `group.store.getTimeline()` and `subscribe()` with `timeline()`. See [History](docs/client/history.md#migration-from-group-history).
+- **The media cache is replaced by `client.media`.** `mediaFactory`, `group.media`, `GroupMediaStore`, `BaseGroupMedia` and `StoredMedia` are removed, and `group.decryptMedia()` no longer caches.
+  - Migration: download with `client.media.download()` and read files back with `client.media.get()`; pass a persistent `mediaCache` to keep them across restarts. See [Encrypted media](docs/client/media.md#cache-downloaded-media).
+- **Group images use the media cache.** `GroupImageService` stores the current group image in the client's `mediaCache` instead of its own memory cache, and deletes replaced images at once.
+  - Migration: drop `maxCacheEntries`, `maxCacheBytes` and `retireRetained()`; size the cache with the `mediaCache` option.
+- **Larger media limits with per-transfer timeouts.** Media blobs may now be up to 512 MiB (was 32 MiB), `timeoutMs` bounds each upload or download instead of the whole batch, default timeouts scale with file size, and empty files are rejected.
+  - Migration: pass `maxBytes` and `timeoutMs` to keep the old limits, and `signal` for an overall deadline. See [Encrypted media](docs/client/media.md).
+- **`NostrPool` types are removed.**
+  - Migration: use `NostrNetworkInterface`, or `Pick<NostrNetworkInterface, "publish">` for publish-only code, and emit individual events from adapter subscriptions.
+- **Reusable KeyPackages use `isLastResort`.**
+  - Migration: create them with `isLastResort: true` and check them with `isReusableKeyPackage` instead of `ensureLastResortExtension` and `isLastResortExtension`, and pass relays to the publisher, since `createKeyPackageEvent` no longer takes `relays`.
+- **Renamed helpers.**
+  - Migration: replace `getGroupMembers`, `deserializeApplicationRumor` and `createThreeMonthLifetime` with `getGroupMemberPubkeys`, `deserializeApplicationData` and `createDefaultKeyPackageLifetime`.
+- **Explicit base64 content encoding.** `encodeContent`, `decodeContent`, `EncodingFormat`, `detectEncoding` and `getEncodingTag` are removed.
+  - Migration: use `encodeBase64Content(bytes)` and `decodeBase64Content(content)`, and select a hex codec explicitly for historical hex records.
+- **MLS updated to ts-mls 2.0.0.** `marmotAuthService` implements the batch authentication API, optional cryptographic backends need newer versions, and KeyPackage lifetimes longer than 120 days are rejected; groups saved by earlier versions still load.
+  - Migration: call `validateCredentialBatch()` and check its `kind` instead of `validateCredential()`, and upgrade installed optional backends. See [Upgrading to ts-mls 2](docs/advanced/low-level.md#upgrading-to-ts-mls-2).
+- **Engine storage uses typed records.** `MarmotGroupEngine` takes a `DisbandRecordStore` as `storage` instead of `lifecycleStore`, `GroupHistoryTree` loads from and binds to a `HistoryTreeStore`, `GroupHistoryTree.purge()` became `stagePurge()`, and the disband request and convergence encoders are removed.
+  - Migration: pass the group database's records, as `GroupSession` does.
+
 ### Added
 
-- `watchKeyPackages()`, `invites.watchUnread()`, `invites.watchReceived()`, `watchInvites()`, and `history.subscribe()` accept an optional `{ signal }` to stop watching, matching `groups.watch()`.
+- **More post-quantum ciphersuites.** Groups can run in the new X-Wing ciphersuites with Ed25519, ML-DSA-44 or ML-DSA-65 signatures, and account identity proofs work in every post-quantum suite (ML-DSA-44, ML-DSA-65 and ML-DSA-87 leaf keys).
+- **Encrypted media with `client.media`.** Send, list and download attachments on any message kind, with uploads going to every Blossom server in the group's policy so a file stays reachable when one server is down. See [Encrypted media](docs/client/media.md).
+- **Attachments stay downloadable as long as their message is kept**, instead of only for a few commits, including in groups you were removed from or that were disbanded.
+- **Cached media.** Downloaded and sent files are kept in the client's `mediaCache` (memory by default, or `indexedDBMediaCache()` and the new `fileSystemMediaCache()`), verified on read and deleted with their message; wrap any cache in `encryptedMediaCache()` to encrypt it at rest.
+- Save attachments safely with `safeMediaFilename(attachment)`, which turns a sender's file name into one that is safe to write on any platform.
+- Enable media when creating a group with `mediaEndpoints`, and change an existing group's Blossom servers with `Proposals.proposeSetMediaEndpoints(urls)`.
+- Blossom downloads that stall for 30 seconds move on to the next server (`stallTimeoutMs`).
+- `createChatRumor` tags NIP-27 mentions: each `npub` or `nprofile` link in the text gets a `p` tag, so other clients see the mention. Text containing a profile link now yields a different rumor `id`. See [Mention someone](docs/client/messages.md#mention-someone).
+- `memoryDatabase()`, `indexedDBDatabase()` and `sqliteDatabase()` storage adapters; the IndexedDB and SQLite ones each have their own entry point, so apps bundle only the one they use.
+- `group.database.messages.query()` answers any Nostr filter, including tag, `&` tag and `search` clauses, inside the database.
+- SQLite clients can read group messages in local commit order and save their read position through `sqliteDatabase().messageFeed`.
+- `migrateV09Database()` copies a v0.9 account, with its groups, messages, key packages and invites, into any v0.10 database without re-joining. See [Migrating from v0.9](docs/client/migrating-from-v0.9.md).
+- Disappearing messages are removed from local history when their timer expires, even while a chat is idle or the app was closed.
+- Network adapters can implement `backfill()` to fetch group history with negentropy or their own pagination, and catch-up no longer has to load stored events.
+- Removed members can accept a fresh invitation after missing several epochs and keep their earlier history, without seeing messages sent while they were out.
+- `group.commitHistory()` explains each epoch change: who committed it and which members or settings changed.
+- `MarmotClient.dispose()` releases loaded groups and connections without deleting state or closing your storage and transport.
+- `MarmotClient.previewWelcome()` shows the MLS group ID before you join.
+- Key-package and invite watchers accept `{ signal }` to stop watching.
+- `filterDeletedKeyPackages()` drops key packages the account has deleted when discovering invite targets.
 
 ### Fixed
 
-- `ensurePublished()` now replaces expired or not-yet-valid KeyPackages instead of treating them as current. Signed lifetimes must be within the protocol range cap; existing private bundles are preserved for separate retirement maintenance.
-- Received Welcomes now survive temporary signer and storage failures. Explicit decryption retries resume safely after restart; automatic listening does not repeatedly prompt for failed envelopes or duplicate delivery notifications. Recovery refreshes unread watchers even when an earlier write succeeded but reported failure.
-- KeyPackage publication, rotation, and purge now reject when no requested relay acknowledges the event, preserving private keys after rejected replacements or deletions. `KeyPackagePublishError` exposes the signed event and relay responses; transport errors still propagate unchanged.
-- `ensurePublished()` now selects only the explicit slot or manager `clientId`, rather than returning another device's package. Configure one of these identifiers even when local packages already exist.
-- Media-store subscriptions now close promptly during idle pulls or pending reads and accept an optional `{ signal }` for cancellation.
+- Media and group-image uploads work with Blossom servers that accept either padded base64 or base64url authorization, and remember which one each server uses.
+- Failed media downloads and uploads now throw `MediaHttpError` with the server host, HTTP status and the server's sanitized reason instead of a bare "Media HTTP request failed".
+- Leaving, removal and disbanding leave a consistent record: a disbanded group keeps its history, `groups.get()` reports a left group as `left`, and admins and non-admins get clear errors from `leave()`, `disband()` and `enableDisbanding()`.
+- A group disbanded by someone else loads after a restart, and `groups.loadAll()` no longer fails because of one broken group: it reports each failure through the new `loadFailed` event.
+- Joining a group publishes a fresh key package into the consumed one's slot, so inviters stop selecting it; use `keyPackages.replaceConsumed(ref)` for packages consumed some other way.
+- Sending a proposal no longer rolls back messages sent or received while it was being published: confirming it now only adds the proposal to the current group state, and drops it if the epoch has already moved on.
+- KeyPackages advertise every MLS ciphersuite the client's crypto provider supports, including the post-quantum suites, instead of only `0x0001`. See [Supported ciphersuites](docs/client/key-packages.md#supported-ciphersuites).
+- `ensurePublished()` replaces expired key packages, retries failed publications, follows relay changes and only returns this device's package, and key-package publishing no longer deletes private keys when no relay accepts the event (`KeyPackagePublishError`).
+- Received invites survive signer and storage failures and concurrent delivery, without repeated prompts or lost seen markers.
+- Key-package and invite watchers stop at once when closed, no longer miss changes, and update an invite's `joinable` flag when key packages change.
+- Live groups recover when a relay ends their subscription (reported through the new `subscriptionEnded` event), and events already queued are still ingested after a disconnect.
+- Live groups retry events whose ingest failed, for example on a transient storage error, instead of skipping them until the group reconnects.
+- Loading groups while one is being created or joined returns that group's instance instead of a second copy that wrote to the same storage.
+- Concurrent invites, self-updates, sends and receives in one group no longer conflict or break decryption.
+- A crash can no longer leave a message saved without the group state that produced it, or apply an event twice.
+- Destroying a group also deletes its removal record.
+- `IndexedDbAuditWriter` no longer overwrites earlier sessions' log lines.
+- A commit that adds two KeyPackages from the same device (such as a consumed package and its replacement) is refused with a clear error instead of failing inside MLS or adding a member that never joins; pick each device's current package with the new `selectCurrentKeyPackages(events)`.
 
 ### Documentation
 
 - Reorganized the documentation into short, task-oriented guides (setup, key packages, groups, invites, messages, history, media, UI frameworks) with one page per topic. Low-level `core` usage now has a single overview page; exhaustive type details live in the API reference.
-- Key-package, invite, and history watchers now close immediately on `return()` or abort, even while waiting or reading storage, and no longer miss changes that arrive while your loop body is running.
-- `watchInvites()` now updates an invite's `joinable` flag when key packages are added, removed, or updated.
 
 ## 0.9.0
 
@@ -81,7 +144,7 @@
 
 - Packed installations validate all ten supported code entrypoints using isolated production consumers, including NodeNext and bundler type imports. The default MLS ciphersuite works without any of the five optional cryptographic backends or an upstream `ts-mls` installation; install an optional backend only when selecting its ciphersuite. Import the bundled fork through `/mls`. Strict consumer checks use `skipLibCheck: true` and do not promise dependency-wide declaration validation.
 
-- Named public signature types improve typed consumers and API reference coverage; `pnpm typecheck:tests` now checks every source test and helper independently of runtime tests. For publisher options, import `GenerateKeyPackageOptions` from `@internet-privacy/marmot-ts/client`; root and `/core` imports retain the existing core generator type. These exports are type-only, with unchanged runtime exports. See [Client](docs/client/marmot-client.md#key-package-management) and [Storage upgrades](docs/client/storage.md#upgrading-existing-stores) for import and checkpoint guidance.
+- Named public signature types improve typed consumers and API reference coverage; `pnpm typecheck:tests` now checks every source test and helper independently of runtime tests. For publisher options, import `GenerateKeyPackageOptions` from `@internet-privacy/marmot-ts/client`; root and `/core` imports retain the existing core generator type. These exports are type-only, with unchanged runtime exports. See [Key packages](docs/client/key-packages.md) for import guidance.
 
 - Release publication dependencies after conclusive rollback, confirmation, or rejected preparation before effects reach a publisher, including cancelled Commits and leave proposals. Finite recovery retention can then contract; returned application work and retryable publication failures keep their source pinned until acknowledgement.
 
@@ -93,7 +156,7 @@
 
 - Long-lived groups using the default finite window now release obsolete recovery snapshots, duplicate identities, completed delivery evidence and private plaintext cache copies after convergence settles, while preserving eligible forks and unfinished recovery, publication and retraction work. Pending work can temporarily exceed the horizon; explicit `Infinity` keeps historical recovery material without widening the application decryption window. Application rumor history and custom media remain application-controlled.
 
-- Existing generic stores are read by the updated loader and upgraded through checkpoint/evidence metadata with restartable exact-key cleanup. Preserve the recovery and ingestion stores together, keep single-value writes atomic and coordinate separate writers; no key renaming or store clearing is required. After a version-2 tree checkpoint is saved, use the updated loader rather than downgrading to an older one. See [Storage](docs/client/storage.md#retention-checkpoint-and-restart-repair) for adapter requirements and migration limits.
+- Existing generic stores are read by the updated loader and upgraded through checkpoint/evidence metadata with restartable exact-key cleanup. Preserve the recovery and ingestion stores together, keep single-value writes atomic and coordinate separate writers; no key renaming or store clearing is required. After a version-2 tree checkpoint is saved, use the updated loader rather than downgrading to an older one. See [Storage](docs/client/storage.md) for adapter requirements.
 
 - Cancelling an image replacement or closing its image service now stops queued and preparing MLS image changes before publication, while ordinary group operations remain usable. Image changes already being published retain their publication outcome.
 
@@ -172,7 +235,7 @@
 - Successful `isCommitMessage` and `isProposalMessage` guards now narrow to a public/private union. Consumers that read `privateMessage` directly after a guard must branch on `message.wireformat`: use `publicMessage.content` for `mls_public_message` and `privateMessage` for `mls_private_message`. `isApplicationMessage` remains private-only.
 
 - Reusable KeyPackages require the canonical empty-data `0x0004` component in the KeyPackage dictionary; legacy-only `0x000a` markers are deliberately rejected. Generate and republish current packages. Publications omit relay tags; destinations are retained locally across restarts for rotation and purge. Older route-less records need explicit rotation routes or locally supplied tracking routes for cleanup.
-- Publication identifiers (`clientId`, `identifier`, and rotation `d`) must be exactly 64 lowercase hex characters and invalid values reject before side effects. Generate 32 random bytes once, encode as lowercase hex and persist that slot instead of a device label. Publish under the new slot, then delete the old publication through known routes: a different `d` does not replace the old address. See the [publication slot migration](docs/core/key-packages.md#publication-slot-migration) for the create/purge and rotation paths.
+- Publication identifiers (`clientId`, `identifier`, and rotation `d`) must be exactly 64 lowercase hex characters and invalid values reject before side effects. Generate 32 random bytes once, encode as lowercase hex and persist that slot instead of a device label. Publish under the new slot, then delete the old publication through known routes: a different `d` does not replace the old address. See the [key packages guide](docs/client/key-packages.md) for the create/purge and rotation paths.
 - Custom `GroupSessionHistory`/`BaseGroupHistory` implementations must implement idempotent `removeMessage(rumorId)`; custom `GroupRumorHistoryBackend` implementations must implement durable `removeRumor(rumorId)`. Remove by the canonical inner ID and resolve only after persistence succeeds.
 - Legacy account identity proofs (`0xf2f1`) and their helper exports are removed. New groups require `0x8009`; incompatible groups cannot be joined, and stored incompatible groups refuse traffic. Republish current KeyPackages and explicitly purge obsolete ones. See the [account identity proof migration guide](docs/client/best-practices.md#migrating-to-account-identity-proof-v2-0x8009).
 - Separate proof-signer options are removed. `generateKeyPackage` requires a `signer`, and `makeLeafAppComponentsExtension` requires an encoded current proof.

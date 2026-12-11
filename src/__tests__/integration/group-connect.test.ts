@@ -4,6 +4,7 @@ import {
 } from "applesauce-common/helpers/gift-wrap";
 import { PrivateKeyAccount } from "applesauce-accounts/accounts";
 import { getEventHash } from "applesauce-core/helpers/event";
+import { firstValueFrom } from "rxjs";
 import {
   CiphersuiteImpl,
   defaultCryptoProvider,
@@ -28,9 +29,7 @@ import type { DispositionedIngestResult } from "../../client/session/group-sessi
 
 import { createApplicationMessageIntent } from "../../client/group/application-message.js";
 import { MarmotClient } from "../../client/marmot-client.js";
-import type { StoredKeyPackage } from "../../client/key-package-manager.js";
 import { MarmotGroup } from "../../client/group/marmot-group.js";
-import { SerializedClientState } from "../../core/client-state.js";
 import { deserializeApplicationData } from "../../core/group-message.js";
 import {
   createGroupEvent,
@@ -38,15 +37,51 @@ import {
 } from "../../core/group-message.js";
 import { commitDigest } from "../../core/convergence.js";
 import { bytesToHex } from "@noble/hashes/utils.js";
-import { GroupRumorHistory } from "../../client/group/group-rumor-history.js";
-import { KeyValueRumorHistoryBackend } from "../../extra/key-value-rumor-history-backend.js";
 import { ADDRESSABLE_KEY_PACKAGE_KIND } from "../../core/protocol.js";
 import { unixNow } from "../../utils/nostr.js";
-import type { GenericKeyValueStore } from "../../utils/key-value.js";
 import { MockNetwork } from "../helpers/mock-network.js";
-import { InMemoryKeyValueStore } from "../../extra/in-memory-key-value-store.js";
+import { memoryDatabase, openGroup } from "../helpers/database.js";
+import type {
+  DeliveryRow,
+  MarmotDatabase,
+  MarmotGroupDatabase,
+} from "../../client/storage/database/types.js";
 
 const RELAYS = ["wss://mock-relay.test"];
+
+type MessageHooks = {
+  put?: (rumorId: string, write: () => Promise<void>) => Promise<void>;
+  delete?: (rumorId: string, write: () => Promise<void>) => Promise<void>;
+};
+
+/** Intercepts writes to a group database's `messages` table; returns a restore function. */
+function interceptMessages(
+  db: MarmotGroupDatabase,
+  hooks: MessageHooks,
+): () => void {
+  const original = db.transaction;
+  const transaction: MarmotGroupDatabase["transaction"] = original.bind(db);
+  db.transaction = (fn) =>
+    transaction((tx) =>
+      fn({
+        ...tx,
+        messages: {
+          ...tx.messages,
+          put: (row) =>
+            hooks.put
+              ? hooks.put(row.id, () => tx.messages.put(row))
+              : tx.messages.put(row),
+          delete: (id) =>
+            hooks.delete
+              ? hooks.delete(id, () => tx.messages.delete(id))
+              : tx.messages.delete(id),
+        },
+      }),
+    );
+  return () => {
+    db.transaction = original;
+  };
+}
 
 function deferred<T = void>() {
   let resolve!: (value: T | PromiseLike<T>) => void;
@@ -71,13 +106,7 @@ describe("connection admission", () => {
       },
     }));
     const manager = new GroupsManager({
-      store: new InMemoryKeyValueStore<SerializedClientState>(),
-      ingestStateStore: new InMemoryKeyValueStore<Uint8Array>(),
-      lifecycleStore: new InMemoryKeyValueStore<Uint8Array>(),
-      ingestPersistence: {
-        kind: "ephemeral",
-        reason: "ingest_state_store_omitted",
-      },
+      database: memoryDatabase(),
       signer: PrivateKeyAccount.generateNew().signer,
       network,
       verifyEvent: fakeVerifyEvent,
@@ -87,8 +116,7 @@ describe("connection admission", () => {
     if (withPeer) {
       const account = PrivateKeyAccount.generateNew();
       const peer = new MarmotClient({
-        groupStateStore: new InMemoryKeyValueStore<SerializedClientState>(),
-        keyPackageStore: new InMemoryKeyValueStore<StoredKeyPackage>(),
+        database: memoryDatabase(),
         signer: account.signer,
         network,
         clientId: "ab".repeat(32),
@@ -127,12 +155,14 @@ describe("connection admission", () => {
     };
   }
 
-  it("fully drains admitted generators across handles while other groups proceed", async () => {
+  it("fully drains admitted generators while other groups proceed", async () => {
     const { manager, group, observers, event } = await setup();
     const other = await manager.create("independent", { relays: RELAYS });
-    const first = await manager.connect(group.id);
-    const second = await manager.connect(group.id);
-    const third = await manager.connect(other.id);
+    await manager.connect(group.id);
+    await manager.connect(group.id);
+    await manager.connect(other.id);
+    // Connecting a live group again opens no second subscription.
+    expect(observers).toHaveLength(2);
     const yielded = deferred();
     const release = deferred();
     const finished = deferred();
@@ -157,20 +187,19 @@ describe("connection admission", () => {
     });
     observers[0]!.next!(event("first"));
     await yielded.promise;
-    observers[1]!.next!(event("second"));
-    observers[2]!.next!({
+    observers[0]!.next!(event("second"));
+    observers[1]!.next!({
       ...event("other"),
       tags: [["h", getNostrGroupIdHex(other.state)]],
     });
     await independent.promise;
     expect(starts).toEqual(["first"]);
-    first.unsubscribe();
+    manager.disconnect(group.id);
     observers[0]!.next!(event("late"));
     release.resolve();
     await finished.promise;
     expect(starts).toEqual(["first", "first-drained", "second"]);
-    second.unsubscribe();
-    third.unsubscribe();
+    manager.disconnect(other.id);
   });
 
   it("cancels pending connectAll backfill before admission and subscription", async () => {
@@ -179,8 +208,8 @@ describe("connection admission", () => {
     vi.spyOn(network, "request").mockReturnValue(request.promise);
     const ingest = vi.spyOn(group, "ingest");
     const listeners = group.listenerCount("disbanded");
-    const handle = manager.connectAll();
-    handle.unsubscribe();
+    manager.connectAll();
+    manager.disconnectAll();
     request.resolve([event("backfill")]);
     // Fence the backfill continuation without waiting on a timer.
     await request.promise;
@@ -193,12 +222,9 @@ describe("connection admission", () => {
     expect(group.listenerCount("ingestResult")).toBe(0);
   });
 
-  it("recovers a failed batch and deduplicates trusted ids across handles", async () => {
+  it("recovers a failed batch and deduplicates trusted ids", async () => {
     const { manager, group, observers, event } = await setup();
-    const handles = [
-      await manager.connect(group.id),
-      await manager.connect(group.id),
-    ];
+    await manager.connect(group.id);
     const failed = deferred();
     const finished = deferred();
     const starts: string[] = [];
@@ -213,18 +239,18 @@ describe("connection admission", () => {
     observers[0]!.next!(event("failed"));
     await failed.promise;
     observers[0]!.next!(event("same"));
-    observers[1]!.next!(event("same"));
+    observers[0]!.next!(event("same"));
     await finished.promise;
-    // A fresh backfill is an explicit fence behind both admitted callbacks.
-    const fence = await manager.connect(group.id);
+    // A reconnect's backfill is an explicit fence behind both admitted callbacks.
+    manager.disconnect(group.id);
+    await manager.connect(group.id);
     expect(starts).toEqual(["failed", "same"]);
-    handles.forEach((handle) => handle.unsubscribe());
-    fence.unsubscribe();
+    manager.disconnect(group.id);
   });
 
   it("drains queued work after disconnect and rejects later callbacks", async () => {
     const { manager, group, observers, event } = await setup();
-    const handle = await manager.connect(group.id);
+    await manager.connect(group.id);
     const entered = deferred();
     const release = deferred();
     const done = deferred();
@@ -240,18 +266,18 @@ describe("connection admission", () => {
     observers[0]!.next!(event("one"));
     await entered.promise;
     observers[0]!.next!(event("two"));
-    handle.unsubscribe();
+    manager.disconnect(group.id);
     observers[0]!.next!(event("three"));
     expect(group.listenerCount("ingestResult")).toBe(1);
     release.resolve();
     await done.promise;
-    const fence = await manager.connect(group.id);
-    fence.unsubscribe();
+    await manager.connect(group.id);
+    manager.disconnect(group.id);
     expect(starts).toEqual(["one", "drained", "two"]);
     expect(group.listenerCount("ingestResult")).toBe(0);
   });
 
-  it("cancels direct connect backfill through AbortSignal", async () => {
+  it("cancels a connect's backfill when the group is disconnected", async () => {
     const { manager, group, network, event } = await setup();
     const requested = deferred();
     const request = deferred<NostrEvent[]>();
@@ -260,12 +286,12 @@ describe("connection admission", () => {
       return request.promise;
     });
     const ingest = vi.spyOn(group, "ingest");
-    const controller = new AbortController();
-    const connecting = manager.connect(group.id, { signal: controller.signal });
+    const connecting = manager.connect(group.id);
     await requested.promise;
-    controller.abort();
+    manager.disconnect(group.id);
     request.resolve([event("late")]);
-    (await connecting).unsubscribe();
+    await connecting;
+    expect(manager.isLive(group.id)).toBe(false);
     expect(ingest).not.toHaveBeenCalled();
     expect(network.subscription).not.toHaveBeenCalled();
     expect(group.listenerCount("ingestResult")).toBe(0);
@@ -290,7 +316,7 @@ describe("connection admission", () => {
       const timedGroup = new MarmotGroup(
         deserializeClientState(serializeClientState(group.state)),
         {
-          store: manager.store,
+          database: await openGroup(manager.database, group.id),
           signer: manager.signer,
           network,
           ciphersuite: group.ciphersuite,
@@ -326,10 +352,8 @@ describe("connection admission", () => {
       manager.on("ingestResult", (_id, result) => {
         if (result.kind === "stateInvalidated") results.push(result);
       });
-      const handle =
-        mode === "connect"
-          ? await manager.connect(group.id)
-          : manager.connectAll();
+      if (mode === "connect") await manager.connect(group.id);
+      else manager.connectAll();
       if (mode === "connectAll") {
         manager.unload(group.id);
         manager.emit("loaded", timedGroup);
@@ -353,14 +377,14 @@ describe("connection admission", () => {
       fire();
       await timerResult.promise;
       expect(results).toEqual([invalidation, invalidation]);
-      handle.unsubscribe();
+      manager.disconnectAll();
       expect(timedGroup.listenerCount("ingestResult")).toBe(0);
     },
   );
 });
 
 /** Resolve on the group's next applicationMessage, decoded; rejects after `ms`. */
-function nextMessage(group: MarmotGroup<any>, ms = 2000): Promise<Rumor> {
+function nextMessage(group: MarmotGroup, ms = 2000): Promise<Rumor> {
   return new Promise((resolve, reject) => {
     const timer = setTimeout(() => reject(new Error("timed out")), ms);
     group.once("applicationMessage", (bytes: Uint8Array) => {
@@ -389,13 +413,33 @@ describe("GroupsManager.connect / connectAll (inbound transport)", () => {
   let ciphersuite: CiphersuiteImpl;
   let mockNetwork: MockNetwork;
   let adminClient: MarmotClient;
-  let inviteeClient: MarmotClient<GroupRumorHistory>;
-  let memberStore: InMemoryKeyValueStore<SerializedClientState>;
-  let ingestStore: InMemoryKeyValueStore<Uint8Array>;
-  let rewindStore: InMemoryKeyValueStore<Uint8Array>;
-  let historyStore: InMemoryKeyValueStore<Rumor>;
-  const historyFactory = () =>
-    new GroupRumorHistory(new KeyValueRumorHistoryBackend(historyStore));
+  let inviteeClient: MarmotClient;
+  /** The invitee's databases, shared across restarts. */
+  let memberStorage: MarmotDatabase;
+  /** Reads a group's persisted delivery rows: evidence rows and support counts. */
+  const deliveredEvidence = async (groupId: Uint8Array) => {
+    const db = await openGroup(memberStorage, groupId);
+    return {
+      evidence: await db.deliveries.withEvidence(),
+      support: (rumorId: string) => db.deliveries.countByRumor(rumorId),
+      messages: (await db.messages.query({})).map((row) => row.id),
+    };
+  };
+  /** Whether a group left nothing behind: no account row and an empty database. */
+  /** `rowStatus` is the status of the account row a group leaves behind. */
+  const groupIsGone = async (groupId: Uint8Array, rowStatus?: string) => {
+    const id = bytesToHex(groupId);
+    const db = await openGroup(memberStorage, id);
+    const record = await db.group();
+    return (
+      (await memberStorage.account.groups.get(id))?.status === rowStatus &&
+      record.state === undefined &&
+      (await db.deliveries.withEvidence()).length === 0 &&
+      record.historyRoot === undefined &&
+      (await db.history.nodes()).length === 0 &&
+      (await db.messages.query({})).length === 0
+    );
+  };
 
   beforeEach(async () => {
     adminAccount = PrivateKeyAccount.generateNew();
@@ -408,22 +452,14 @@ describe("GroupsManager.connect / connectAll (inbound transport)", () => {
     mockNetwork = new MockNetwork();
 
     adminClient = new MarmotClient({
-      groupStateStore: new InMemoryKeyValueStore<SerializedClientState>(),
-      keyPackageStore: new InMemoryKeyValueStore<StoredKeyPackage>(),
+      database: memoryDatabase(),
       signer: adminAccount.signer,
       network: mockNetwork,
     });
 
-    memberStore = new InMemoryKeyValueStore<SerializedClientState>();
-    ingestStore = new InMemoryKeyValueStore<Uint8Array>();
-    rewindStore = new InMemoryKeyValueStore<Uint8Array>();
-    historyStore = new InMemoryKeyValueStore<Rumor>();
+    memberStorage = memoryDatabase();
     inviteeClient = new MarmotClient({
-      groupStateStore: memberStore,
-      ingestStateStore: ingestStore,
-      rewindStore,
-      historyFactory,
-      keyPackageStore: new InMemoryKeyValueStore<StoredKeyPackage>(),
+      database: memberStorage,
       signer: inviteeAccount.signer,
       network: mockNetwork,
       clientId: "cd".repeat(32),
@@ -447,10 +483,7 @@ describe("GroupsManager.connect / connectAll (inbound transport)", () => {
           ? new MarmotGroup(
               deserializeClientState(serializeClientState(inviteeGroup.state)),
               {
-                store: memberStore,
-                ingestStateStore: ingestStore,
-                rewindStore,
-                history: historyFactory(),
+                database: await openGroup(memberStorage, inviteeGroup.id),
                 signer: inviteeAccount.signer,
                 network: mockNetwork,
                 ciphersuite: inviteeGroup.ciphersuite,
@@ -520,18 +553,15 @@ describe("GroupsManager.connect / connectAll (inbound transport)", () => {
             r.kind === "processed" && r.result.kind === "applicationMessage",
         ),
       ).toBe(true);
-      expect(await receiver.history.queryRumors({})).toEqual([rumor]);
-      const timeline = receiver.history.subscribe({ limit: 1 });
-      expect((await timeline.next()).value).toEqual([rumor]);
+      expect(await receiver.store.getTimeline({})).toEqual([rumor]);
+      expect(
+        await firstValueFrom(receiver.store.timeline({ limit: 1 })),
+      ).toEqual([rumor]);
       const restart = path === "restart" || path === "failure";
       if (restart) inviteeClient.groups.unload(inviteeGroup.id);
       const restarted = restart
         ? new MarmotClient({
-            groupStateStore: memberStore,
-            ingestStateStore: ingestStore,
-            rewindStore,
-            historyFactory,
-            keyPackageStore: new InMemoryKeyValueStore<StoredKeyPackage>(),
+            database: memberStorage,
             signer: inviteeAccount.signer,
             network: mockNetwork,
           })
@@ -543,16 +573,36 @@ describe("GroupsManager.connect / connectAll (inbound transport)", () => {
         vi.spyOn(restarted.groups, "get").mockResolvedValue(restored);
         restarted.groups.unload(inviteeGroup.id);
       }
-      await timeline.return(undefined);
-      const subscribedTimeline = restored.history.subscribe({ limit: 1 });
-      expect((await subscribedTimeline.next()).value).toEqual([rumor]);
+      const snapshots: Rumor[][] = [];
+      const subscribedTimeline = restored.store
+        .timeline({ limit: 1 }, { batchWindow: false })
+        .subscribe((rumors) => snapshots.push(rumors));
+      expect(
+        await firstValueFrom(restored.store.timeline({ limit: 1 })),
+      ).toEqual([rumor]);
       const errors: Error[] = [];
       restored.on("historyError", (error) => errors.push(error));
       const failure = new Error("removal offline");
-      const removal =
+      const restoreRemoval =
         path === "failure"
-          ? vi.spyOn(historyStore, "removeItem").mockRejectedValue(failure)
+          ? interceptMessages(restored.database, {
+              delete: () => Promise.reject(failure),
+            })
           : undefined;
+      // The retraction commits with the branch switch, so a failed removal
+      // fails (and rolls back) the whole save.
+      const saveFailed = deferred<unknown>();
+      if (path === "failure") {
+        const save = restored.session.save.bind(restored.session);
+        vi.spyOn(restored.session, "save").mockImplementation(async (force) => {
+          try {
+            return await save(force);
+          } catch (error) {
+            saveFailed.resolve(error);
+            throw error;
+          }
+        });
+      }
       const results: DispositionedIngestResult[] = [];
       const invalidated = deferred();
       restarted.groups.on("ingestResult", (_id, r) => {
@@ -573,10 +623,8 @@ describe("GroupsManager.connect / connectAll (inbound transport)", () => {
           },
         };
       });
-      const handle =
-        mode === "connect"
-          ? await restarted.groups.connect(restored.id)
-          : restarted.groups.connectAll();
+      if (mode === "connect") await restarted.groups.connect(restored.id);
+      else restarted.groups.connectAll();
       if (path === "timer" && mode === "connectAll")
         restarted.groups.emit("loaded", restored);
       await subscribed.promise;
@@ -592,69 +640,88 @@ describe("GroupsManager.connect / connectAll (inbound transport)", () => {
         await mockNetwork.publish(RELAYS, winningEvent);
         if (path === "timer") {
           // Fence connection admission before firing the retained-input continuation.
-          const fence = await restarted.groups.connect(restored.id);
-          fence.unsubscribe();
+          restarted.groups.disconnect(restored.id);
+          await restarted.groups.connect(restored.id);
           expect(results).toEqual([]);
           expect(fire).toBeTypeOf("function");
           fire();
         }
       }
-      await invalidated.promise;
-      expect(results).toHaveLength(1);
-      expect(results[0]).toMatchObject({
-        kind: "invalidated",
-        event,
-        transportId: event.id,
-        rumorId: rumor.id,
-        payload,
-        tag: bytesToHex(losing.newState.confirmationTag),
-        epoch: Number(losing.newState.groupContext.epoch),
-        commitDigest: commitDigest(encode(mlsMessageEncoder, losing.commit)),
-      });
-      handle.unsubscribe();
+      if (path === "failure") {
+        expect(await saveFailed.promise).toBe(failure);
+        // Whatever was announced live, the failed switch left no durable trace.
+        expect(results.length).toBeLessThanOrEqual(1);
+      } else {
+        await invalidated.promise;
+        expect(results).toHaveLength(1);
+      }
+      if (results.length)
+        expect(results[0]).toMatchObject({
+          kind: "invalidated",
+          event,
+          transportId: event.id,
+          rumorId: rumor.id,
+          payload,
+          tag: bytesToHex(losing.newState.confirmationTag),
+          epoch: Number(losing.newState.groupContext.epoch),
+          commitDigest: commitDigest(encode(mlsMessageEncoder, losing.commit)),
+        });
+      restarted.groups.disconnectAll();
       let current = restored;
       if (path === "failure") {
-        expect(errors).toContain(failure);
-        expect(await restored.history.queryRumors({})).toEqual([rumor]);
-        const saved = JSON.parse(
-          new TextDecoder().decode(
-            (await ingestStore.getItem(
-              `${bytesToHex(restored.id)}/delivered-payloads/v1`,
-            ))!,
-          ),
-        );
-        expect(saved.pending[0]).toMatchObject({
-          rumorId: rumor.id,
-          transportId: event.id,
-          commitDigest: bytesToHex(
-            commitDigest(encode(mlsMessageEncoder, losing.commit)),
-          ),
-        });
-        removal!.mockRestore();
+        // The retraction shares the save transaction: its failure rolls the
+        // whole switch back, so the durable history still shows the rumor
+        // with its losing delivery evidence intact.
+        void errors;
+        const saved = await deliveredEvidence(restored.id);
+        expect(saved.messages).toEqual([rumor.id]);
+        expect(await saved.support(rumor.id)).toBe(1);
+        expect(saved.evidence).toEqual([
+          expect.objectContaining({
+            id: `${bytesToHex(losing.newState.confirmationTag)}:${event.id}`,
+            rumorId: rumor.id,
+          }),
+        ]);
+        restoreRemoval!();
         restarted.groups.unload(restored.id);
         const retried = new MarmotClient({
-          groupStateStore: memberStore,
-          ingestStateStore: ingestStore,
-          rewindStore,
-          historyFactory,
-          keyPackageStore: new InMemoryKeyValueStore<StoredKeyPackage>(),
+          database: memberStorage,
           signer: inviteeAccount.signer,
           network: mockNetwork,
         });
         const retryGroup = await retried.groups.get(restored.id);
         current = retryGroup;
         await expect(restored.reconverge()).rejects.toThrow("Group unloaded");
+        // Whichever save last committed, branch and history agree: the losing
+        // branch still shows the rumor, the winning branch never does.
+        const onWinning =
+          bytesToHex(retryGroup.state.confirmationTag) ===
+          bytesToHex(winning.newState.confirmationTag);
+        const durable = await deliveredEvidence(restored.id);
+        expect(durable.messages).toEqual(onWinning ? [] : [rumor.id]);
+        expect(await durable.support(rumor.id)).toBe(onWinning ? 0 : 1);
+        // Re-delivering the winning commit after restart completes the switch
+        // exactly once.
+        const retriedResults: DispositionedIngestResult[] = [];
+        for await (const r of retryGroup.ingest([winningEvent]))
+          if (r.kind === "invalidated") retriedResults.push(r);
+        expect(retriedResults).toHaveLength(onWinning ? 0 : 1);
         await retryGroup.reconverge();
-        expect(await retryGroup.history.queryRumors({})).toEqual([]);
+        expect(await retryGroup.store.getTimeline({})).toEqual([]);
+        const retriedRows = await deliveredEvidence(restored.id);
+        expect(retriedRows.messages).toEqual([]);
+        expect(await retriedRows.support(rumor.id)).toBe(0);
       } else {
-        expect((await subscribedTimeline.next()).value).toEqual([]);
+        await vi.waitFor(() => expect(snapshots.at(-1)).toEqual([]));
         expect(
-          await new KeyValueRumorHistoryBackend(historyStore).queryRumors({}),
+          await (
+            await openGroup(memberStorage, restored.id)
+          ).messages.query({}),
         ).toEqual([]);
       }
-      await subscribedTimeline.return(undefined);
+      subscribedTimeline.unsubscribe();
       await current.reconverge();
-      expect(results).toHaveLength(1);
+      if (path !== "failure") expect(results).toHaveLength(1);
     },
   );
 
@@ -734,17 +801,11 @@ describe("GroupsManager.connect / connectAll (inbound transport)", () => {
         ),
       ).toBe(true);
     }
-    const key = `${bytesToHex(receiver.id)}/delivered-payloads/v1`;
-    const snapshot = async () =>
-      JSON.parse(new TextDecoder().decode((await ingestStore.getItem(key))!));
+    const snapshot = () => deliveredEvidence(receiver.id);
     const restart = async () => {
       inviteeClient.groups.unload(receiver.id);
       const client = new MarmotClient({
-        groupStateStore: memberStore,
-        ingestStateStore: ingestStore,
-        rewindStore,
-        historyFactory,
-        keyPackageStore: new InMemoryKeyValueStore<StoredKeyPackage>(),
+        database: memberStorage,
         signer: inviteeAccount.signer,
         network: mockNetwork,
       });
@@ -776,47 +837,38 @@ describe("GroupsManager.connect / connectAll (inbound transport)", () => {
     async (boundary) => {
       const { receiver, winningEvent, rumors, snapshot, restart } =
         await losingDeliveries(["one", "two", "three"]);
-      expect((await snapshot()).entries).toHaveLength(3);
-      const remove = historyStore.removeItem.bind(historyStore);
+      expect((await snapshot()).evidence).toHaveLength(3);
       let calls = 0;
-      let pendingBeforeRemoval = 0;
-      const failure = vi
-        .spyOn(historyStore, "removeItem")
-        .mockImplementation(async (key) => {
+      const restoreRemoval = interceptMessages(receiver.database, {
+        delete: async (_id, remove) => {
           calls++;
-          if (calls > (boundary === "first invalidation" ? 1 : 2))
+          if (calls >= (boundary === "first invalidation" ? 1 : 3))
             throw new Error("interrupted cleanup");
-          // Every obligation must already be durable before the first history removal.
-          if (calls === 1)
-            pendingBeforeRemoval = (await snapshot()).pending.length;
-          await remove(key);
-        });
-      const iterator = receiver.ingest([winningEvent]);
-      while (true) {
-        const result = await iterator.next();
-        if (result.done) throw new Error("expected invalidation");
-        if (result.value.kind === "invalidated") break;
-      }
-      await iterator.return(undefined);
-      expect(pendingBeforeRemoval).toBe(3);
+          return remove();
+        },
+      });
+      // Every retraction shares the branch switch's transaction, so an
+      // interruption at any removal rolls the whole batch back.
+      await expect(
+        (async () => {
+          for await (const result of receiver.ingest([winningEvent]))
+            void result;
+        })(),
+      ).rejects.toThrow("interrupted cleanup");
       const saved = await snapshot();
-      expect(saved.entries).toHaveLength(0);
-      expect(saved.pending).toHaveLength(
-        boundary === "first invalidation" ? 2 : 1,
+      expect(saved.evidence).toHaveLength(3);
+      expect([...saved.messages].sort()).toEqual(
+        rumors.map((rumor) => rumor.id).sort(),
       );
-      expect(await receiver.history.queryRumors({})).toHaveLength(
-        saved.pending.length,
-      );
-      expect(
-        saved.pending.every((entry: { rumorId: string }) =>
-          rumors.some((rumor) => rumor.id === entry.rumorId),
-        ),
-      ).toBe(true);
-      failure.mockRestore();
+      for (const rumor of rumors) expect(await saved.support(rumor.id)).toBe(1);
+      restoreRemoval();
       const restored = await restart();
+      for await (const result of restored.ingest([winningEvent])) void result;
       await restored.reconverge();
-      expect(await restored.history.queryRumors({})).toEqual([]);
-      expect((await snapshot()).pending).toEqual([]);
+      expect(await restored.store.getTimeline({})).toEqual([]);
+      const cleaned = await snapshot();
+      expect(cleaned.evidence).toEqual([]);
+      expect(cleaned.messages).toEqual([]);
     },
   );
 
@@ -834,19 +886,8 @@ describe("GroupsManager.connect / connectAll (inbound transport)", () => {
         ["same inner rumor"],
         path !== "restored winning",
       );
-      const removal = path.startsWith("restored")
-        ? vi
-            .spyOn(receiver.history, "removeMessage")
-            .mockRejectedValue(new Error("offline"))
-        : undefined;
-      const restoration =
-        path === "restored shared"
-          ? vi
-              .spyOn(receiver.history, "saveMessage")
-              .mockRejectedValue(new Error("offline"))
-          : undefined;
       const removed = vi.fn();
-      receiver.history.on("removed", removed);
+      const subscription = receiver.store.remove$.subscribe(removed);
       const invalidated: DispositionedIngestResult[] = [];
       for await (const result of receiver.ingest([winningEvent]))
         if (result.kind === "invalidated") invalidated.push(result);
@@ -856,65 +897,78 @@ describe("GroupsManager.connect / connectAll (inbound transport)", () => {
         transportId: expect.any(String),
       });
       if (path === "restored winning") await winningDelivery(rumors[0]);
-      if (path.startsWith("restored"))
-        expect((await snapshot()).pending).toHaveLength(1);
-      expect(
-        (await snapshot()).entries.some(
-          (entry: { rumorId: string }) => entry.rumorId === rumors[0].id,
-        ),
-      ).toBe(true);
-      removal?.mockRestore();
-      restoration?.mockRestore();
+      // Canonical support keeps the rumor's row across restart.
+      expect(await (await snapshot()).support(rumors[0].id)).toBeGreaterThan(0);
+      expect((await snapshot()).messages).toEqual([rumors[0].id]);
       const restored = await restart();
       await restored.reconverge();
-      expect(await restored.history.queryRumors({})).toEqual([rumors[0]]);
-      expect((await snapshot()).pending).toEqual([]);
-      expect(await receiver.history.queryRumors({})).toEqual([rumors[0]]);
-      expect(removed).not.toHaveBeenCalled();
+      expect(await restored.store.getTimeline({})).toEqual([rumors[0]]);
+      expect((await snapshot()).messages).toEqual([rumors[0].id]);
+      expect(await receiver.store.getTimeline({})).toEqual([rumors[0]]);
+      expect(removed).toHaveBeenCalledTimes(
+        path === "restored winning" ? 1 : 0,
+      );
+      subscription.unsubscribe();
     },
   );
 
   it.each(["destroy", "manager destroy", "leave"])(
-    "%s purges plaintext delivery and pending evidence without touching another group",
+    "%s purges plaintext delivery evidence and messages without touching another group",
     async (path) => {
-      const { receiver, winningEvent, snapshot } = await losingDeliveries([
+      const { receiver, snapshot } = await losingDeliveries([
         "private ledger content",
       ]);
-      const removal = vi
-        .spyOn(receiver.history, "removeMessage")
-        .mockRejectedValue(new Error("offline"));
-      for await (const result of receiver.ingest([winningEvent])) void result;
-      expect((await snapshot()).pending).toHaveLength(1);
-      removal.mockRestore();
-      const unrelated = `other-group/delivered-payloads/v1`;
-      await ingestStore.setItem(unrelated, new Uint8Array([42]));
-      const id = bytesToHex(receiver.id);
+      expect((await snapshot()).evidence).toHaveLength(1);
+      expect((await snapshot()).messages).toHaveLength(1);
+      const unrelated = await openGroup(memberStorage, "ff".repeat(32));
+      const foreign: DeliveryRow = {
+        id: "foreign",
+        rumorId: "r",
+        stateTag: "aa".repeat(32),
+        epoch: 0,
+        transportId: "bb".repeat(32),
+        createdAt: 0,
+        evidence: {
+          envelope: {
+            id: "bb".repeat(32),
+            pubkey: "cc".repeat(32),
+            created_at: 0,
+            kind: 445,
+            tags: [],
+            content: "",
+            sig: "dd".repeat(64),
+          },
+          message: Uint8Array.of(42),
+          payload: Uint8Array.of(42),
+        },
+      };
+      await unrelated.transaction((tx) => tx.deliveries.put(foreign));
       if (path === "leave") await inviteeClient.groups.leave(receiver.id);
       else if (path === "manager destroy")
         await inviteeClient.groups.destroy(receiver.id);
       else await receiver.destroy();
       await receiver.destroy(); // Repeat cleanup is safe.
       await receiver.save(true); // Stale references must not recreate the group.
-      expect(
-        (await ingestStore.keys()).filter((key: string) =>
-          key.startsWith(`${id}/`),
-        ),
-      ).toEqual([]);
-      expect(await ingestStore.getItem(unrelated)).toEqual(
-        new Uint8Array([42]),
+      // Leaving keeps only the account row, so the departure stays visible.
+      const left = path === "leave";
+      expect(await groupIsGone(receiver.id, left ? "left" : undefined)).toBe(
+        true,
       );
-      expect(await memberStore.getItem(id)).toBeNull();
-      expect(await receiver.history.queryRumors({})).toEqual([]);
+      expect(await unrelated.deliveries.withEvidence()).toEqual([foreign]);
+      expect(await receiver.store.getTimeline({})).toEqual([]);
       const restarted = new MarmotClient({
-        groupStateStore: memberStore,
-        ingestStateStore: ingestStore,
-        rewindStore,
-        historyFactory,
-        keyPackageStore: new InMemoryKeyValueStore<StoredKeyPackage>(),
+        database: memberStorage,
         signer: inviteeAccount.signer,
         network: mockNetwork,
       });
-      await expect(restarted.groups.get(receiver.id)).rejects.toThrow();
+      await expect(restarted.groups.get(receiver.id)).rejects.toThrow(
+        left ? /was left/ : /not found/,
+      );
+      expect(await restarted.groups.listIds()).not.toContainEqual(receiver.id);
+      if (left) {
+        await restarted.groups.destroy(receiver.id);
+        expect(await groupIsGone(receiver.id)).toBe(true);
+      }
     },
   );
 
@@ -926,27 +980,33 @@ describe("GroupsManager.connect / connectAll (inbound transport)", () => {
       for await (const result of receiver.ingest([winningEvent])) void result;
       const entered = deferred();
       const release = deferred();
+      const gate = async () => {
+        entered.resolve();
+        await release.promise;
+      };
       if (boundary === "history") {
-        const set = historyStore.setItem.bind(historyStore);
-        vi.spyOn(historyStore, "setItem").mockImplementation(
-          async (key, value) => {
-            entered.resolve();
-            await release.promise;
-            return set(key, value);
+        interceptMessages(receiver.database, {
+          put: async (_id, write) => {
+            await gate();
+            return write();
           },
-        );
+        });
       } else {
-        const ledgerStore: GenericKeyValueStore<Uint8Array> = ingestStore;
-        const set = ledgerStore.setItem.bind(ledgerStore);
-        vi.spyOn(ledgerStore, "setItem").mockImplementation(
-          async (key: string, value: Uint8Array) => {
-            if (key.endsWith("/delivered-payloads/v1")) {
-              entered.resolve();
-              await release.promise;
-            }
-            return set(key, value);
-          },
-        );
+        const transaction: MarmotGroupDatabase["transaction"] =
+          receiver.database.transaction.bind(receiver.database);
+        receiver.database.transaction = (fn) =>
+          transaction((tx) =>
+            fn({
+              ...tx,
+              deliveries: {
+                ...tx.deliveries,
+                put: async (row) => {
+                  await gate();
+                  return tx.deliveries.put(row);
+                },
+              },
+            }),
+          );
       }
       const work = winningDelivery(rumors[0]);
       await entered.promise;
@@ -954,23 +1014,18 @@ describe("GroupsManager.connect / connectAll (inbound transport)", () => {
       release.resolve();
       await work;
       await destruction;
-      expect(
-        (await ingestStore.keys()).filter((key: string) =>
-          key.startsWith(`${bytesToHex(receiver.id)}/`),
-        ),
-      ).toEqual([]);
-      expect(await memberStore.getItem(bytesToHex(receiver.id))).toBeNull();
-      expect(await receiver.history.queryRumors({})).toEqual([]);
+      expect(await groupIsGone(receiver.id)).toBe(true);
+      expect(await receiver.store.getTimeline({})).toEqual([]);
       for await (const result of receiver.ingest([])) void result;
       await receiver.reconverge();
-      expect(await memberStore.getItem(bytesToHex(receiver.id))).toBeNull();
+      expect(await groupIsGone(receiver.id)).toBe(true);
     },
   );
 
   /** Admin creates a group and the invitee joins it. */
   async function adminAndInvitee(): Promise<{
     adminGroup: MarmotGroup;
-    inviteeGroup: MarmotGroup<GroupRumorHistory>;
+    inviteeGroup: MarmotGroup;
   }> {
     const adminPubkey = await adminAccount.signer.getPublicKey();
     const inviteePubkey = await inviteeAccount.signer.getPublicKey();
@@ -1005,7 +1060,7 @@ describe("GroupsManager.connect / connectAll (inbound transport)", () => {
     const inviteePubkey = await inviteeAccount.signer.getPublicKey();
 
     // Awaiting connect() guarantees the live subscription is installed.
-    const handle = await adminClient.groups.connect(adminGroup.id);
+    await adminClient.groups.connect(adminGroup.id);
     const received = nextMessage(adminGroup);
 
     await inviteeClient.groups.send(
@@ -1014,7 +1069,7 @@ describe("GroupsManager.connect / connectAll (inbound transport)", () => {
     );
 
     expect((await received).content).toBe("live!");
-    handle.unsubscribe();
+    adminClient.groups.disconnect(adminGroup.id);
   });
 
   it("backfills already-published messages on connect", async () => {
@@ -1028,18 +1083,18 @@ describe("GroupsManager.connect / connectAll (inbound transport)", () => {
     );
 
     const received = nextMessage(adminGroup);
-    const handle = await adminClient.groups.connect(adminGroup.id);
+    await adminClient.groups.connect(adminGroup.id);
 
     expect((await received).content).toBe("backfilled");
-    handle.unsubscribe();
+    adminClient.groups.disconnect(adminGroup.id);
   });
 
   it("stops delivering after the connection is torn down", async () => {
     const { adminGroup, inviteeGroup } = await adminAndInvitee();
     const inviteePubkey = await inviteeAccount.signer.getPublicKey();
 
-    const handle = await adminClient.groups.connect(adminGroup.id);
-    handle.unsubscribe();
+    await adminClient.groups.connect(adminGroup.id);
+    adminClient.groups.disconnect(adminGroup.id);
 
     let delivered = false;
     adminGroup.once("applicationMessage", () => {
@@ -1057,13 +1112,13 @@ describe("GroupsManager.connect / connectAll (inbound transport)", () => {
     expect(delivered).toBe(false);
   });
 
-  it("connectAll delivers to already-loaded groups and stops on unsubscribe", async () => {
+  it("connectAll delivers to already-loaded groups and disconnectAll stops it", async () => {
     const { adminGroup, inviteeGroup } = await adminAndInvitee();
     const inviteePubkey = await inviteeAccount.signer.getPublicKey();
 
-    const handle = adminClient.groups.connectAll();
-    // Give connectAll's async per-group connect a tick to install subscriptions.
-    await new Promise((resolve) => setTimeout(resolve, 20));
+    adminClient.groups.connectAll();
+    // connect() on a live group resolves once its subscription is open.
+    await adminClient.groups.connect(adminGroup.id);
 
     const received = nextMessage(adminGroup);
     await inviteeClient.groups.send(
@@ -1074,6 +1129,7 @@ describe("GroupsManager.connect / connectAll (inbound transport)", () => {
     );
     expect((await received).content).toBe("via-connectAll");
 
-    handle.unsubscribe();
+    adminClient.groups.disconnectAll();
+    expect(adminClient.groups.live).toEqual([]);
   });
 });

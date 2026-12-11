@@ -1,0 +1,182 @@
+name: Release binaries
+
+# Compiles standalone executables of the CLI (`marmots`, `marmotsd`) and the
+# terminal chat app (`marmots-tui`) on each OS and attaches them, with a
+# SHA256SUMS file, to the GitHub release for the tag. Asset names carry no
+# version (`<bin>-<os>-<arch>[.exe]`), so `releases/latest/download/<asset>`
+# links stay stable.
+#
+# Tags (checked by scripts/app-release.mjs, which also enforces that the apps
+# share the core's major version):
+# release.yml calls this workflow after it has published to npm and created
+# the GitHub release:
+# - `v<version>`: core release; attaches both apps.
+# - `marmots-cli-v<version>` / `marmots-tui-v<version>`: attaches that app.
+# - Push to master, or a manual run without a tag: builds both apps from that
+#   commit, reporting versions like `0.10.0-dev+abc1234`, and keeps them as
+#   workflow artifacts for a day so unreleased changes can be tried.
+# - Manual run with a tag: rebuilds that tag and replaces the assets of its
+#   existing release.
+#
+# OpenTUI embeds a per-platform native library that is only installed for the
+# host, so the TUI cannot be cross-compiled; every target builds on its own OS,
+# which also lets each binary be smoke tested natively.
+
+on:
+  push:
+    branches:
+      - master
+  workflow_call:
+    inputs:
+      tag:
+        description: Release tag to attach the binaries to
+        required: true
+        type: string
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Release tag to rebuild and attach to; leave empty to build the selected ref as workflow artifacts kept for a day
+        required: false
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+
+# A newer push to master replaces a build still running for an older one.
+concurrency:
+  group: release-binaries-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref_type == 'branch' }}
+
+env:
+  RELEASE_TAG: ${{ inputs.tag || '' }}
+
+jobs:
+  plan:
+    name: Plan
+    runs-on: ubuntu-24.04
+    outputs:
+      tag: ${{ env.RELEASE_TAG }}
+      ref: ${{ env.RELEASE_TAG && format('refs/tags/{0}', env.RELEASE_TAG) || github.sha }}
+      kind: ${{ steps.plan.outputs.kind }}
+      apps: ${{ steps.plan.outputs.apps }}
+      suffix: ${{ steps.plan.outputs.suffix }}
+    steps:
+      - name: Checkout Repo
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ env.RELEASE_TAG && format('refs/tags/{0}', env.RELEASE_TAG) || github.sha }}
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: 24
+
+      # Builds that are not a release report e.g. 0.10.0-dev+abc1234.
+      - name: Check versions and tag
+        id: plan
+        run: |
+          node scripts/app-release.mjs --tag "$RELEASE_TAG"
+          suffix=""
+          [ -n "$RELEASE_TAG" ] || suffix="-dev+$(git rev-parse --short=7 HEAD)"
+          echo "suffix=$suffix" >> "$GITHUB_OUTPUT"
+
+  build:
+    name: Build ${{ matrix.target }}
+    needs: plan
+    runs-on: ${{ matrix.runner }}
+    # Windows defaults to PowerShell, where "$VERSION_SUFFIX" is not the
+    # environment variable; use bash everywhere.
+    defaults:
+      run:
+        shell: bash
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            target: linux-x64
+          - runner: ubuntu-24.04-arm
+            target: linux-arm64
+          - runner: macos-15
+            target: darwin-arm64
+          - runner: macos-15-intel
+            target: darwin-x64
+          - runner: windows-2025
+            target: windows-x64
+    steps:
+      - name: Checkout Repo
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.plan.outputs.ref }}
+          submodules: recursive
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v6
+        with:
+          version: 10
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: "pnpm"
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.5
+
+      - name: Install Dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Build library and CLI
+        run: pnpm build:cli
+
+      - name: Compile binaries
+        env:
+          VERSION_SUFFIX: ${{ needs.plan.outputs.suffix }}
+        run: bun run scripts/compile-binaries.ts --outdir release-binaries --apps "${{ needs.plan.outputs.apps }}" --version-suffix "$VERSION_SUFFIX"
+
+      - name: Smoke test
+        env:
+          VERSION_SUFFIX: ${{ needs.plan.outputs.suffix }}
+        run: bun run scripts/smoke-binaries.ts --dir release-binaries --version-suffix "$VERSION_SUFFIX"
+
+      - name: Upload binaries
+        uses: actions/upload-artifact@v7
+        with:
+          name: binaries-${{ matrix.target }}
+          path: release-binaries/
+          if-no-files-found: error
+          retention-days: ${{ needs.plan.outputs.tag && 7 || 1 }}
+
+  release:
+    name: Attach to release
+    needs: [plan, build]
+    if: needs.plan.outputs.tag != ''
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write # For uploading release assets
+    concurrency: release-binaries-${{ needs.plan.outputs.tag }}
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      GH_REPO: ${{ github.repository }}
+      TAG: ${{ needs.plan.outputs.tag }}
+    steps:
+      - name: Download binaries
+        uses: actions/download-artifact@v8
+        with:
+          pattern: binaries-*
+          path: release-binaries
+          merge-multiple: true
+
+      - name: Write checksums
+        working-directory: release-binaries
+        run: |
+          rm -f SHA256SUMS
+          sha256sum -- * > SHA256SUMS
+          cat SHA256SUMS
+
+      - name: Upload to release
+        run: gh release upload "$TAG" release-binaries/* --clobber

@@ -56,9 +56,15 @@ import {
   ADDRESSABLE_KEY_PACKAGE_KIND,
   GROUP_EVENT_KIND,
 } from "../../core/protocol.js";
-import type { StoredKeyPackage } from "../key-package-manager.js";
-import { InMemoryKeyValueStore } from "../../extra/in-memory-key-value-store.js";
-import type { GenericKeyValueStore } from "../../utils/key-value.js";
+import {
+  memoryDatabase,
+  memoryGroupDatabase,
+} from "../../__tests__/helpers/database.js";
+import type {
+  GroupTransaction,
+  MarmotDatabase,
+  MarmotGroupDatabase,
+} from "../storage/database/types.js";
 import { MockNetwork } from "../../__tests__/helpers/mock-network.js";
 import { MarmotGroupEngine } from "../../engine/group-engine.js";
 import type { ProposalContext } from "../../engine/types.js";
@@ -67,40 +73,45 @@ import { defaultProposalTypes, type Proposal } from "ts-mls";
 const RELAYS = ["wss://mock-relay.test"];
 
 /**
- * Wraps an {@link InMemoryKeyValueStore} to record every `setItem` value
- * before delegating — used by Tests 4-5 to attribute the write count to
- * `GroupFactory` alone, independent of registry tracking.
+ * A group database that records every canonical group-state value written
+ * (the group record's `state`) before applying it — used by Tests 4-5 to attribute the
+ * write count to `GroupFactory` alone, independent of registry tracking.
  */
-class RecordingKeyValueStore<T> implements GenericKeyValueStore<T> {
-  readonly writes: T[] = [];
-  readonly #inner = new InMemoryKeyValueStore<T>();
+class RecordingStorage {
+  readonly writes: SerializedClientState[] = [];
 
-  async getItem(key: string): Promise<T | null> {
-    return this.#inner.getItem(key);
-  }
+  /** `GroupFactoryOptions.prepare` over a recording group database. */
+  readonly prepare = async () => {
+    const database: MarmotGroupDatabase = memoryGroupDatabase();
+    const transaction = database.transaction.bind(database);
+    database.transaction = <T>(fn: (tx: GroupTransaction) => Promise<T>) =>
+      transaction((tx) =>
+        fn({
+          ...tx,
+          updateGroup: async (update) => {
+            if (update.state) this.writes.push(update.state.slice());
+            return tx.updateGroup(update);
+          },
+        }),
+      );
+    return {
+      database,
+      dropDatabase: async () => {},
+      complete: async () => {},
+      abort: async () => {},
+    };
+  };
+}
 
-  async setItem(key: string, value: T): Promise<T> {
-    this.writes.push(value);
-    return this.#inner.setItem(key, value);
-  }
-
-  async removeItem(key: string): Promise<void> {
-    return this.#inner.removeItem(key);
-  }
-
-  async clear(): Promise<void> {
-    return this.#inner.clear();
-  }
-
-  async keys(): Promise<string[]> {
-    return this.#inner.keys();
-  }
+/** Every group the account database lists, with or without state. */
+async function storedGroups(database: MarmotDatabase) {
+  return database.account.groups.all();
 }
 
 describe("Founding group creation via Welcome (FOUND-01..05; D-01/D-03/D-04/D-08/D-09/D-10/D-12/D-13; R-01/R-04/R-05; CR-01)", () => {
   let mockNetwork: MockNetwork;
   let adminAccount: PrivateKeyAccount<any>;
-  let adminGroupStateStore: InMemoryKeyValueStore<SerializedClientState>;
+  let adminStorage: MarmotDatabase;
   let adminClient: MarmotClient;
   let inviteeAccounts: PrivateKeyAccount<any>[];
   let inviteeClients: MarmotClient[];
@@ -108,10 +119,9 @@ describe("Founding group creation via Welcome (FOUND-01..05; D-01/D-03/D-04/D-08
   beforeEach(() => {
     mockNetwork = new MockNetwork(RELAYS);
     adminAccount = PrivateKeyAccount.generateNew();
-    adminGroupStateStore = new InMemoryKeyValueStore<SerializedClientState>();
+    adminStorage = memoryDatabase();
     adminClient = new MarmotClient({
-      groupStateStore: adminGroupStateStore,
-      keyPackageStore: new InMemoryKeyValueStore<StoredKeyPackage>(),
+      database: adminStorage,
       signer: adminAccount.signer,
       network: mockNetwork,
     });
@@ -123,8 +133,7 @@ describe("Founding group creation via Welcome (FOUND-01..05; D-01/D-03/D-04/D-08
     inviteeClients = inviteeAccounts.map(
       (account, index) =>
         new MarmotClient({
-          groupStateStore: new InMemoryKeyValueStore<SerializedClientState>(),
-          keyPackageStore: new InMemoryKeyValueStore<StoredKeyPackage>(),
+          database: memoryDatabase(),
           signer: account.signer,
           network: mockNetwork,
           clientId: index.toString(16).padStart(64, "0"),
@@ -206,7 +215,7 @@ describe("Founding group creation via Welcome (FOUND-01..05; D-01/D-03/D-04/D-08
           await expect(creation).rejects.toThrow(
             shape === "empty" ? /empty proposal/i : /may only carry Add/,
           );
-          expect(await adminGroupStateStore.keys()).toHaveLength(0);
+          expect(await storedGroups(adminStorage)).toHaveLength(0);
           expect(adminClient.groups.loaded).toHaveLength(0);
           expect(
             mockNetwork.events.filter((e) => e.kind === 1059),
@@ -317,11 +326,9 @@ describe("Founding group creation via Welcome (FOUND-01..05; D-01/D-03/D-04/D-08
 
     // Constructed directly (bypassing GroupsManager/registry) so the write
     // count is attributable to the factory alone.
-    const store = new RecordingKeyValueStore<SerializedClientState>();
+    const store = new RecordingStorage();
     const factory = new GroupFactory({
-      store,
-      ingestStateStore: new InMemoryKeyValueStore(),
-      lifecycleStore: new InMemoryKeyValueStore(),
+      prepare: store.prepare,
       signer: adminAccount.signer,
       network: mockNetwork,
     });
@@ -342,11 +349,9 @@ describe("Founding group creation via Welcome (FOUND-01..05; D-01/D-03/D-04/D-08
     const invitee1Event = await publishKeyPackage(inviteeClients[0]!);
     const invitee2Event = await publishKeyPackage(inviteeClients[1]!);
 
-    const store = new RecordingKeyValueStore<SerializedClientState>();
+    const store = new RecordingStorage();
     const factory = new GroupFactory({
-      store,
-      ingestStateStore: new InMemoryKeyValueStore(),
-      lifecycleStore: new InMemoryKeyValueStore(),
+      prepare: store.prepare,
       signer: adminAccount.signer,
       network: mockNetwork,
     });
@@ -439,7 +444,7 @@ describe("Founding group creation via Welcome (FOUND-01..05; D-01/D-03/D-04/D-08
 
     // A refused founding create leaves no local group: the store holds no
     // keys at all.
-    expect(await adminGroupStateStore.keys()).toHaveLength(0);
+    expect(await storedGroups(adminStorage)).toHaveLength(0);
   });
 
   /**
@@ -552,13 +557,7 @@ describe("Founding group creation via Welcome (FOUND-01..05; D-01/D-03/D-04/D-08
     // unreachable member with a fresh KeyPackage against the now-canonical
     // group (refs/marmot/protocol-core/publish-lifecycle.md lines 66-78).
     const reloadedManager = new GroupsManager({
-      store: adminGroupStateStore,
-      ingestStateStore: new InMemoryKeyValueStore<Uint8Array>(),
-      lifecycleStore: new InMemoryKeyValueStore<Uint8Array>(),
-      ingestPersistence: {
-        kind: "ephemeral",
-        reason: "ingest_state_store_omitted",
-      },
+      database: adminStorage,
       signer: adminAccount.signer,
       network: mockNetwork,
     });
@@ -616,7 +615,7 @@ describe("Founding group creation via Welcome (FOUND-01..05; D-01/D-03/D-04/D-08
     // 0x8009 account-identity proof it carries is signed via signEvent — so
     // nothing MLS-related was ever built, let alone persisted or published.
     expect(signEventSpy).not.toHaveBeenCalled();
-    expect(await adminGroupStateStore.keys()).toHaveLength(0);
+    expect(await storedGroups(adminStorage)).toHaveLength(0);
     expect(adminClient.groups.loaded).toHaveLength(0);
     expect(await adminClient.groups.listIds()).toHaveLength(0);
     expect(createdSpy).not.toHaveBeenCalled();
@@ -629,27 +628,20 @@ describe("Founding group creation via Welcome (FOUND-01..05; D-01/D-03/D-04/D-08
     expect(commitEvents).toHaveLength(0);
   });
 
-  it("Test 14: a founding create driven through a GroupsManager configured with a rewind store binds the supplied history tree before the single save", async () => {
+  it("Test 14: a founding create driven through a GroupsManager binds the supplied history tree to its storage before the single save", async () => {
     const adminPubkey = await adminAccount.signer.getPublicKey();
     const invitee1Event = await publishKeyPackage(inviteeClients[0]!);
     const invitee2Event = await publishKeyPackage(inviteeClients[1]!);
 
-    const rewindStore = new InMemoryKeyValueStore<Uint8Array>();
+    const storage = memoryDatabase();
     const manager = new GroupsManager({
-      store: new InMemoryKeyValueStore<SerializedClientState>(),
-      ingestStateStore: new InMemoryKeyValueStore<Uint8Array>(),
-      lifecycleStore: new InMemoryKeyValueStore<Uint8Array>(),
-      ingestPersistence: {
-        kind: "ephemeral",
-        reason: "ingest_state_store_omitted",
-      },
-      rewindStore,
+      database: storage,
       signer: adminAccount.signer,
       network: mockNetwork,
     });
 
     // Regression pin for the bound-tree requirement: if the founding
-    // engine's supplied GroupHistoryTree were not bound to the rewind store
+    // engine's supplied GroupHistoryTree were not bound to storage
     // before the single save() runs, its history.flush() would throw here.
     await expect(
       manager.create("Founding via manager", {
@@ -659,7 +651,10 @@ describe("Founding group creation via Welcome (FOUND-01..05; D-01/D-03/D-04/D-08
       }),
     ).resolves.toBeDefined();
 
-    expect((await rewindStore.keys()).length).toBeGreaterThan(0);
+    const group = manager.loaded[0]!;
+    const stored = await storage.groups.open(group.idStr);
+    expect((await stored.group()).historyRoot).toBeDefined();
+    expect(await stored.history.nodes()).not.toHaveLength(0);
   });
 
   it("Test 15 (CR-01 scope): a solo create without relays — invitees omitted or empty — is still allowed and stays at epoch 0", async () => {

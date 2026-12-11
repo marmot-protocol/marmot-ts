@@ -1,5 +1,5 @@
 /** @module @category Client - Group Images */
-import { base64urlnopad } from "@scure/base";
+import { base64, base64urlnopad } from "@scure/base";
 import {
   finalizeEvent,
   verifyEvent,
@@ -9,6 +9,10 @@ import { sha256 } from "@noble/hashes/sha2.js";
 import { bytesToHex } from "@noble/hashes/utils.js";
 import type { GroupBlossomImagePresent } from "../../core/components/blossom-image.js";
 import { rejectNonRoutableHost } from "../../core/components/host-safety.js";
+import {
+  encodeBlossomAuthorization,
+  type BlossomAuthEncoding,
+} from "./media-blob-transport.js";
 
 export interface GroupImageTransportRequest {
   url: string;
@@ -202,9 +206,15 @@ export function normalizeGroupImageEndpoint(value: string): string {
   }
 }
 
+/**
+ * Sign the image-scoped upload authorization. `base64` (standard, padded) is
+ * what deployed Blossom servers decode; `base64url` (unpadded) is the BUD-11
+ * form for servers that only accept that.
+ */
 export function createGroupImageUploadAuthorization(
   endpoint: string,
   metadata: GroupBlossomImagePresent,
+  encoding: BlossomAuthEncoding = "base64",
 ): string {
   endpoint = normalizeGroupImageEndpoint(endpoint);
   const now = Math.floor(Date.now() / 1000);
@@ -222,7 +232,16 @@ export function createGroupImageUploadAuthorization(
     },
     metadata.imageUploadKey,
   );
-  return `Nostr ${base64urlnopad.encode(new TextEncoder().encode(JSON.stringify(event)))}`;
+  return encodeBlossomAuthorization(event, encoding);
+}
+
+/** Strictly decode either canonical header encoding (padded base64 or unpadded base64url). */
+function decodeAuthorizationToken(token: string): Uint8Array {
+  try {
+    return base64.decode(token);
+  } catch {
+    return base64urlnopad.decode(token);
+  }
 }
 
 /** Reject changed or broadened image credentials before any external contact. */
@@ -251,12 +270,12 @@ export function validateGroupImageUploadRequest(
       bytesToHex(sha256(request.body)) !== hash ||
       !authorization ||
       authorization.length > 8192 ||
-      !/^Nostr [A-Za-z0-9_-]+$/.test(authorization)
+      !/^Nostr (?:[A-Za-z0-9+/]+={0,2}|[A-Za-z0-9_-]+)$/.test(authorization)
     )
       throw new Error();
     const event: NostrEvent = JSON.parse(
       new TextDecoder("utf-8", { fatal: true }).decode(
-        base64urlnopad.decode(authorization.slice(6)),
+        decodeAuthorizationToken(authorization.slice(6)),
       ),
     );
     const now = Math.floor(Date.now() / 1000);

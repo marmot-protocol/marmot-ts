@@ -22,22 +22,17 @@ yarn add @internet-privacy/marmot-ts applesauce-core
 
 The examples import Nostr types from `applesauce-core`. marmot-ts depends on it already, but strict package managers such as pnpm only let your app import packages it lists itself, so add it alongside marmot-ts (use the same major version marmot-ts depends on).
 
-## Create stores
+## Create a database
 
-The client persists MLS group state and key package private material in key/value stores that you provide. The in-memory store is fine for trying things out:
+The client persists MLS group state, message history, key package private material and invites in a database you provide: one account database plus one database per group. The in-memory database is fine for trying things out:
 
 ```typescript
-import type {
-  SerializedClientState,
-  StoredKeyPackage,
-} from "@internet-privacy/marmot-ts";
-import { InMemoryKeyValueStore } from "@internet-privacy/marmot-ts/extra";
+import { memoryDatabase } from "@internet-privacy/marmot-ts";
 
-const groupStateStore = new InMemoryKeyValueStore<SerializedClientState>();
-const keyPackageStore = new InMemoryKeyValueStore<StoredKeyPackage>();
+const database = memoryDatabase();
 ```
 
-Production apps need durable stores for these and the optional stores. See [Storage](/client/storage).
+Production apps use a durable adapter such as `indexedDBDatabase()` from `@internet-privacy/marmot-ts/databases/indexeddb` or `sqliteDatabase()` from `@internet-privacy/marmot-ts/databases/sqlite`. See [Storage](/client/storage).
 
 ## Connect to relays
 
@@ -89,8 +84,7 @@ if (!clientId) {
 const client = new MarmotClient({
   signer, // applesauce EventSigner with nip44 support
   network,
-  groupStateStore,
-  keyPackageStore,
+  database,
   clientId,
 });
 
@@ -183,7 +177,7 @@ await client.groups.send(group.id, createApplicationMessageIntent(rumor));
 
 ## Receive messages
 
-`connectAll()` backfills and subscribes every loaded group, including groups created or joined later. Decrypted messages arrive as `applicationMessage` events:
+`connectAll()` makes every loaded group live: it backfills and subscribes each one, including groups created or joined later. To keep only some groups live, use `connect()` and `disconnect()` per group instead ([Groups](/client/groups#keep-groups-live)). Decrypted messages arrive as `applicationMessage` events:
 
 ```typescript
 import { deserializeApplicationData } from "@internet-privacy/marmot-ts";
@@ -193,8 +187,8 @@ group.on("applicationMessage", (data) => {
   console.log(`${message.pubkey}: ${message.content}`);
 });
 
-// Start once at app startup; call groupSync.unsubscribe() on shutdown
-const groupSync = client.groups.connectAll();
+// Start once at app startup; call client.groups.disconnectAll() on shutdown
+client.groups.connectAll();
 ```
 
 See [Messages](/client/messages) for custom message kinds and ingest results.
@@ -213,7 +207,7 @@ for await (const invites of client.watchInvites()) {
     const preview = await client.previewWelcome(invite);
     console.log(`Invited to ${preview.group?.name ?? "a group"}`);
 
-    const { group } = await client.joinGroupFromWelcome({
+    const { group, replacementKeyPackage } = await client.joinGroupFromWelcome({
       welcomeRumor: invite,
     });
     await client.invites.markAsRead(invite.id);
@@ -221,11 +215,9 @@ for await (const invites of client.watchInvites()) {
     // Post-join: rotate leaf key material for forward secrecy
     await group.selfUpdate();
 
-    // Replace the consumed key package
-    for (const kp of await client.keyPackages.list()) {
-      if (kp.used) await client.keyPackages.rotate(kp.keyPackageRef);
-    }
-    await client.keyPackages.ensurePublished({ relays: outboxRelays });
+    // Joining replaces the consumed key package; publish one if that failed
+    if (!replacementKeyPackage)
+      await client.keyPackages.ensurePublished({ relays: outboxRelays });
   }
 }
 ```

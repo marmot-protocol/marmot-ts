@@ -11,7 +11,7 @@ import {
   type Welcome,
   wireformats,
 } from "ts-mls";
-import { decodeContent, encodeContent } from "../utils/encoding.js";
+import { decodeBase64Content, encodeBase64Content } from "../utils/encoding.js";
 import { unixNow } from "../utils/nostr.js";
 import { getListTag, getSingletonTagValue } from "../utils/tag-cardinality.js";
 import { WELCOME_EVENT_KIND } from "./protocol.js";
@@ -69,7 +69,7 @@ export function createWelcomeRumor({
     welcome,
   };
   const serializedWelcome = encode(mlsMessageEncoder, mlsMessage);
-  const content = encodeContent(serializedWelcome, "base64");
+  const content = encodeBase64Content(serializedWelcome);
 
   // No `encoding` tag: the spec forbids it and content is always standard
   // base64 (transports/nostr.md "Transport byte encoding"). The `e` tag is
@@ -164,7 +164,7 @@ export function getWelcome(event: Rumor): Welcome {
     );
 
   // Content is always standard base64; the spec forbids an `encoding` tag.
-  const content = decodeContent(event.content, "base64");
+  const content = decodeBase64Content(event.content);
   const mlsMessage = decode(mlsMessageDecoder, content);
   if (!mlsMessage) throw new Error("Failed to decode welcome message");
   if (mlsMessage.wireformat !== wireformats.mls_welcome)

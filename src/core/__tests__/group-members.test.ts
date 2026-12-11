@@ -13,7 +13,6 @@ import { describe, expect, it } from "vitest";
 import { createCredential } from "../credential.js";
 import { bytesEqual } from "../components/bytes.js";
 import {
-  getGroupMembers,
   getGroupMemberPubkeys,
   getPubkeyLeafNodeIndexes,
   getPubkeyLeafNodes,
@@ -39,17 +38,19 @@ function fakeClientState(credentials: Credential[]): ClientState {
   } as unknown as ClientState;
 }
 
-describe("getGroupMembers", () => {
+describe("getGroupMemberPubkeys", () => {
   it("returns the nostr pubkey of every basic-credential leaf", () => {
     const state = fakeClientState([
       createCredential(VALID_A),
       createCredential(VALID_D),
     ]);
-    expect(getGroupMembers(state).sort()).toEqual([VALID_A, VALID_D].sort());
+    expect(getGroupMemberPubkeys(state).sort()).toEqual(
+      [VALID_A, VALID_D].sort(),
+    );
   });
 
   /**
-   * WR-15 regression: `getGroupMembers` filtered on `credentialType` but not
+   * WR-15 regression: `getGroupMemberPubkeys` filtered on `credentialType` but not
    * on identity validity, so a basic credential carrying a non-32-byte
    * identity made `getCredentialPubkey` throw and took the whole enumeration
    * with it.
@@ -58,7 +59,7 @@ describe("getGroupMembers", () => {
    * applied rewind — AFTER `#setState(resolution.winnerTip)` has already
    * advanced canonical state — so a throw escaping there abandons the rewind
    * before `GroupSession.ingest` can persist it.
-   * `marmotAuthService.validateCredential` gates identities on the inbound
+   * `marmotAuthService.validateCredentialBatch` gates identities on the inbound
    * path, but a state hydrated from a Welcome or a `ratchet_tree` extension is
    * not covered by that gate.
    */
@@ -71,29 +72,19 @@ describe("getGroupMembers", () => {
     ]);
 
     // Does not throw, and reports exactly the well-formed members.
-    expect(() => getGroupMembers(state)).not.toThrow();
-    expect(getGroupMembers(state).sort()).toEqual([VALID_A, VALID_D].sort());
+    expect(() => getGroupMemberPubkeys(state)).not.toThrow();
+    expect(getGroupMemberPubkeys(state).sort()).toEqual(
+      [VALID_A, VALID_D].sort(),
+    );
   });
 
   it("returns an empty list rather than throwing when every leaf is malformed", () => {
     const state = fakeClientState([malformedBasicCredential(16)]);
-    expect(getGroupMembers(state)).toEqual([]);
+    expect(getGroupMemberPubkeys(state)).toEqual([]);
   });
 });
 
 describe("canonical member and byte helpers", () => {
-  it("exposes getGroupMemberPubkeys with a compatible legacy alias", () => {
-    const state = fakeClientState([
-      createCredential(VALID_A),
-      createCredential(VALID_D),
-    ]);
-
-    expect(getGroupMemberPubkeys(state).sort()).toEqual(
-      [VALID_A, VALID_D].sort(),
-    );
-    expect(getGroupMembers(state)).toEqual(getGroupMemberPubkeys(state));
-  });
-
   it("compares optional byte arrays with exact shared semantics", () => {
     expect(bytesEqual(undefined, undefined)).toBe(true);
     expect(bytesEqual(undefined, new Uint8Array())).toBe(false);

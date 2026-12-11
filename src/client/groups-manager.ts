@@ -6,6 +6,29 @@ import { bytesToHex } from "@noble/hashes/utils.js";
 import { EventSigner } from "applesauce-core";
 import { hexToBytes, type NostrEvent } from "applesauce-core/helpers";
 import { EventEmitter } from "eventemitter3";
+import type { MediaCacheBackend } from "./media/media-cache.js";
+import { memoryMediaCache } from "./media/memory.js";
+import { MediaCacheStore } from "./media/store.js";
+import {
+  BehaviorSubject,
+  combineLatest,
+  defer,
+  distinctUntilChanged,
+  EMPTY,
+  filter,
+  finalize,
+  firstValueFrom,
+  map,
+  merge,
+  Observable,
+  of,
+  repeat,
+  retry,
+  startWith,
+  Subject,
+  switchMap,
+  takeUntil,
+} from "rxjs";
 import {
   CiphersuiteImpl,
   ClientState,
@@ -15,10 +38,7 @@ import {
   type GroupInfo,
   Welcome,
 } from "ts-mls";
-import {
-  getNostrGroupIdHex,
-  SerializedClientState,
-} from "../core/client-state.js";
+import { getNostrGroupIdHex } from "../core/client-state.js";
 import type { MarmotGroupInfo } from "../core/client-state.js";
 import { GROUP_EVENT_KIND } from "../core/protocol.js";
 import { marmotAuthService } from "../core/auth-service.js";
@@ -29,14 +49,9 @@ import type { IngestionPoolOptions } from "../engine/ingestion-pool.js";
 import type { AuditContextOptions, AuditSink } from "../audit/index.js";
 import { logger } from "../utils/debug.js";
 import { hasAck } from "../utils/index.js";
-import type { GenericKeyValueStore } from "../utils/key-value.js";
-import type { IngestPersistenceCapability } from "./marmot-client.js";
+import type { MarmotDatabase } from "./storage/database/types.js";
 import { getSingletonTagValue } from "../utils/tag-cardinality.js";
 import {
-  BaseGroupHistory,
-  BaseGroupMedia,
-  GroupHistoryFactory,
-  GroupMediaFactory,
   MarmotGroup,
   GroupTerminalError,
   type GroupDisbandedEvent,
@@ -63,26 +78,25 @@ import {
   GroupImageRequestError,
   validateGroupImageUploadResponse,
 } from "./group/group-image-transport.js";
-import type { WelcomeKeyPackageCandidate } from "./key-package-store.js";
+import type { WelcomeKeyPackageCandidate } from "./storage/key-package-store.js";
 import { GroupFactory, type CreateGroupOptions } from "./group-factory.js";
 import {
   DEFAULT_BACKFILL_MAX_PAGES,
   DEFAULT_BACKFILL_PAGE_SIZE,
   DEFAULT_BACKFILL_SLACK_SECONDS,
-  type BackfillProgress,
   type PagedBackfillResult,
-  backfillCursorKey,
-  backfillProgressKey,
-  encodeBackfillCursor,
-  encodeBackfillProgress,
-  fetchPagedBackfill,
+  fetchGroupBackfill,
   nextBackfillCursor,
   oldestCreatedAt,
+} from "./group-backfill.js";
+import {
+  type BackfillProgress,
+  type BackfillUpdate,
   readBackfillCursor,
   readBackfillProgress,
-} from "./group-backfill.js";
-import { GroupRegistry } from "./group-registry.js";
-import { InMemoryKeyValueStore } from "../extra/in-memory-key-value-store.js";
+  updateBackfillRecord,
+} from "./storage/backfill-cursor.js";
+import { GroupRegistry } from "./storage/group-registry.js";
 import type { GroupRuntime } from "./runtime/group-runtime.js";
 import type {
   GroupPublishResult,
@@ -105,6 +119,8 @@ import {
 } from "./verify.js";
 
 const SUBSCRIPTION_ID_CACHE_CAPACITY = 10_000;
+/** Delay before a group whose live subscription ended re-opens its route. */
+const LIVE_ROUTE_RESTART_DELAY_MS = 5_000;
 
 const U64_MAX = (1n << 64n) - 1n;
 
@@ -147,6 +163,10 @@ export class BoundedIdCache {
     return true;
   }
 
+  delete(id: string): void {
+    this.#ids.delete(id);
+  }
+
   add(id: string): void {
     this.#ids.delete(id);
     this.#ids.set(id, undefined);
@@ -158,14 +178,16 @@ export class BoundedIdCache {
 
 const log = logger.extend("GroupsManager");
 
-/** Options for {@link GroupsManager.connect} / {@link GroupsManager.connectAll}. */
+/**
+ * Options for {@link GroupsManager.connect} / {@link GroupsManager.connectAll}.
+ * They apply while the group stays live; to change them, disconnect the group
+ * and connect it again.
+ */
 export interface ConnectOptions {
-  /** Stops intake, including a connection still waiting for backfill. */
-  signal?: AbortSignal;
   /**
-   * Relays to subscribe on when a group carries no relays of its own. A group
-   * with neither its own relays nor a fallback is skipped (it cannot receive,
-   * just as it cannot send).
+   * Relays to subscribe on when a group carries no relays of its own. A live
+   * group with neither its own relays nor a fallback watches nothing until a
+   * commit gives it relays (it cannot receive, just as it cannot send).
    */
   fallbackRelays?: string[];
   /**
@@ -174,11 +196,11 @@ export interface ConnectOptions {
    * skew and late-propagating events. Defaults to 600 (10 minutes).
    */
   backfillSlackSeconds?: number;
-  /** `limit` of each backfill page request. Defaults to 500. */
+  /** Fallback pagination page size. Ignored by network.backfill. Defaults to 500. */
   backfillPageSize?: number;
   /**
-   * Maximum pages fetched from each relay per connect. When a relay hits the
-   * cap the fetched events are still ingested, but its cursor is not
+   * Maximum fallback pages per relay per connect (ignored by network.backfill).
+   * When a relay hits the cap the fetched events are still ingested, but its cursor is not
    * advanced, so the remainder is retried on the next connect. Defaults to 50.
    */
   backfillMaxPages?: number;
@@ -216,30 +238,9 @@ function backfillBounds(options: ConnectOptions | undefined) {
 }
 
 /** Options for creating a new GroupsManager */
-export type GroupsManagerOptions<
-  THistory extends BaseGroupHistory | undefined = undefined,
-  TMedia extends BaseGroupMedia | undefined = undefined,
-> = {
-  /** The backend storing serialized group state bytes */
-  store: GenericKeyValueStore<SerializedClientState>;
-  ingestStateStore: GenericKeyValueStore<Uint8Array>;
-  lifecycleStore: GenericKeyValueStore<Uint8Array>;
-  ingestPersistence: IngestPersistenceCapability;
-  /**
-   * Dedicated backend for the per-group rewind-history blob. When provided, the
-   * convergence rewind window is persisted and survives a restart. Optional.
-   */
-  rewindStore?: GenericKeyValueStore<Uint8Array>;
-  /**
-   * Dedicated backend for the persisted removed-inactive marker (D-12), keyed
-   * by the same group-id hex as {@link store}. When provided, the fact that an
-   * involuntary removal has already been realized survives a restart, so the
-   * `removed` event fires exactly once across process boundaries and a rewind
-   * that supersedes the removal can clear it durably. Optional — when omitted,
-   * realization degrades to in-memory-only (fires once per process, does not
-   * survive a restart).
-   */
-  removedMarkerStore?: GenericKeyValueStore<boolean>;
+export type GroupsManagerOptions = {
+  /** The account database and per-group databases. */
+  database: MarmotDatabase;
   /** The signer used for the clients identity */
   signer: EventSigner;
   /** The nostr relay pool to use for the client */
@@ -250,10 +251,6 @@ export type GroupsManagerOptions<
   auditContext?: AuditContextOptions;
   /** The crypto provider to use for cryptographic operations */
   cryptoProvider?: CryptoProvider;
-  /** Optional group history factory passed to each MarmotGroup instance */
-  historyFactory?: GroupHistoryFactory<THistory>;
-  /** Optional group media factory passed to each MarmotGroup instance */
-  mediaFactory?: GroupMediaFactory<TMedia>;
   /**
    * Convergence policy applied to every group (branch selection + the
    * `maxRewindCommits` rollback horizon). Keep the finite profile-1 default
@@ -268,32 +265,34 @@ export type GroupsManagerOptions<
    */
   ingestionPool?: IngestionPoolOptions;
   /**
-   * Injectable Nostr event verifier gating the 445 `#connectGroup` drain
+   * Injectable Nostr event verifier gating the live groups' 445 drain
    * (SEC-01): every inbound group-message event is verified before it
    * reaches `group.ingest()`. Defaults to applesauce's `verifyEvent`.
    */
   verifyEvent?: VerifyEventMethod;
   /** Maximum admitted image mutations per loaded group, including active work. Default 16. */
   maxPendingImageMutations?: number;
+  /**
+   * Where decrypted media and group images are cached; default
+   * {@link memoryMediaCache} (64 MiB).
+   */
+  mediaCache?: MediaCacheBackend;
 };
 
 /** Events emitted by {@link GroupsManager} */
-export type GroupsManagerEvents<
-  THistory extends BaseGroupHistory | undefined = any,
-  TMedia extends BaseGroupMedia | undefined = any,
-> = {
+export type GroupsManagerEvents = {
   /** Emitted after the loaded set or any loaded group snapshot changes. */
   changed: (snapshots: readonly MarmotGroupSnapshot[]) => void;
   /** Emitted when the set of loaded groups changes */
-  updated: (groups: MarmotGroup<THistory, TMedia>[]) => void;
+  updated: (groups: MarmotGroup[]) => void;
   /** Emitted when a group is loaded from the store */
-  loaded: (group: MarmotGroup<THistory, TMedia>) => void;
+  loaded: (group: MarmotGroup) => void;
   /** Emitted when a new group is created */
-  created: (group: MarmotGroup<THistory, TMedia>) => void;
+  created: (group: MarmotGroup) => void;
   /** Emitted when a group is imported from a ClientState object */
-  imported: (group: MarmotGroup<THistory, TMedia>) => void;
+  imported: (group: MarmotGroup) => void;
   /** Emitted when a group is joined */
-  joined: (group: MarmotGroup<THistory, TMedia>) => void;
+  joined: (group: MarmotGroup) => void;
   /** Emitted when a group is unloaded */
   unloaded: (groupId: Uint8Array) => void;
   /** Emitted when a group is destroyed */
@@ -310,14 +309,20 @@ export type GroupsManagerEvents<
   /** Emitted once for the selected, durably recorded terminal commit. */
   disbanded: (groupId: Uint8Array, evidence: GroupDisbandedEvent) => void;
   /**
-   * Emitted by a {@link GroupsManager.connect} subscription when a received
+   * Emitted when {@link GroupsManager.loadAll} skips a stored group that failed
+   * to load. The other groups still load; `get()` on this group keeps failing
+   * until its storage is repaired or the group is destroyed.
+   */
+  loadFailed: (groupId: Uint8Array, error: unknown) => void;
+  /**
+   * Emitted by a live group (see {@link GroupsManager.connect}) when a received
    * transport event could not be read (e.g. an epoch beyond the retained
    * rewind horizon). Lets the app surface dropped events instead of the
    * connection loop logging them.
    */
   unreadable: (groupId: Uint8Array, event: NostrEvent) => void;
   /**
-   * Emitted by a {@link GroupsManager.connect} subscription when an inbound
+   * Emitted by a live group (see {@link GroupsManager.connect}) when an inbound
    * kind-445 event is rejected at the trust boundary — before it ever
    * reaches `group.ingest()` — for an invalid signature or a malformed `h`
    * tag (SEC-01/WIRE-02).
@@ -332,7 +337,123 @@ export type GroupsManagerEvents<
     groupId: Uint8Array,
     result: DispositionedIngestResult,
   ) => void;
+  /**
+   * Emitted when a group's live state changes: `true` once
+   * {@link GroupsManager.connect} enables it, `false` when it is disconnected,
+   * unloaded, destroyed, left, removed or disbanded.
+   */
+  liveChanged: (groupId: Uint8Array, live: boolean) => void;
+  /**
+   * Emitted when the transport ended a live group's subscription, or an
+   * attempt to backfill and subscribe failed: `error` is what it failed
+   * with, or undefined when the subscription completed. The group backfills
+   * from its stored cursors and resubscribes after a short delay.
+   */
+  subscriptionEnded: (groupId: Uint8Array, error?: unknown) => void;
 };
+
+/**
+ * The inbound admission queue shared by a group session's live routes: it
+ * serializes ingest batches and remembers trusted event ids.
+ */
+type Admission = {
+  session: GroupSession;
+  tail: Promise<unknown>;
+  seen: BoundedIdCache;
+  /**
+   * Set while an admitted batch's events are not ingested: until every id in
+   * `failedIds` is ingested by a later batch, or for good after a failure
+   * outside ingest (`unrecoverable`).
+   */
+  ingestFailed: boolean;
+  /** Trusted events whose ingest threw; they are retried when seen again. */
+  failedIds: Set<string>;
+  unrecoverable: boolean;
+  /** Live periods holding this admission. */
+  connections: number;
+  pending: number;
+  cleanup: () => void;
+};
+
+/**
+ * The result of draining one admitted batch.
+ */
+type DrainOutcome = {
+  /**
+   * Events that passed the trust boundary: those handed to ingest now and
+   * those an earlier batch for this group already admitted.
+   */
+  trusted: NostrEvent[];
+  /** Whether this or an earlier admitted batch was not fully ingested. */
+  failed: boolean;
+};
+
+/** A group's relays and routing id: where its kind-445 events are found. */
+type GroupRoute = { relays: string[]; h: string };
+
+/** The live state and pipeline of one group instance. */
+type LiveGroup = {
+  readonly group: MarmotGroup;
+  readonly session: GroupSession;
+  /** The live flag: the connect options while live, undefined while not. */
+  readonly live$: BehaviorSubject<ConnectOptions | undefined>;
+  /** Whether the current route is backfilled and subscribed. */
+  readonly open$: BehaviorSubject<boolean>;
+  /** Ends the pipeline for good: the group closed, or became terminal. */
+  readonly stop$: Subject<void>;
+  /** The admission held while live. */
+  admission?: Admission;
+};
+
+/**
+ * Emits once after `ms`. Unlike rxjs `timer`, which schedules through
+ * `setInterval`, this uses `setTimeout`.
+ */
+function after(ms: number): Observable<void> {
+  return new Observable<void>((subscriber) => {
+    const timeout = setTimeout(() => {
+      subscriber.next();
+      subscriber.complete();
+    }, ms);
+    return () => clearTimeout(timeout);
+  });
+}
+
+/** Emits each time `group` emits `event`. */
+function groupEvent$(
+  group: MarmotGroup,
+  event: "stateChanged" | "disposed" | "removed" | "disbanded",
+): Observable<void> {
+  return new Observable<void>((subscriber) => {
+    const next = () => subscriber.next();
+    group.on(event, next);
+    return () => void group.off(event, next);
+  });
+}
+
+/** The route a live group watches, or null when it has none to watch. */
+function groupRoute(
+  group: MarmotGroup,
+  options: ConnectOptions,
+): GroupRoute | null {
+  const relays =
+    (group.relays?.length ? group.relays : options.fallbackRelays) ?? [];
+  if (!relays.length) return null;
+  try {
+    return { relays: [...relays], h: getNostrGroupIdHex(group.state) };
+  } catch {
+    return null; // no nostr routing id
+  }
+}
+
+function sameRoute(a: GroupRoute | null, b: GroupRoute | null): boolean {
+  if (!a || !b) return a === b;
+  return (
+    a.h === b.h &&
+    a.relays.length === b.relays.length &&
+    a.relays.every((relay, index) => relay === b.relays[index])
+  );
+}
 
 /**
  * Orchestrates the lifecycle of {@link MarmotGroup} instances. Delegates
@@ -340,12 +461,10 @@ export type GroupsManagerEvents<
  * construction to an internal `GroupFactory`, layering the public lifecycle events
  * (created/imported/joined/destroyed/left) and the send/ingest facade on top.
  */
-export class GroupsManager<
-  THistory extends BaseGroupHistory | undefined = any,
-  TMedia extends BaseGroupMedia | undefined = any,
-> extends EventEmitter<GroupsManagerEvents<THistory, TMedia>> {
+export class GroupsManager extends EventEmitter<GroupsManagerEvents> {
   /** The backend storing serialized group state bytes */
-  readonly store: GenericKeyValueStore<SerializedClientState>;
+  /** The account database and per-group databases. */
+  readonly database: MarmotDatabase;
   /** The signer used for the clients identity */
   readonly signer: EventSigner;
   /** The nostr relay pool to use for the client */
@@ -353,45 +472,58 @@ export class GroupsManager<
 
   /** Crypto provider for cryptographic operations */
   public cryptoProvider: CryptoProvider;
-  readonly ingestPersistence: IngestPersistenceCapability;
+
+  /**
+   * The media cache shared by `client.media` and group images.
+   *
+   * @internal
+   */
+  readonly mediaStore: MediaCacheStore;
 
   /** Owns the in-memory cache + store hydration. */
-  readonly #registry: GroupRegistry<THistory, TMedia>;
+  readonly #registry: GroupRegistry;
+  readonly #closeController = new AbortController();
   readonly #adoptions = new Map<string, Promise<void>>();
   readonly #maxPendingImageMutations: number;
   readonly #imageMutations = new Map<
     string,
     {
-      group: Promise<MarmotGroup<THistory, TMedia>>;
-      instance?: MarmotGroup<THistory, TMedia>;
+      group: Promise<MarmotGroup>;
+      instance?: MarmotGroup;
       tail: Promise<unknown>;
       pending: number;
     }
   >();
-  readonly #admissions = new Map<
-    string,
-    {
-      tail: Promise<unknown>;
-      seen: BoundedIdCache;
-      /** Set once an admitted batch fails to ingest; never cleared. */
-      ingestFailed: boolean;
-      connections: number;
-      pending: number;
-      cleanup: () => void;
+  readonly #admissions = new Map<string, Admission>();
+  /** Every group with a live pipeline, keyed by group id. */
+  readonly #live = new Map<string, LiveGroup>();
+  /** The options `connectAll()` connects new groups with; unset while off. */
+  #autoConnect?: ConnectOptions;
+
+  /** Ends the live state of a group's (given) session and retires its admission. */
+  #retireConnections(group: MarmotGroup, session?: GroupSession): void {
+    const live = this.#live.get(group.idStr);
+    if (live && live.group === group && (!session || live.session === session))
+      live.stop$.next();
+    const admission = this.#admissions.get(group.idStr);
+    if (admission && (!session || admission.session === session)) {
+      // Retire admission immediately, but let its already-running drain
+      // forward the removal result emitted after the removed lifecycle event.
+      // The drain's cleanup detaches it when the last pending batch settles.
+      if (!admission.pending && !admission.connections) admission.cleanup();
+      if (this.#admissions.get(group.idStr) === admission)
+        this.#admissions.delete(group.idStr);
     }
-  >();
+  }
+
   /** Builds new groups (the identity-signer/ciphersuite consumer). */
-  readonly #factory: GroupFactory<THistory, TMedia>;
+  readonly #factory: GroupFactory;
   /** The injectable event verifier gating the 445 drain (SEC-01). */
   readonly #verifyEvent: VerifyEventMethod;
   /** Holds each group's backfill cursor alongside its ingest state. */
-  readonly #ingestStateStore: GenericKeyValueStore<Uint8Array>;
 
   #snapshot: readonly MarmotGroupSnapshot[] = Object.freeze([]);
-  readonly #snapshotListeners = new Map<
-    MarmotGroup<THistory, TMedia>,
-    () => void
-  >();
+  readonly #snapshotListeners = new Map<MarmotGroup, () => void>();
 
   /** Synchronous UI snapshots of loaded groups; stable until `changed`. No storage reads. */
   get snapshot(): readonly MarmotGroupSnapshot[] {
@@ -409,7 +541,7 @@ export class GroupsManager<
     this.emit("changed", this.#snapshot);
   };
 
-  #trackSnapshots(groups: MarmotGroup<THistory, TMedia>[]): void {
+  #trackSnapshots(groups: MarmotGroup[]): void {
     const live = new Set(groups);
     for (const [group, detach] of this.#snapshotListeners)
       if (!live.has(group)) detach();
@@ -428,7 +560,7 @@ export class GroupsManager<
     this.#refreshSnapshot();
   }
 
-  constructor(options: GroupsManagerOptions<THistory, TMedia>) {
+  constructor(options: GroupsManagerOptions) {
     super();
     const capacity = options.maxPendingImageMutations ?? 16;
     if (!Number.isSafeInteger(capacity) || capacity < 1)
@@ -436,21 +568,18 @@ export class GroupsManager<
         "Image mutation capacity must be a finite positive integer",
       );
     this.#maxPendingImageMutations = capacity;
-    this.store = options.store;
-    this.ingestPersistence = options.ingestPersistence;
+    this.database = options.database;
     this.signer = options.signer;
     this.network = options.network;
     this.cryptoProvider = options.cryptoProvider ?? defaultCryptoProvider;
     this.#verifyEvent = options.verifyEvent ?? defaultVerifyEvent;
-    this.#ingestStateStore =
-      options.ingestStateStore ?? new InMemoryKeyValueStore<Uint8Array>();
+    this.mediaStore = new MediaCacheStore(
+      options.mediaCache ?? memoryMediaCache(),
+    );
 
-    this.#registry = new GroupRegistry<THistory, TMedia>({
-      store: options.store,
-      ingestStateStore: options.ingestStateStore,
-      lifecycleStore: options.lifecycleStore,
-      rewindStore: options.rewindStore,
-      removedMarkerStore: options.removedMarkerStore,
+    this.#registry = new GroupRegistry({
+      database: options.database,
+      mediaStore: this.mediaStore,
       convergencePolicy: options.convergencePolicy,
       ingestionPool: options.ingestionPool,
       signer: options.signer,
@@ -458,16 +587,10 @@ export class GroupsManager<
       audit: options.audit,
       auditContext: options.auditContext,
       cryptoProvider: this.cryptoProvider,
-      historyFactory: options.historyFactory,
-      mediaFactory: options.mediaFactory,
     });
 
-    this.#factory = new GroupFactory<THistory, TMedia>({
-      store: options.store,
-      ingestStateStore: options.ingestStateStore,
-      lifecycleStore: options.lifecycleStore,
-      rewindStore: options.rewindStore,
-      removedMarkerStore: options.removedMarkerStore,
+    this.#factory = new GroupFactory({
+      prepare: (state) => this.#registry.prepare(state),
       convergencePolicy: options.convergencePolicy,
       ingestionPool: options.ingestionPool,
       signer: options.signer,
@@ -475,26 +598,42 @@ export class GroupsManager<
       audit: options.audit,
       auditContext: options.auditContext,
       cryptoProvider: this.cryptoProvider,
-      historyFactory: options.historyFactory,
-      mediaFactory: options.mediaFactory,
       verifyEvent: this.#verifyEvent,
+      mediaStore: this.mediaStore,
     });
 
     // Forward the registry's cache-level events as our own.
     this.#registry.on("updated", (groups) => {
       this.#trackSnapshots(groups);
+      // Drop the (idle) live records of groups no longer loaded.
+      for (const live of [...this.#live.values()])
+        if (!groups.includes(live.group)) live.stop$.next();
       this.emit("updated", groups);
     });
     this.#registry.on("loaded", (group) => this.emit("loaded", group));
-    this.#registry.on("removed", (group) => this.emit("removed", group.id));
+    this.#registry.on("removed", (group) => {
+      this.#retireConnections(group);
+      this.emit("removed", group.id);
+    });
     this.#registry.on("disbanded", (group, evidence) =>
       this.emit("disbanded", group.id, evidence),
+    );
+    this.#registry.on("loadFailed", (groupId, error) =>
+      this.emit("loadFailed", groupId, error),
     );
   }
 
   /** Returns the list of currently loaded group instances */
-  get loaded(): MarmotGroup<THistory, TMedia>[] {
+  get loaded(): MarmotGroup[] {
     return this.#registry.loaded;
+  }
+
+  /** Releases every group and connection without deleting persisted state. */
+  dispose(): void {
+    if (this.#closeController.signal.aborted) return;
+    this.#closeController.abort();
+    this.disconnectAll();
+    this.#registry.dispose();
   }
 
   /** Lists all persisted group IDs, decoded from their hex storage keys. */
@@ -508,14 +647,12 @@ export class GroupsManager<
   }
 
   /** Gets a group from cache or loads it from store */
-  async get(
-    groupId: Uint8Array | string,
-  ): Promise<MarmotGroup<THistory, TMedia>> {
+  async get(groupId: Uint8Array | string): Promise<MarmotGroup> {
     return this.#registry.get(groupId);
   }
 
   /** Returns the protocol session for a loaded or persisted group. */
-  async session(groupId: Uint8Array | string): Promise<GroupSession<THistory>> {
+  async session(groupId: Uint8Array | string): Promise<GroupSession> {
     return (await this.get(groupId)).session;
   }
 
@@ -555,27 +692,34 @@ export class GroupsManager<
               );
               const endpoint = endpoints[0]!;
               const hash = bytesToHex(encrypted.metadata.imageHash);
-              const response = await requestGroupImage(
-                profile,
-                {
-                  url: `${endpoint}/upload`,
-                  method: "PUT",
-                  headers: {
-                    "Content-Type": "application/octet-stream",
-                    "X-SHA-256": hash,
-                    Authorization: createGroupImageUploadAuthorization(
-                      endpoint,
-                      encrypted.metadata,
+              const upload = (encoding: "base64" | "base64url") =>
+                requestGroupImage(
+                  profile,
+                  {
+                    url: `${endpoint}/upload`,
+                    method: "PUT",
+                    headers: {
+                      "Content-Type": "application/octet-stream",
+                      "X-SHA-256": hash,
+                      Authorization: createGroupImageUploadAuthorization(
+                        endpoint,
+                        encrypted.metadata,
+                        encoding,
+                      ),
+                    },
+                    body: encrypted.ciphertext,
+                    maxBytes: groupImageLimit(
+                      profile.maxDescriptorBytes,
+                      16 * 1024,
                     ),
                   },
-                  body: encrypted.ciphertext,
-                  maxBytes: groupImageLimit(
-                    profile.maxDescriptorBytes,
-                    16 * 1024,
-                  ),
-                },
-                { signal },
-              );
+                  { signal },
+                );
+              // Most servers decode padded base64; retry once with BUD-11
+              // base64url when the header itself is refused.
+              let response = await upload("base64");
+              if (response.status === 400 || response.status === 401)
+                response = await upload("base64url");
               validateGroupImageUploadResponse(
                 response,
                 endpoint,
@@ -613,6 +757,9 @@ export class GroupsManager<
             },
           ],
         });
+        // The uploader already holds the plaintext: cache it as the current
+        // image so reading it back needs no download.
+        await group.image.storeUploaded(owned!, encrypted.metadata);
         return {
           kind: "published",
           publications,
@@ -657,7 +804,7 @@ export class GroupsManager<
   #mutateImage(
     groupId: Uint8Array | string,
     operation: (
-      group: MarmotGroup<THistory, TMedia>,
+      group: MarmotGroup,
       actorPubkey: string,
       owned: Uint8Array | undefined,
       signal: AbortSignal,
@@ -757,7 +904,7 @@ export class GroupsManager<
     return result;
   }
 
-  #assertImageOwnerOpen(group: MarmotGroup<THistory, TMedia>): void {
+  #assertImageOwnerOpen(group: MarmotGroup): void {
     if (
       !this.loaded.includes(group) ||
       group.closedSignal.aborted ||
@@ -767,10 +914,7 @@ export class GroupsManager<
     group.session.assertOpen();
   }
 
-  async #imageActor(
-    group: MarmotGroup<THistory, TMedia>,
-    signal?: AbortSignal,
-  ): Promise<string> {
+  async #imageActor(group: MarmotGroup, signal?: AbortSignal): Promise<string> {
     this.#assertImageOwnerOpen(group);
     signal?.throwIfAborted();
     const signals = [group.closedSignal, group.image.closedSignal];
@@ -802,7 +946,7 @@ export class GroupsManager<
   }
 
   #assertImageMutation(
-    group: MarmotGroup<THistory, TMedia>,
+    group: MarmotGroup,
     actorPubkey: string,
     expectedParent?: string,
   ): void {
@@ -930,354 +1074,627 @@ export class GroupsManager<
     yield* group.ingest(events, options);
   }
 
-  /** Loads all groups from the store and returns them */
-  async loadAll(): Promise<MarmotGroup<THistory, TMedia>[]> {
+  /**
+   * Loads all groups from the store and returns the ones that loaded. Groups
+   * that fail to load are skipped and reported through `loadFailed`.
+   */
+  async loadAll(): Promise<MarmotGroup[]> {
     return this.#registry.loadAll();
   }
 
   /**
-   * Connects a single group to its relays: backfills its kind-445 transport
-   * events (by `#h` routing tag) and drains them through {@link MarmotGroup.ingest},
-   * then opens a live subscription that ingests each subsequent event. Inbound
-   * events are de-duplicated, and unreadable ones surface via the `unreadable`
-   * event. Call `.unsubscribe()` on the result to disconnect.
+   * Makes a group live: backfills its kind-445 transport events (by `#h`
+   * routing tag) from the stored per-relay cursors, drains them through
+   * {@link MarmotGroup.ingest}, then opens a live subscription that ingests
+   * each subsequent event. Inbound events are verified and de-duplicated;
+   * unreadable ones surface via the `unreadable` event.
    *
-   * This is the inbound counterpart to the library's outbound publishing — the
-   * relay-subscription/backfill/drain loop an app would otherwise hand-write.
+   * A live group follows its route: when a commit changes its relays or
+   * routing id, it backfills from the new relays and resubscribes. When the
+   * transport ends the subscription, it does the same after a short delay
+   * (see `subscriptionEnded`).
+   *
+   * Idempotent: connecting a live group does nothing, and concurrent calls
+   * share one connection. Resolves once the group is live and its route is
+   * backfilled and subscribed, or once it stops being live (for example a
+   * {@link disconnect} during the backfill). Removed and disbanded groups do
+   * not go live. Live state is kept in memory only: after a restart, connect
+   * the groups the app wants.
    */
   async connect(
     groupId: Uint8Array | string,
     options?: ConnectOptions,
-  ): Promise<Unsubscribable> {
+  ): Promise<void> {
     backfillBounds(options);
-    return this.#connectGroup(await this.get(groupId), options);
+    return this.#connect(await this.get(groupId), options ?? {});
+  }
+
+  /** Stops a group's live subscription. Does nothing if it isn't live. */
+  disconnect(groupId: Uint8Array | string): void {
+    const id = typeof groupId === "string" ? groupId : bytesToHex(groupId);
+    const live = this.#live.get(id);
+    if (live) this.#setLive(live, undefined);
+  }
+
+  /** Whether a group is live: connected, and not disconnected since. */
+  isLive(groupId: Uint8Array | string): boolean {
+    const id = typeof groupId === "string" ? groupId : bytesToHex(groupId);
+    return this.#live.get(id)?.live$.value !== undefined;
+  }
+
+  /** The loaded groups that are live. */
+  get live(): MarmotGroup[] {
+    return this.loaded.filter((group) => this.isLive(group.id));
   }
 
   /**
-   * Connects every loaded group (see {@link connect}) and keeps the set of
-   * connections in lockstep with the loaded groups: newly created/joined/
-   * imported/loaded groups are connected automatically, and
-   * destroyed/left/unloaded/removed groups are disconnected. Returns a handle
-   * whose `.unsubscribe()` tears down every connection and stops tracking.
+   * Connects every loaded group (see {@link connect}) and keeps connecting
+   * groups that are loaded, created, imported or joined later, until
+   * {@link disconnectAll}. Idempotent; groups that are already live keep
+   * their options. To keep only some groups live, leave this off and call
+   * `connect()`/`disconnect()` per group.
    */
-  connectAll(options?: ConnectOptions): Unsubscribable {
+  connectAll(options?: ConnectOptions): void {
+    if (this.#closeController.signal.aborted)
+      throw new Error("Groups manager disposed");
     backfillBounds(options);
-    const records = new Map<
-      string,
-      { controller: AbortController; sub?: Unsubscribable }
-    >();
-
-    const connect = (group: MarmotGroup<THistory, TMedia>) => {
-      if (records.has(group.idStr)) return;
-      if (options?.signal?.aborted) return;
-      const record: { controller: AbortController; sub?: Unsubscribable } = {
-        controller: new AbortController(),
-      };
-      records.set(group.idStr, record);
-      void this.#connectGroup(group, {
-        ...options,
-        signal: record.controller.signal,
-      })
-        .then((sub) => {
-          if (record.controller.signal.aborted) sub.unsubscribe();
-          else record.sub = sub;
-        })
-        .catch((err) => {
-          log("connectAll: failed to connect %s: %o", group.idStr, err);
-          if (records.get(group.idStr) === record) records.delete(group.idStr);
-        });
-    };
-
-    const disconnect = (groupId: Uint8Array) => {
-      const hex = bytesToHex(groupId);
-      const record = records.get(hex);
-      if (!record) return;
-      record.controller.abort();
-      record.sub?.unsubscribe();
-      records.delete(hex);
-    };
-
-    for (const group of this.loaded) connect(group);
-
-    this.on("created", connect);
-    this.on("joined", connect);
-    this.on("imported", connect);
-    this.on("loaded", connect);
-    this.on("destroyed", disconnect);
-    this.on("left", disconnect);
-    this.on("unloaded", disconnect);
-    this.on("removed", disconnect);
-    this.on("disbanded", disconnect);
-
-    const unsubscribe = () => {
-      options?.signal?.removeEventListener("abort", unsubscribe);
-      this.off("created", connect);
-      this.off("joined", connect);
-      this.off("imported", connect);
-      this.off("loaded", connect);
-      this.off("destroyed", disconnect);
-      this.off("left", disconnect);
-      this.off("unloaded", disconnect);
-      this.off("removed", disconnect);
-      this.off("disbanded", disconnect);
-      for (const record of records.values()) {
-        record.controller.abort();
-        record.sub?.unsubscribe();
-      }
-      records.clear();
-    };
-    options?.signal?.addEventListener("abort", unsubscribe, { once: true });
-    if (options?.signal?.aborted) unsubscribe();
-    return { unsubscribe };
+    if (!this.#autoConnect)
+      for (const event of GroupsManager.#AUTO_CONNECT_EVENTS)
+        this.on(event, this.#autoConnectGroup);
+    this.#autoConnect = options ?? {};
+    for (const group of this.loaded) this.#autoConnectGroup(group);
   }
 
-  /** Backfill + live-subscribe a single group instance to its transport events. */
-  async #connectGroup(
-    group: MarmotGroup<THistory, TMedia>,
-    options?: ConnectOptions,
-  ): Promise<Unsubscribable> {
-    const noop: Unsubscribable = { unsubscribe: () => {} };
+  /** Disconnects every group and stops connecting new ones. */
+  disconnectAll(): void {
+    if (this.#autoConnect)
+      for (const event of GroupsManager.#AUTO_CONNECT_EVENTS)
+        this.off(event, this.#autoConnectGroup);
+    this.#autoConnect = undefined;
+    for (const live of [...this.#live.values()]) this.#setLive(live, undefined);
+  }
+
+  static readonly #AUTO_CONNECT_EVENTS = [
+    "created",
+    "joined",
+    "imported",
+    "loaded",
+  ] as const;
+
+  #autoConnectGroup = (group: MarmotGroup): void => {
+    const options = this.#autoConnect;
+    if (options) void this.#connect(group, options);
+  };
+
+  /** Turns the group's live flag on and waits until its route is open. */
+  #connect(group: MarmotGroup, options: ConnectOptions): Promise<void> {
     if (
-      options?.signal?.aborted ||
+      this.#closeController.signal.aborted ||
+      group.closedSignal.aborted ||
+      group.session.destroyed ||
       group.status === "removed" ||
       group.status === "disbanded"
     ) {
       log("connect: group %s is %s — skipping", group.idStr, group.status);
-      return noop;
+      return Promise.resolve();
     }
-    const relays =
-      (group.relays?.length ? group.relays : options?.fallbackRelays) ?? [];
-    if (!relays.length) {
-      log("connect: group %s has no relays — skipping", group.idStr);
-      return noop;
-    }
+    const live = this.#liveGroup(group);
+    if (live.live$.value === undefined) this.#setLive(live, options);
+    return firstValueFrom(
+      combineLatest([live.live$, live.open$]).pipe(
+        filter(([enabled, open]) => enabled === undefined || open),
+        map(() => undefined),
+      ),
+    );
+  }
 
-    let h: string;
+  /** Sets the live flag, holding the session's admission while it is on. */
+  #setLive(live: LiveGroup, options: ConnectOptions | undefined): void {
+    if ((live.live$.value === undefined) === (options === undefined)) return;
+    const { group } = live;
+    if (options) {
+      live.admission = this.#acquireAdmission(group, live.session);
+      live.live$.next(options);
+    } else {
+      live.live$.next(undefined);
+      const admission = live.admission!;
+      live.admission = undefined;
+      admission.connections--;
+      this.#cleanupAdmission(group, admission);
+    }
     try {
-      h = getNostrGroupIdHex(group.state);
-    } catch {
-      log("connect: group %s has no nostr routing — skipping", group.idStr);
-      return noop;
+      this.emit("liveChanged", group.id, options !== undefined);
+    } catch (error) {
+      log("connect: liveChanged listener failed: %o", error);
     }
+  }
 
-    const filter = { kinds: [GROUP_EVENT_KIND], "#h": [h] };
-    // Only ids of TRUSTED (verified + exact group-scoped `h`) events live here (SEC-01/
-    // WR-01): an unverified or malformed event's id must never occupy this
-    // dedup slot, or a corrupted same-id forgery could poison it and censor
-    // the genuine, validly-signed event arriving later. `seen.add` MUST stay
-    // strictly after both trust gates below — never add a rejected event's id
-    // here (T-03-24), so a valid same-id event can never be censored by forgery.
+  /**
+   * Returns the group's live record, creating its pipeline:
+   *
+   *   live flag + group state ─▶ route ─▶ switchMap(backfill, then subscribe)
+   *
+   * `switchMap` tears down the previous backfill and subscription whenever
+   * the flag or the route changes, so disconnects, route changes and
+   * restarts all go through one mechanism.
+   */
+  #liveGroup(group: MarmotGroup): LiveGroup {
+    const existing = this.#live.get(group.idStr);
+    if (existing?.group === group && existing.session === group.session)
+      return existing;
+    existing?.stop$.next();
+
+    const live: LiveGroup = {
+      group,
+      session: group.session,
+      live$: new BehaviorSubject<ConnectOptions | undefined>(undefined),
+      open$: new BehaviorSubject(false),
+      stop$: new Subject(),
+    };
+    this.#live.set(group.idStr, live);
+
+    // While live: the route to watch, re-read on each state change. Only a
+    // new route (relays or routing id) gets past distinctUntilChanged, so
+    // unrelated commits rebuild nothing. Undefined while not live.
+    const target$ = live.live$.pipe(
+      switchMap((options) =>
+        options
+          ? groupEvent$(group, "stateChanged").pipe(
+              startWith(undefined),
+              map(() => ({ options, route: groupRoute(group, options) })),
+            )
+          : of(undefined),
+      ),
+      distinctUntilChanged(
+        (a, b) =>
+          a === b ||
+          (!!a &&
+            !!b &&
+            a.options === b.options &&
+            sameRoute(a.route, b.route)),
+      ),
+    );
+    // While live: the group closing or turning terminal ends it for good.
+    const closed$ = live.live$.pipe(
+      switchMap((options) =>
+        options
+          ? merge(
+              groupEvent$(group, "disposed"),
+              groupEvent$(group, "removed"),
+              groupEvent$(group, "disbanded"),
+            )
+          : EMPTY,
+      ),
+    );
+
+    target$
+      .pipe(
+        // A new target tears down the previous backfill and subscription.
+        switchMap((target) =>
+          target
+            ? this.#watchRoute(live, target.options, target.route)
+            : of(false),
+        ),
+        takeUntil(merge(live.stop$, closed$)),
+        finalize(() => {
+          this.#setLive(live, undefined);
+          if (this.#live.get(group.idStr) === live)
+            this.#live.delete(group.idStr);
+          live.open$.complete();
+          live.live$.complete();
+        }),
+      )
+      .subscribe((open) => live.open$.next(open));
+    return live;
+  }
+
+  /**
+   * Keeps one route open: backfill, then subscribe, emitting `true` once
+   * open. When the transport ends the subscription (or an attempt fails),
+   * it tries again after a delay, backfilling from the stored cursors so the
+   * slack covers the gap. A group with no route is trivially open.
+   */
+  #watchRoute(
+    live: LiveGroup,
+    options: ConnectOptions,
+    route: GroupRoute | null,
+  ): Observable<boolean> {
+    if (!route) {
+      log(
+        "connect: group %s has no relays or routing — idle",
+        live.group.idStr,
+      );
+      return of(true);
+    }
+    const restartAfter = (error?: unknown): Observable<unknown> => {
+      if (!this.#wanted(live)) {
+        this.#stopLive(live);
+        return EMPTY;
+      }
+      log(
+        "connect: live subscription for %s ended (%o); restarting",
+        live.group.idStr,
+        error ?? "complete",
+      );
+      try {
+        this.emit("subscriptionEnded", live.group.id, error);
+      } catch (err) {
+        log("connect: subscriptionEnded listener failed: %o", err);
+      }
+      return after(LIVE_ROUTE_RESTART_DELAY_MS);
+    };
+    return defer(() => this.#openRoute(live, options, route)).pipe(
+      map(() => true),
+      startWith(false),
+      retry({ delay: (error) => restartAfter(error) }),
+      repeat({ delay: () => restartAfter() }),
+    );
+  }
+
+  /**
+   * Ends a terminal group's live state. Deferred, so the pipeline is not torn
+   * down from inside one of its own operators.
+   */
+  #stopLive(live: LiveGroup): void {
+    queueMicrotask(() => live.stop$.next());
+  }
+
+  /** Whether the live record still owns its session and admission. */
+  #owns(live: LiveGroup, admission: Admission): boolean {
+    const { group, session } = live;
+    return (
+      group.session === session &&
+      this.#admissions.get(group.idStr) === admission &&
+      !session.destroyed &&
+      !group.closedSignal.aborted
+    );
+  }
+
+  /** Whether the live record may still (re)open a route. */
+  #wanted(live: LiveGroup): boolean {
+    return (
+      !!live.admission &&
+      this.#owns(live, live.admission) &&
+      !live.session.terminalTombstone
+    );
+  }
+
+  #acquireAdmission(group: MarmotGroup, session: GroupSession): Admission {
     let admission = this.#admissions.get(group.idStr);
+    if (admission && admission.session !== session) {
+      this.#retireConnections(group, admission.session);
+      admission = undefined;
+    }
     if (!admission) {
       const forward = (result: DispositionedIngestResult) => {
+        if (group.session !== session) return;
         if (result.kind === "unreadable")
           this.emit("unreadable", group.id, result.event);
         this.emit("ingestResult", group.id, result);
       };
       group.on("ingestResult", forward);
       admission = {
+        session,
         tail: Promise.resolve(),
+        // Only ids of TRUSTED (verified + exact group-scoped `h`) events live
+        // here (SEC-01/WR-01): an unverified or malformed event's id must
+        // never occupy this dedup slot, or a corrupted same-id forgery could
+        // censor the genuine, validly-signed event arriving later.
         seen: new BoundedIdCache(SUBSCRIPTION_ID_CACHE_CAPACITY),
         ingestFailed: false,
+        failedIds: new Set(),
+        unrecoverable: false,
         connections: 0,
         pending: 0,
         cleanup: () => group.off("ingestResult", forward),
       };
       this.#admissions.set(group.idStr, admission);
     }
-    const record = admission;
-    record.connections++;
-    const cleanup = () => {
-      if (record.connections || record.pending) return;
-      record.cleanup();
-      if (this.#admissions.get(group.idStr) === record)
-        this.#admissions.delete(group.idStr);
+    admission.connections++;
+    return admission;
+  }
+
+  #cleanupAdmission(group: MarmotGroup, admission: Admission): void {
+    if (admission.connections || admission.pending) return;
+    admission.cleanup();
+    if (this.#admissions.get(group.idStr) === admission)
+      this.#admissions.delete(group.idStr);
+  }
+
+  /**
+   * Passes `events` through the trust boundary and ingests the fresh ones.
+   * Batches admitted before a disconnect still drain; only a retired session
+   * fences them.
+   */
+  async #drain(
+    live: LiveGroup,
+    admission: Admission,
+    h: string,
+    events: NostrEvent[],
+  ): Promise<DrainOutcome> {
+    const { group } = live;
+    if (!this.#owns(live, admission)) return { trusted: [], failed: true };
+    // `seen` is shared by every route of this session, so a backfill can
+    // re-fetch events an earlier batch already ingested. They count towards
+    // the backfill cursor unless an admitted batch has failed. A same-id
+    // copy only counts if it passes the trust boundary itself: the cache
+    // vouches for the id, not for this copy's `created_at`.
+    const seen = admission.seen;
+    const outcome: DrainOutcome = {
+      trusted: [],
+      failed: admission.ingestFailed,
     };
-    let cancelled = false;
-    // Stops a paged backfill once the connection is cancelled (abort/disband).
-    const paging = new AbortController();
-    let sub: Unsubscribable | undefined;
-    const unsubscribe = () => {
-      if (cancelled) return;
-      cancelled = true;
-      paging.abort();
-      options?.signal?.removeEventListener("abort", unsubscribe);
-      group.off("disbanded", unsubscribe);
-      sub?.unsubscribe();
-      record.connections--;
-      cleanup();
-    };
-    options?.signal?.addEventListener("abort", unsubscribe, { once: true });
-    group.once("disbanded", unsubscribe);
-    const seen = record.seen;
-    type DrainOutcome = {
-      /**
-       * Events that passed the trust boundary: those handed to ingest now and
-       * those an earlier batch for this group already admitted.
-       */
-      trusted: NostrEvent[];
-      /** Whether this or an earlier admitted batch was not fully ingested. */
-      failed: boolean;
-    };
-    const drain = async (events: NostrEvent[]): Promise<DrainOutcome> => {
-      // `seen` is shared by every connection to this group, so a backfill can
-      // re-fetch events an earlier batch already ingested. They count towards
-      // the backfill cursor unless an admitted batch has failed. A same-id
-      // copy only counts if it passes the trust boundary itself: the cache
-      // vouches for the id, not for this copy's `created_at`.
-      const outcome: DrainOutcome = {
-        trusted: [],
-        failed: record.ingestFailed,
-      };
-      const fresh: NostrEvent[] = [];
-      for (const event of events) {
-        if (!seen.has(event.id)) fresh.push(event);
-        else if (
-          safeVerifyEvent(this.#verifyEvent, event) &&
-          getSingletonTagValue(event, "h") === h
-        )
-          outcome.trusted.push(event);
+    const fresh: NostrEvent[] = [];
+    for (const event of events) {
+      if (!seen.has(event.id)) fresh.push(event);
+      else if (
+        safeVerifyEvent(this.#verifyEvent, event) &&
+        getSingletonTagValue(event, "h") === h
+      )
+        outcome.trusted.push(event);
+    }
+    if (!fresh.length) return outcome;
+
+    // Trust boundary (SEC-01/WIRE-02): verify signature, the kind-445 tag
+    // set, and `h` tag cardinality BEFORE any event reaches group.ingest()
+    // or occupies the dedup `seen` slot. The singleton must match this
+    // group's routing id. `seen.add` MUST stay strictly after both gates
+    // (T-03-24), so a valid same-id event can never be censored by forgery.
+    const trusted: NostrEvent[] = [];
+    for (const event of fresh) {
+      if (!safeVerifyEvent(this.#verifyEvent, event)) {
+        this.emit("rejected", group.id, event, "invalid-signature");
+        continue;
       }
-      if (!fresh.length) return outcome;
-
-      // Trust boundary (SEC-01/WIRE-02): verify signature, the kind-445 tag
-      // set, and `h` tag cardinality BEFORE any event reaches group.ingest()
-      // or occupies the dedup `seen` slot. The singleton must match this
-      // group's routing id.
-      const trusted: NostrEvent[] = [];
-      for (const event of fresh) {
-        if (!safeVerifyEvent(this.#verifyEvent, event)) {
-          this.emit("rejected", group.id, event, "invalid-signature");
-          continue;
-        }
-        if (
-          !hasOnlyGroupEventTags(event) ||
-          getSingletonTagValue(event, "h") !== h
-        ) {
-          this.emit("rejected", group.id, event, "tag-cardinality");
-          continue;
-        }
-        seen.add(event.id);
-        trusted.push(event);
+      if (
+        !hasOnlyGroupEventTags(event) ||
+        getSingletonTagValue(event, "h") !== h
+      ) {
+        this.emit("rejected", group.id, event, "tag-cardinality");
+        continue;
       }
-      for (const event of trusted) outcome.trusted.push(event);
-      if (!trusted.length) return outcome;
+      seen.add(event.id);
+      trusted.push(event);
+    }
+    for (const event of trusted) outcome.trusted.push(event);
+    if (!trusted.length) return outcome;
 
-      // Result delivery uses the facade event only; consuming yields as well
-      // would duplicate live results and still miss timer-driven results.
-      for await (const result of group.ingest(trusted)) void result;
-      return outcome;
-    };
-    /**
-     * Queues `events` behind every earlier batch for this group. `settle`
-     * runs in the same queued operation, after the drain, so no later batch
-     * is ingested while it inspects or persists ingest-dependent state.
-     */
-    const admit = (
-      events: NostrEvent[],
-      settle?: (outcome: DrainOutcome) => Promise<void>,
-    ): Promise<DrainOutcome> => {
-      if (cancelled) return Promise.resolve({ trusted: [], failed: true });
-      record.pending++;
-      const work = record.tail
-        .then(async () => {
-          let outcome: DrainOutcome;
-          try {
-            outcome = await drain(events);
-          } catch (err) {
-            log("connect: ingest failed for group %s: %o", group.idStr, err);
-            record.ingestFailed = true;
-            outcome = { trusted: [], failed: true };
-          }
-          if (settle) {
-            try {
-              await settle(outcome);
-            } catch (err) {
-              log(
-                "connect: backfill settle failed for %s: %o",
-                group.idStr,
-                err,
-              );
-            }
-          }
-          return outcome;
-        })
-        .finally(() => {
-          record.pending--;
-          cleanup();
-        });
-      record.tail = work;
-      return work;
-    };
-
-    // Backfill before subscribing (mirrors the proven attach order): the backlog
-    // ingests as one batch so out-of-order commits resolve together. Each relay
-    // is fetched from its own cursor (newest event ingested from its last
-    // complete backfill) minus a slack window, and paged so relay result caps
-    // cannot silently truncate it; a relay without a cursor is paged through
-    // its full history. Per-relay cursors let a failing or incomplete relay be
-    // re-read without holding back the others.
+    // Result delivery uses the facade event only; consuming yields as well
+    // would duplicate live results and still miss timer-driven results.
     try {
-      const { slack, pageSize, maxPages } = backfillBounds(options);
-      const nowSeconds = () => Math.floor(Date.now() / 1000);
-      const cursors = new Map<string, number>();
-      const since = new Map<string, number>();
-      // Per-relay progress of an earlier page-capped backfill: the walk skips
-      // ranges already fetched, so history beyond the cap is reached over
-      // several connects instead of re-reading the newest pages every time.
-      const resume = new Map<string, BackfillProgress>();
-      for (const relay of relays) {
-        const cursor = await readBackfillCursor(
-          this.#ingestStateStore,
-          group.idStr,
-          relay,
-          nowSeconds(),
-        );
-        if (cursor !== undefined) {
-          cursors.set(relay, cursor);
-          since.set(relay, Math.max(0, Math.floor(cursor - slack)));
-        }
-        const progress = await readBackfillProgress(
-          this.#ingestStateStore,
-          group.idStr,
-          relay,
-          nowSeconds(),
-        );
-        if (progress)
-          resume.set(relay, {
-            from: progress.from,
-            to: Math.floor(progress.to - slack),
-          });
+      for await (const result of group.ingest(trusted)) void result;
+    } catch (err) {
+      // Forget the batch so a later delivery or backfill retries it; the
+      // wrapper ledger dedups anything that was ingested before the failure.
+      log("connect: ingest failed for group %s: %o", group.idStr, err);
+      for (const event of trusted) {
+        seen.delete(event.id);
+        admission.failedIds.add(event.id);
       }
-      const walkStart = nowSeconds();
-      const backfill = await fetchPagedBackfill(this.network, relays, filter, {
+      admission.ingestFailed = true;
+      return { trusted: [], failed: true };
+    }
+    for (const event of trusted) admission.failedIds.delete(event.id);
+    if (!admission.unrecoverable && admission.failedIds.size === 0) {
+      admission.ingestFailed = false;
+      outcome.failed = false;
+    }
+    if (!this.#owns(live, admission)) return { trusted: [], failed: true };
+    return outcome;
+  }
+
+  /**
+   * Queues `events` behind every earlier batch for this group, unless the
+   * route that received them is closed. `settle` runs in the same queued
+   * operation, after the drain, so no later batch is ingested while it
+   * inspects or persists ingest-dependent state.
+   */
+  #admit(
+    live: LiveGroup,
+    admission: Admission,
+    h: string,
+    open: () => boolean,
+    events: NostrEvent[],
+    settle?: (outcome: DrainOutcome) => Promise<void>,
+  ): Promise<DrainOutcome> {
+    const { group } = live;
+    if (!open() || !this.#owns(live, admission))
+      return Promise.resolve({ trusted: [], failed: true });
+    admission.pending++;
+    const work = admission.tail
+      .then(async () => {
+        let outcome: DrainOutcome;
+        try {
+          outcome = await this.#drain(live, admission, h, events);
+        } catch (err) {
+          log("connect: ingest failed for group %s: %o", group.idStr, err);
+          admission.ingestFailed = true;
+          // A failure outside ingest leaves nothing to retry by id.
+          admission.unrecoverable = true;
+          outcome = { trusted: [], failed: true };
+        }
+        if (settle && open() && this.#owns(live, admission)) {
+          try {
+            await settle(outcome);
+          } catch (err) {
+            log("connect: backfill settle failed for %s: %o", group.idStr, err);
+          }
+        }
+        return outcome;
+      })
+      .finally(() => {
+        admission.pending--;
+        this.#cleanupAdmission(group, admission);
+      });
+    admission.tail = work;
+    return work;
+  }
+
+  /**
+   * One attempt at opening a route: backfill, then subscribe. Emits once the
+   * subscription is open, errors or completes when the transport ends it,
+   * and on unsubscribe cancels the backfill and closes the subscription.
+   *
+   * Backfill before subscribing: the backlog ingests as one batch so
+   * out-of-order commits resolve together. Each relay is fetched from its own
+   * cursor (newest event ingested from its last complete backfill) minus a
+   * slack window, using the adapter's backfill or the paginated fallback. A
+   * relay without a cursor requests its full history. Per-relay cursors let
+   * a failing or incomplete relay be re-read without holding back the others.
+   */
+  #openRoute(
+    live: LiveGroup,
+    options: ConnectOptions,
+    route: GroupRoute,
+  ): Observable<void> {
+    return new Observable<void>((subscriber) => {
+      let closed = false;
+      const open = () => !closed;
+      // Stops a paged backfill once the route is torn down.
+      const paging = new AbortController();
+      let sub: Unsubscribable | undefined;
+      const run = async () => {
+        if (!this.#wanted(live)) {
+          this.#stopLive(live);
+          return;
+        }
+        const admission = live.admission!;
+        const walkStart = await this.#backfillRoute(
+          live,
+          admission,
+          options,
+          route,
+          open,
+          paging.signal,
+        );
+        if (closed) return;
+        // Backfill may itself have selected terminal state. Never seed a live
+        // route after the durable tombstone has won.
+        if (!this.#wanted(live)) {
+          this.#stopLive(live);
+          return;
+        }
+        // The backfill covered everything before the walk began; the slack
+        // re-reads events that reached a relay late.
+        const { slack } = backfillBounds(options);
+        const installed = this.network
+          .subscription(route.relays, {
+            kinds: [GROUP_EVENT_KIND],
+            "#h": [route.h],
+            since: Math.max(0, Math.floor(walkStart - slack)),
+          })
+          .subscribe({
+            next: (event) =>
+              void this.#admit(live, admission, route.h, open, [event]),
+            error: (error) => subscriber.error(error),
+            complete: () => subscriber.complete(),
+          });
+        if (closed) installed.unsubscribe();
+        else {
+          sub = installed;
+          subscriber.next();
+        }
+      };
+      run().catch((error) => subscriber.error(error));
+      return () => {
+        closed = true;
+        paging.abort();
+        try {
+          sub?.unsubscribe();
+        } catch (error) {
+          log("connect: subscription cleanup failed: %o", error);
+        }
+      };
+    });
+  }
+
+  /**
+   * Backfills a route from its stored per-relay cursors and, inside the
+   * admission queue, persists the advanced cursors and paging progress.
+   * Returns when the walk began.
+   */
+  async #backfillRoute(
+    live: LiveGroup,
+    admission: Admission,
+    options: ConnectOptions,
+    route: GroupRoute,
+    open: () => boolean,
+    signal: AbortSignal,
+  ): Promise<number> {
+    const { group, session } = live;
+    const { relays, h } = route;
+    const { slack, pageSize, maxPages } = backfillBounds(options);
+    const nowSeconds = () => Math.floor(Date.now() / 1000);
+    const cursors = new Map<string, number>();
+    const since = new Map<string, number>();
+    // Per-relay progress of an earlier page-capped backfill: the walk skips
+    // ranges already fetched, so history beyond the cap is reached over
+    // several connects instead of re-reading the newest pages every time.
+    const resume = new Map<string, BackfillProgress>();
+    for (const relay of relays) {
+      const cursor = await readBackfillCursor(
+        session.database,
+        relay,
+        nowSeconds(),
+      );
+      if (cursor !== undefined) {
+        cursors.set(relay, cursor);
+        since.set(relay, Math.max(0, Math.floor(cursor - slack)));
+      }
+      const progress = await readBackfillProgress(
+        session.database,
+        relay,
+        nowSeconds(),
+      );
+      if (progress)
+        resume.set(relay, {
+          from: progress.from,
+          to: Math.floor(progress.to - slack),
+        });
+    }
+    const walkStart = nowSeconds();
+    const backfill = await fetchGroupBackfill(
+      this.network,
+      relays,
+      { kinds: [GROUP_EVENT_KIND], "#h": [h] },
+      {
         since,
         pageSize,
         maxPages,
         resume,
-        signal: paging.signal,
+        signal,
+        getSyncPairs: session.database.wrappers.getSyncPairs?.bind(
+          session.database.wrappers,
+        ),
         // The admission trust gates, applied before copies are collapsed by
         // id so a forged copy cannot displace the genuine event.
         accept: (event) =>
           safeVerifyEvent(this.#verifyEvent, event) &&
           getSingletonTagValue(event, "h") === h,
-      });
-      await admit(backfill.events, async (drained) => {
+      },
+    );
+    await this.#admit(
+      live,
+      admission,
+      h,
+      open,
+      backfill.events,
+      async (drained) => {
         // Decided inside the admission queue: no other batch for this group
         // can be ingested (and pool, retain, or fail) between reading the
         // state below and persisting the cursor and progress.
-        if (drained.failed || cancelled || group.session.terminalTombstone)
-          return;
+        if (drained.failed || session.terminalTombstone) return;
         // Events the group holds only in memory are lost on restart, so
         // neither the cursor nor recorded progress may pass them: the
         // undecryptable-so-far pool and capacity-refused input (pooled
         // without yielding a result), and input retained while a commit
         // publication or merge is in progress.
         const held = group.pendingEvents();
-        const retained = group.session.retainedEvents();
+        const retained = session.retainedEvents();
 
         await this.#recordBackfillProgress(
           group,
+          session,
           backfill,
           resume,
           [...held, ...retained],
@@ -1286,6 +1703,7 @@ export class GroupsManager<
 
         await this.#advanceBackfillCursors(
           group,
+          session,
           backfill,
           drained.trusted,
           held,
@@ -1293,49 +1711,36 @@ export class GroupsManager<
           cursors,
           nowSeconds(),
         );
-      });
-
-      // Backfill may itself have selected terminal state. Never seed a live route
-      // after the durable tombstone has won.
-      if (cancelled || group.session.terminalTombstone) {
-        unsubscribe();
-        return noop;
-      }
-
-      // The backfill covered everything before the walk began; the slack
-      // re-reads events that reached a relay late.
-      const installed = this.network
-        .subscription(relays, {
-          ...filter,
-          since: Math.max(0, Math.floor(walkStart - slack)),
-        })
-        .subscribe({ next: (event) => void admit([event]) });
-      sub = installed;
-      if (cancelled) installed.unsubscribe();
-      return { unsubscribe };
-    } catch (error) {
-      unsubscribe();
-      throw error;
-    }
+      },
+    );
+    return walkStart;
   }
 
   /**
-   * Writes one of a group's backfill records (removes it without `value`),
-   * unless the group is destroyed or disbanded. Their cleanup purges the
-   * group's ingest state, possibly while this write is in flight, so a record
-   * written as the group closes is removed again.
+   * Updates a relay's backfill row (`null` removes a field), unless the group
+   * is destroyed or disbanded. Their cleanup purges the group's ingest state,
+   * possibly while this write is in flight, so a field written as the group
+   * closes is removed again.
    */
   async #writeBackfillRecord(
-    group: MarmotGroup<THistory, TMedia>,
-    key: string,
-    value?: Uint8Array,
+    group: MarmotGroup,
+    session: GroupSession,
+    relay: string,
+    update: BackfillUpdate,
   ): Promise<void> {
     const closed = () =>
-      group.session.destroyed || group.session.terminalTombstone !== undefined;
+      group.session !== session ||
+      session.destroyed ||
+      session.terminalTombstone !== undefined;
     if (closed()) return;
-    if (value === undefined) return this.#ingestStateStore.removeItem(key);
-    await this.#ingestStateStore.setItem(key, value);
-    if (closed()) await this.#ingestStateStore.removeItem(key);
+    const db = session.database;
+    await updateBackfillRecord(db, relay, update);
+    if (!closed()) return;
+    const undo: BackfillUpdate = {};
+    if (update.cursor != null) undo.cursor = null;
+    if (update.progress != null) undo.progress = null;
+    if (undo.cursor === null || undo.progress === null)
+      await updateBackfillRecord(db, relay, undo);
   }
 
   /**
@@ -1345,7 +1750,8 @@ export class GroupsManager<
    * re-reads the same window. Persistence failures are logged, never thrown.
    */
   async #advanceBackfillCursors(
-    group: MarmotGroup<THistory, TMedia>,
+    group: MarmotGroup,
+    session: GroupSession,
     backfill: PagedBackfillResult,
     trusted: readonly NostrEvent[],
     held: readonly NostrEvent[],
@@ -1358,9 +1764,12 @@ export class GroupsManager<
       if (outcome.status !== "complete") continue;
       const previous = cursors.get(outcome.relay);
       const next = nextBackfillCursor({
-        ingested: (backfill.relayEvents.get(outcome.relay) ?? []).filter(
-          (event) => trustedIds.has(event.id),
-        ),
+        ingested: [
+          ...(outcome.confirmedPair ? [outcome.confirmedPair] : []),
+          ...(backfill.relayEvents.get(outcome.relay) ?? []).filter((event) =>
+            trustedIds.has(event.id),
+          ),
+        ],
         held,
         retained,
         previous,
@@ -1368,11 +1777,9 @@ export class GroupsManager<
       });
       if (next === undefined || next === previous) continue;
       try {
-        await this.#writeBackfillRecord(
-          group,
-          backfillCursorKey(group.idStr, outcome.relay),
-          encodeBackfillCursor(next),
-        );
+        await this.#writeBackfillRecord(group, session, outcome.relay, {
+          cursor: next,
+        });
       } catch (err) {
         log("connect: failed to persist cursor for %s: %o", group.idStr, err);
       }
@@ -1388,18 +1795,21 @@ export class GroupsManager<
    * record unchanged. Persistence failures are logged, never thrown.
    */
   async #recordBackfillProgress(
-    group: MarmotGroup<THistory, TMedia>,
+    group: MarmotGroup,
+    session: GroupSession,
     backfill: PagedBackfillResult,
     recorded: ReadonlyMap<string, BackfillProgress>,
     held: readonly NostrEvent[],
     walkStart: number,
   ): Promise<void> {
     for (const outcome of backfill.relays) {
-      const key = backfillProgressKey(group.idStr, outcome.relay);
+      const relay = outcome.relay;
       try {
         if (outcome.status === "complete") {
           if (recorded.has(outcome.relay))
-            await this.#writeBackfillRecord(group, key);
+            await this.#writeBackfillRecord(group, session, relay, {
+              progress: null,
+            });
         } else if (outcome.status === "capped") {
           const from = outcome.until;
           // End strictly below the oldest held event: its whole second must
@@ -1410,15 +1820,15 @@ export class GroupsManager<
             oldestHeld === undefined ? walkStart : oldestHeld - 1,
           );
           if (from <= to)
-            await this.#writeBackfillRecord(
-              group,
-              key,
-              encodeBackfillProgress({ from, to }),
-            );
+            await this.#writeBackfillRecord(group, session, relay, {
+              progress: { from, to },
+            });
           // Nothing durable to record: drop any older range, which may
           // cover the held event too.
           else if (recorded.has(outcome.relay))
-            await this.#writeBackfillRecord(group, key);
+            await this.#writeBackfillRecord(group, session, relay, {
+              progress: null,
+            });
         }
       } catch (err) {
         log("connect: failed to persist backfill progress: %o", err);
@@ -1443,7 +1853,23 @@ export class GroupsManager<
       /** Runs after duplicate rejection while adoption for this group is serialized. */
       beforeAdopt?: () => Promise<void>;
     },
-  ): Promise<MarmotGroup<THistory, TMedia>> {
+  ): Promise<MarmotGroup> {
+    return this.#adoptClientState(state, options);
+  }
+
+  /**
+   * Only a fully validated Welcome may enter the rejoin path. Choosing the
+   * public `joined` event when importing a state does not authorize replacement.
+   */
+  async #adoptClientState(
+    state: ClientState,
+    options?: {
+      emit?: "imported" | "joined";
+      beforeAdopt?: () => Promise<void>;
+      allowRejoin?: boolean;
+      adoptionId?: string;
+    },
+  ): Promise<MarmotGroup> {
     const eventName = options?.emit ?? "imported";
     const id = bytesToHex(state.groupContext.groupId);
     const previous = this.#adoptions.get(id) ?? Promise.resolve();
@@ -1455,15 +1881,55 @@ export class GroupsManager<
     await previous;
     try {
       if (await this.#registry.has(state.groupContext.groupId)) {
+        if (options?.allowRejoin) {
+          const existing = await this.#registry.get(state.groupContext.groupId);
+          if (existing.status === "removed") {
+            const previousSession = existing.session;
+            await existing.rejoinFromWelcome(state, {
+              beforeAdopt: options.beforeAdopt,
+              adoptionId: options.adoptionId,
+            });
+            this.#retireConnections(existing, previousSession);
+            // Adoption is already durable. Application observers must not turn
+            // success into an apparent failure (and an unsafe duplicate retry).
+            try {
+              this.#registry.emit("updated", this.#registry.loaded);
+            } catch (error) {
+              log("rejoin updated listener failed: %o", error);
+            }
+            try {
+              this.emit("joined", existing);
+            } catch (error) {
+              log("rejoin joined listener failed: %o", error);
+            }
+            return existing;
+          }
+        }
         throw new Error(`Group ${id} already exists`);
       }
       await options?.beforeAdopt?.();
 
-      const group = await this.#registry.build(state);
+      const handle = await this.#registry.prepare(
+        state,
+        eventName === "joined" ? "join" : "create",
+      );
+      const group = await this.#registry.build(state, handle.database);
 
       // Persist initial state via the group's own save() path.
       // MarmotGroup.save() is the single writer into the group state store.
-      await group.save(true);
+      try {
+        // A failed initial save and failed rollback may leave a marker-only
+        // database. Never let a later import inherit that Welcome's proof.
+        await group.session.records.update({
+          adoptionIds: options?.adoptionId ? [options.adoptionId] : null,
+        });
+        await group.save(true);
+      } catch (error) {
+        group.dispose();
+        await handle.abort().catch(() => undefined);
+        throw error;
+      }
+      await handle.complete();
 
       await this.#registry.track(group);
       this.emit(eventName, group);
@@ -1480,7 +1946,7 @@ export class GroupsManager<
    * Imports a new group from a {@link ClientState} object, persisting it to
    * the store and emitting `imported`.
    */
-  async import(state: ClientState): Promise<MarmotGroup<THistory, TMedia>> {
+  async import(state: ClientState): Promise<MarmotGroup> {
     return this.adoptClientState(state, { emit: "imported" });
   }
 
@@ -1508,9 +1974,10 @@ export class GroupsManager<
     beforeAdopt?: (
       groupId: Uint8Array,
       keyPackageRef: Uint8Array,
+      adoptionId: string,
     ) => Promise<void>;
   }): Promise<{
-    group: MarmotGroup<THistory, TMedia>;
+    group: MarmotGroup;
     consumedKeyPackageRef: Uint8Array | null;
   }> {
     const { welcome, candidates, ciphersuiteImpl } = options;
@@ -1560,11 +2027,18 @@ export class GroupsManager<
     // Full tentative validation precedes the serialized persistence boundary.
     validateWelcomeGroup(clientState, groupInfo!);
     const ref = consumedKeyPackageRef;
-    const group = await this.adoptClientState(clientState, {
+    const adoptionId = bytesToHex(clientState.confirmationTag);
+    const group = await this.#adoptClientState(clientState, {
       emit: "joined",
+      allowRejoin: true,
+      adoptionId,
       beforeAdopt: async () => {
         if (ref)
-          await options.beforeAdopt?.(clientState.groupContext.groupId, ref);
+          await options.beforeAdopt?.(
+            clientState.groupContext.groupId,
+            ref,
+            adoptionId,
+          );
       },
     });
     return { group, consumedKeyPackageRef };
@@ -1582,12 +2056,23 @@ export class GroupsManager<
     const id = typeof groupId === "string" ? groupId : bytesToHex(groupId);
     log("destroying group %s", id);
 
-    const group = this.#registry.peek(id) ?? (await this.#registry.load(id));
+    let group = this.#registry.peek(id);
+    if (!group) {
+      try {
+        group = await this.#registry.load(id);
+      } catch (error) {
+        // A stored group that cannot load must still be removable: drop its
+        // storage directly instead of leaving it stuck forever.
+        if (!(await this.database.account.groups.get(id))) throw error;
+        log("group %s failed to load; dropping its storage: %o", id, error);
+        await this.#registry.drop(id);
+      }
+    }
 
-    // NOTE: MarmotGroup.destroy() is the single owner of removing group state
-    // from storage. It emits `destroyed`, which the registry listener uses to
-    // clear the in-memory cache and emit `updated`.
-    await group.destroy();
+    // NOTE: MarmotGroup.destroy() is the single owner of removing a loaded
+    // group's state from storage. It emits `destroyed`, which the registry
+    // listener uses to clear the in-memory cache and emit `updated`.
+    await group?.destroy();
 
     const hexId = typeof groupId === "string" ? hexToBytes(groupId) : groupId;
     this.emit("destroyed", hexId);
@@ -1595,11 +2080,15 @@ export class GroupsManager<
 
   /**
    * Leaves a group by publishing a self-remove proposal and purging all
-   * local group data from storage.
+   * local group data from storage. The group stays listed with status `left`
+   * until {@link destroy} removes that record or a new Welcome rejoins it.
    *
    * At least one relay must acknowledge the proposals before local state is
    * destroyed. If no relay acks, an error is thrown and local state is
    * preserved so the caller can retry.
+   *
+   * Admins cannot self-remove: an admin first leaves the admin list (another
+   * admin must remain), and the last admin can disband the group instead.
    *
    * @param groupId - The group ID as a hex string or Uint8Array.
    * @returns The relay publish responses for the leave proposal event(s).
@@ -1619,6 +2108,12 @@ export class GroupsManager<
     // (RFC 9420 §12.4 — a member cannot commit a Remove targeting their own
     // leaf, so an admin applies them later) and we publish them here.
     const ownPubkey = await this.signer.getPublicKey();
+    if (group.groupData?.adminPubkeys.includes(ownPubkey))
+      throw new Error(
+        group.groupData.adminPubkeys.length > 1
+          ? "Group admins cannot leave: remove yourself from the admins first"
+          : "The last group admin cannot leave: promote another admin first, or disband the group",
+      );
     const effects = await group.session.leave(ownPubkey);
 
     const response: Record<string, PublishResponse> = {};
@@ -1637,6 +2132,7 @@ export class GroupsManager<
     // group.destroy() purges local state and emits `destroyed`; the registry
     // listener clears the in-memory cache and emits `updated`.
     await group.destroy();
+    await this.#registry.markLeft(id);
 
     this.emit("left", groupIdBytes);
 
@@ -1647,7 +2143,7 @@ export class GroupsManager<
   async create(
     name: string,
     options?: CreateGroupOptions,
-  ): Promise<MarmotGroup<THistory, TMedia>> {
+  ): Promise<MarmotGroup> {
     log("creating group %o", name);
     const group = await this.#factory.create(name, options);
 
@@ -1667,7 +2163,7 @@ export class GroupsManager<
     /** Watch loaded groups and their UI state without loading storage. Call loadAll() to hydrate first. */
     includeStateChanges?: boolean;
     signal?: AbortSignal;
-  }): AsyncGenerator<MarmotGroup<THistory, TMedia>[]> {
+  }): AsyncGenerator<MarmotGroup[]> {
     if (options?.includeStateChanges) {
       return watchCurrent({
         read: () => this.loaded,

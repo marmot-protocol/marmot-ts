@@ -1,15 +1,36 @@
 /** @module @category Client - Session */
-import { pendingPublicationKey } from "../runtime/pending-publication.js";
 import {
   mediaSourceStateToken,
   StaleMediaPreparationError,
 } from "../../core/media/source-state.js";
 
 import { deserializeApplicationData } from "../../core/application-rumor.js";
+import { exportMediaSecret } from "../../core/media/crypto.js";
 import {
-  encodeDeliveredEvidence,
-  decodeDeliveredEvidence,
-} from "./delivered-payload-store.js";
+  deleteMessageRow,
+  mediaReferencesOf,
+  referenceMessageMedia,
+  releaseMessageMedia,
+  retireAllMediaSecrets,
+  type MediaSecretSource,
+} from "../storage/media-secrets.js";
+import { isExpired } from "../storage/database/query.js";
+import {
+  deliveryId,
+  deliveryWitness,
+  fromDeliveryRow,
+  toDeliveryRow,
+} from "../storage/delivered-payload-store.js";
+import { messageRow } from "../storage/database/message-database.js";
+import { observableMessages } from "../storage/database/observable-messages.js";
+import type {
+  DeliveredAppPayload,
+  InvalidatedDelivery,
+} from "../../engine/delivered-payloads.js";
+import {
+  expirationIsDue,
+  messageExpiration,
+} from "../../engine/message-expiration.js";
 import type { NostrEvent } from "applesauce-core/helpers/event";
 import {
   getCredentialFromLeafIndex,
@@ -20,18 +41,20 @@ import {
   type Proposal,
 } from "ts-mls";
 import { bytesToHex } from "@noble/hashes/utils.js";
-import { sha256 } from "@noble/hashes/sha2.js";
 import { getAdminPolicy } from "../../core/components/dictionary.js";
 import { getGroupMemberPubkeys } from "../../core/group-members.js";
 
 import type { GroupProfileSupport } from "../../core/components/account-identity-proof.js";
 import { GROUP_BLOSSOM_IMAGE_COMPONENT_ID } from "../../core/components/ids.js";
 import {
+  assertOneAddPerClient,
+  assertOneKeyPackagePerSlot,
+} from "../../core/key-package-event-select.js";
+import {
   getMarmotGroupView,
   deserializeClientState,
   serializeClientState,
   type MarmotGroupView,
-  type SerializedClientState,
 } from "../../core/client-state.js";
 import type { ConvergencePolicy } from "../../core/convergence.js";
 import type { Disposition } from "../../core/inbound.js";
@@ -64,19 +87,11 @@ import type {
   RemovalRecovery,
 } from "../../engine/fork-recovery.js";
 import type { DisbandRequest } from "../../engine/disband-request.js";
+import type { DisbandRecordStore } from "../../engine/disband-request.js";
 import {
-  disbandConvergenceKey,
-  disbandRequestKey,
-} from "../../engine/disband-request.js";
-import {
-  decodeDisbandTombstone,
-  decodeDisbandTerminalIntent,
-  encodeDisbandTerminalIntent,
-  disbandTerminalIntentKey,
+  fromStoredDisbandTombstone,
+  toStoredDisbandTombstone,
   type DisbandTerminalIntent,
-  disbandRegistryStateKey,
-  disbandTombstoneKey,
-  encodeDisbandTombstone,
   type DisbandTombstone,
 } from "../../engine/disband-tombstone.js";
 import { ingestResultDisposition as engineIngestResultDisposition } from "../../engine/ingest-disposition.js";
@@ -89,12 +104,26 @@ import type {
   DisbandCandidateEvidence,
 } from "../../engine/types.js";
 import type { StateNotification } from "../../engine/state-notifications.js";
-import type { GenericKeyValueStore } from "../../utils/key-value.js";
+import {
+  applyTreeWrite,
+  GroupBatch,
+  groupRecordStore,
+  groupTreeStore,
+  type GroupRecordStore,
+} from "../storage/database/group-batch.js";
+import type {
+  GroupRecordUpdate,
+  GroupTransaction,
+  DeliveryRow,
+  MarmotGroupDatabase,
+  RemovalRecord,
+} from "../storage/database/types.js";
 import { NostrGroupPeeler } from "../group/nostr-peeler.js";
 import {
   ConvergenceEffectLedger,
   TerminalWrapperLedger,
-} from "../group/wrapper-ledger.js";
+  type TerminalWrapperOutcome,
+} from "../storage/wrapper-ledger.js";
 import { proposeLeaveGroup } from "../group/proposals/leave-group.js";
 import type {
   GroupEffects,
@@ -165,39 +194,29 @@ export interface RemovalEvidence extends RemovalAttribution {
   recoveryPending?: RemovalRecovery;
 }
 
-export function removalEvidenceKey(groupId: string): string {
-  return `${groupId}/removal-attribution/v1`;
-}
+type StagedWrapper = {
+  created_at: number;
+  outcome: TerminalWrapperOutcome;
+  epoch: number;
+};
 
 export type DispositionedIngestResult = IngestResult & {
   disposition: Disposition;
 };
 
-export interface GroupSessionHistory {
-  saveMessage(message: Uint8Array): Promise<void>;
-  purgeMessages(): Promise<void>;
-  /** Idempotent durable retraction by canonical inner rumor ID. */
-  removeMessage(rumorId: string): Promise<void>;
-}
-
-export type GroupSessionOptions<
-  THistory extends GroupSessionHistory | undefined = undefined,
-> = {
+export type GroupSessionOptions = {
   state: ClientState;
   ciphersuite: CiphersuiteImpl;
-  store: GenericKeyValueStore<SerializedClientState>;
-  ingestStateStore?: GenericKeyValueStore<Uint8Array>;
-  /** Durable lifecycle request/terminal store (defaults to ingestStateStore). */
-  lifecycleStore?: GenericKeyValueStore<Uint8Array>;
   /**
-   * Dedicated store for the full-fork history tree (per-node keys under a hex
-   * group-id prefix). When set, the tree is flushed on {@link GroupSession.save}
-   * and survives a restart. Optional — when omitted, history is in-memory only
-   * and rebuilt from the current tip after each restart.
+   * This group's database: canonical state, history tree, ingest ledgers,
+   * lifecycle records and messages.
    */
-  rewindStore?: GenericKeyValueStore<Uint8Array>;
-  /** Group-scoped removal marker backend, potentially shared with state storage. */
-  removedMarkerStore?: GenericKeyValueStore<boolean>;
+  database: MarmotGroupDatabase;
+  /**
+   * Permanently deletes this group's database on {@link GroupSession.destroyLocalState}.
+   * When omitted the session clears the records it knows about instead.
+   */
+  dropDatabase?: () => Promise<void>;
   /**
    * The bounded convergence window, derived from the history tree on load (never
    * persisted separately). Set by the internal loader (`GroupRegistry`); fresh
@@ -205,9 +224,8 @@ export type GroupSessionOptions<
    */
   retained?: RetainedHistoryStore;
   /**
-   * A full-fork history tree rehydrated from {@link rewindStore} on load. When
-   * omitted and a `rewindStore` is set, a fresh tree is bound to that store and
-   * flushed on {@link GroupSession.save}.
+   * A full-fork history tree rehydrated from storage on load. When omitted, a
+   * fresh tree is bound to storage and flushed on {@link GroupSession.save}.
    */
   historyTree?: GroupHistoryTree;
   /**
@@ -223,7 +241,6 @@ export type GroupSessionOptions<
    * to retain everything can raise both.
    */
   ingestionPool?: IngestionPoolOptions;
-  history?: THistory;
   onStateChanged?: (state: ClientState) => void;
   /** Lifecycle, convergence or membership authority changed. */
   onChanged?: () => void;
@@ -243,6 +260,8 @@ export type GroupSessionOptions<
   audit?: AuditSink;
   /** Required when `audit` is set; contains stable engine/account/session metadata. */
   auditContext?: AuditContextOptions;
+  /** @internal Admission capability owned by this cryptographic incarnation. */
+  assertAdmission?: () => void;
 };
 
 export function ingestResultDisposition(result: IngestResult): Disposition {
@@ -276,16 +295,37 @@ function mapEngineIngestResult(
   return { ...rest, event: envelope, disposition };
 }
 
-export class GroupSession<
-  THistory extends GroupSessionHistory | undefined = undefined,
-> {
+/** Recheck the pinned cutoff immediately before emitting or yielding a result. */
+export function redactExpiredResult(
+  result: DispositionedIngestResult,
+): DispositionedIngestResult {
+  if (result.kind === "invalidated" && expirationIsDue(result.expiration))
+    return { ...result, payload: undefined };
+  if (
+    result.kind !== "processed" ||
+    result.result.kind !== "applicationMessage" ||
+    !expirationIsDue(result.expiration)
+  )
+    return result;
+  const skipped: SkippedIngestResult = {
+    kind: "skipped",
+    event: result.event,
+    message: result.message,
+    reason: "expired-message",
+  };
+  return { ...skipped, disposition: ingestResultDisposition(skipped) };
+}
+
+export class GroupSession {
   readonly ciphersuite: CiphersuiteImpl;
-  readonly store: GenericKeyValueStore<SerializedClientState>;
-  readonly rewindStore?: GenericKeyValueStore<Uint8Array>;
-  readonly ingestStateStore?: GenericKeyValueStore<Uint8Array>;
-  readonly lifecycleStore?: GenericKeyValueStore<Uint8Array>;
-  readonly #removedMarkerStore?: GenericKeyValueStore<boolean>;
-  readonly history: THistory;
+  /** This group's database. */
+  readonly database: MarmotGroupDatabase;
+  /**
+   * Access to the database's singleton group record.
+   * @internal
+   */
+  readonly records: GroupRecordStore;
+  readonly #dropDatabase?: () => Promise<void>;
 
   readonly #engine: MarmotGroupEngine<NostrEvent>;
   readonly #peeler: NostrGroupPeeler;
@@ -307,8 +347,10 @@ export class GroupSession<
       pendingState?: PendingState;
     }
   >();
-  readonly #wrapperLedger?: TerminalWrapperLedger;
-  readonly #effectLedger?: ConvergenceEffectLedger;
+  readonly #wrapperLedger: TerminalWrapperLedger;
+  readonly #effectLedger: ConvergenceEffectLedger;
+  /** Terminal wrapper records waiting for the next state commit. */
+  readonly #stagedWrappers = new Map<string, StagedWrapper>();
 
   #groupData: MarmotGroupView | null = null;
   #dirty = false;
@@ -317,8 +359,6 @@ export class GroupSession<
   #destroyed = false;
   #disposed = false;
   readonly #localWrites = new Set<Promise<unknown>>();
-  /** Adapter history mutations only: terminal operations never wait on themselves. */
-  readonly #historyWrites = new Set<Promise<unknown>>();
   #saveInFlight: Promise<void> | undefined;
   #retentionInFlight: Promise<boolean> | undefined;
   #retentionPending = false;
@@ -334,10 +374,28 @@ export class GroupSession<
   #disbandNotificationInFlight:
     Promise<DisbandTombstone | undefined> | undefined;
   readonly #deliveredHydrated: Promise<void>;
-  readonly #pendingRetractions = new Map<
+  /** Persisted `deliveries` rows this session knows about, by row id. */
+  readonly #deliveries = new Map<string, PersistedDelivery>();
+  readonly #witnesses = new Set<string>();
+  /** Invalidations reported by ingest, applied by the next save. */
+  readonly #pendingInvalidations = new Map<
     string,
-    import("../../engine/delivered-payloads.js").DeliveredAppPayload<NostrEvent>
+    Pick<
+      DeliveredAppPayload<NostrEvent>,
+      "stateTag" | "transportId" | "rumorId"
+    >
   >();
+  /** Locally sent application payloads, written by the next save. */
+  readonly #pendingMessages = new Set<{
+    payload: Uint8Array;
+    expiration?: bigint;
+    /** Media secret of the send state, when the message carries attachments. */
+    media?: MediaSecretSource;
+  }>();
+  /** Media secrets of recently seen states, by state tag. */
+  readonly #mediaSecrets = new Map<string, MediaSecretSource>();
+  #expiryTimer?: ReturnType<typeof setTimeout>;
+  #scheduledExpiry?: bigint;
 
   readonly #onStateChanged?: (state: ClientState) => void;
   readonly #onChanged?: () => void;
@@ -345,21 +403,20 @@ export class GroupSession<
   readonly #onApplicationMessage?: (message: Uint8Array) => void;
   readonly #onHistoryError?: (error: Error) => void;
   readonly #onHistoryChanged?: () => void;
+  readonly #assertAdmission?: () => void;
 
-  constructor(options: GroupSessionOptions<THistory>) {
+  constructor(options: GroupSessionOptions) {
     this.ciphersuite = options.ciphersuite;
-    this.store = options.store;
-    this.rewindStore = options.rewindStore;
-    this.ingestStateStore = options.ingestStateStore;
-    this.lifecycleStore = options.lifecycleStore ?? options.ingestStateStore;
-    this.#removedMarkerStore = options.removedMarkerStore;
-    this.history = options.history as THistory;
+    this.database = observableMessages(options.database).database;
+    this.records = groupRecordStore(this.database);
+    this.#dropDatabase = options.dropDatabase;
     this.#onStateChanged = options.onStateChanged;
     this.#onChanged = options.onChanged;
     this.#onStateSaved = options.onStateSaved;
     this.#onApplicationMessage = options.onApplicationMessage;
     this.#onHistoryError = options.onHistoryError;
     this.#onHistoryChanged = options.onHistoryChanged;
+    this.#assertAdmission = options.assertAdmission;
 
     this.#peeler = new NostrGroupPeeler(this.ciphersuite);
     this.#peeler.wrapGroupMessage = async (message, state, metadata) => {
@@ -393,17 +450,9 @@ export class GroupSession<
       }
       return envelope;
     };
-    if (this.ingestStateStore) {
-      const groupId = bytesToHex(options.state.groupContext.groupId);
-      this.#wrapperLedger = new TerminalWrapperLedger(
-        this.ingestStateStore,
-        groupId,
-      );
-      this.#effectLedger = new ConvergenceEffectLedger(
-        this.ingestStateStore,
-        groupId,
-      );
-    }
+    this.#wrapperLedger = new TerminalWrapperLedger(this.database);
+    this.#effectLedger = new ConvergenceEffectLedger(this.database);
+    options.historyTree?.rebindStore(groupTreeStore(this.database));
     this.#engine = new MarmotGroupEngine({
       state: options.state,
       ciphersuite: this.ciphersuite,
@@ -429,20 +478,7 @@ export class GroupSession<
       // Engine lifecycle writes also occur outside awaited session calls (for
       // example when a confirmed epoch refreshes a pending request). Route
       // every such write through the same destruction barrier.
-      lifecycleStore: this.lifecycleStore && {
-        getItem: (key) => this.lifecycleStore!.getItem(key),
-        keys: () => this.lifecycleStore!.keys(),
-        setItem: async (key, value) => {
-          await this.#write(() => this.lifecycleStore!.setItem(key, value));
-          return value;
-        },
-        removeItem: async (key) => {
-          await this.#write(() => this.lifecycleStore!.removeItem(key));
-        },
-        clear: async () => {
-          await this.#write(() => this.lifecycleStore!.clear());
-        },
-      },
+      storage: this.#disbandRecordStore(),
       onChanged: () => {
         if (!this.#destroyed && !this.#disposed) this.#onChanged?.();
       },
@@ -462,8 +498,8 @@ export class GroupSession<
     // Persist the full-fork history tree to the rewind store. A rehydrated tree
     // (loaded form) is already bound; a fresh one is bound here so its nodes
     // flush on the next save.
-    if (this.rewindStore && !options.historyTree)
-      this.#engine.history.bindStore(this.rewindStore);
+    if (!options.historyTree)
+      this.#engine.history.bindStore(groupTreeStore(this.database));
     this.#terminalHydrated = this.#hydrateDisbandTombstone();
     this.#deliveredHydrated = this.#hydrateDelivered();
     this.#removalHydrated = this.#hydrateRemovalEvidence();
@@ -500,24 +536,64 @@ export class GroupSession<
       throw new Error("Group removed or removal recovery pending");
   }
 
+  /**
+   * The engine's disband records, kept in the group record. Engine lifecycle
+   * writes also occur outside awaited session calls (for example when a
+   * confirmed epoch refreshes a pending request), so every write goes through
+   * the same destruction barrier.
+   */
+  #disbandRecordStore(): DisbandRecordStore {
+    return {
+      load: async () => {
+        const record = await this.database.group();
+        const candidates = await this.database.disbandCandidates.all();
+        return {
+          request: record.disbandRequest,
+          convergence: record.disbandConvergence && {
+            ...record.disbandConvergence,
+            candidates,
+          },
+        };
+      },
+      saveRequest: async (request) => {
+        await this.#write(() =>
+          this.records.update({
+            disbandRequest: request && { ...request },
+          }),
+        );
+      },
+      saveConvergence: async (convergence) => {
+        await this.#write(() =>
+          this.database.transaction(async (tx) => {
+            await tx.disbandCandidates.clear();
+            if (!convergence) {
+              await tx.updateGroup({ disbandConvergence: null });
+              return;
+            }
+            const { candidates, ...pass } = convergence;
+            await tx.updateGroup({ disbandConvergence: pass });
+            for (const candidate of candidates)
+              await tx.disbandCandidates.put({ ...candidate });
+          }),
+        );
+      },
+    };
+  }
+
   async #hydrateRemovalEvidence(): Promise<void> {
-    const bytes = await this.lifecycleStore?.getItem(
-      removalEvidenceKey(bytesToHex(this.id)),
-    );
+    const stored = await this.database.group();
+    const removal = stored.removal;
     const marker =
       this.state.groupActiveState.kind === "removedFromGroup"
         ? undefined
-        : await this.#removedMarkerStore?.getItem(
-            `${bytesToHex(this.id)}/removed`,
-          );
-    this.#removalFenced = !!bytes || marker === true;
+        : stored.removed;
+    this.#removalFenced = !!removal || marker === true;
     this.#onChanged?.();
-    if (!bytes) return;
+    if (!removal) return;
     try {
-      const record = JSON.parse(
-        new TextDecoder().decode(bytes),
-      ) as RemovalEvidence;
+      const record = removal as RemovalEvidence;
       if (
+        typeof record !== "object" ||
         ![1, 2].includes(record.version) ||
         (record.version === 2 &&
           (typeof record.removingCommitter !== "string" ||
@@ -546,7 +622,12 @@ export class GroupSession<
           !/^[0-9a-f]+$/.test(record.recoveryPending.selectedTip))
       )
         return;
-      this.#removalEvidence = record;
+      this.#removalEvidence = {
+        ...record,
+        recoveryPending: record.recoveryPending && {
+          ...record.recoveryPending,
+        },
+      };
       this.#clearPublications();
     } catch {
       /* Legacy or malformed authority cannot restore membership. */
@@ -557,13 +638,14 @@ export class GroupSession<
     if (!this.#removalFenced) this.#clearPublications();
     this.#removalFenced = true;
     this.#onChanged?.();
-    if (this.lifecycleStore)
-      await this.#write(() =>
-        this.lifecycleStore!.setItem(
-          removalEvidenceKey(bytesToHex(this.id)),
-          new TextEncoder().encode(JSON.stringify(evidence)),
-        ),
-      );
+    const removal: RemovalRecord = {
+      ...evidence,
+      recoveryPending: evidence.recoveryPending && {
+        ...evidence.recoveryPending,
+      },
+    };
+    if (!removal.recoveryPending) delete removal.recoveryPending;
+    await this.#write(() => this.records.update({ removal }));
     this.#removalEvidence = evidence;
   }
 
@@ -657,6 +739,7 @@ export class GroupSession<
   assertOpen(): void {
     if (this.#destroyed) throw new Error("Group destroyed");
     if (this.#disposed) throw new Error("Group unloaded");
+    this.#assertAdmission?.();
   }
 
   /** Synchronous publication/preparation fence after admitted lifecycle hydration. */
@@ -741,8 +824,9 @@ export class GroupSession<
     await this.#deliveredHydrated;
     await this.#removalHydrated;
     if (this.#destroyed || this.#disposed || this.#terminalTombstone) return;
-    const treeDirty = !!this.rewindStore && this.#engine.history.isDirty;
-    this.#retentionPending ||= force || this.#dirty || treeDirty;
+    const treeDirty = this.#engine.history.isDirty;
+    this.#retentionPending ||=
+      force || this.#dirty || treeDirty || this.#stagedWrappers.size > 0;
     if (!this.#retentionPending) {
       await this.#persistDelivered();
       return;
@@ -759,26 +843,443 @@ export class GroupSession<
     // The history tree can grow without the canonical state changing — a fork
     // whose incoming branch is superseded still records the losing branch — so
     // a dirty tree must trigger a save even when `#dirty` (state-changed) is not.
-    if (!force && !this.#dirty && !treeDirty) {
+    if (
+      !force &&
+      !this.#dirty &&
+      !treeDirty &&
+      this.#stagedWrappers.size === 0
+    ) {
       await this.#persistDelivered();
       return;
     }
 
-    const idHex = bytesToHex(this.id);
-    // Persist the full-fork history tree — the single source for fork recovery
-    // across restarts. Append-only flush of any new nodes (O(new nodes)). The
-    // bounded convergence window is rebuilt from the tree on load.
-    await this.#write(() => this.#engine.persistDisbandConvergence());
-    if (this.rewindStore) await this.#write(() => this.#engine.history.flush());
-    // Restored delivered evidence must reference durable branch nodes, while
-    // terminal convergence evidence must precede any fallible history write.
-    await this.#persistDelivered();
-    const stateBytes = serializeClientState(this.state);
+    // One atomic commit: fork-history nodes, deliveries and messages,
+    // canonical state and the terminal wrapper records of the events that
+    // produced it. After a crash either all of it is durable or none of it is.
     const writtenVersion = this.#stateVersion;
-    await this.#write(() => this.store.setItem(idHex, stateBytes));
-    if (this.#destroyed || this.#disposed) return;
+    const committed = await this.#write(async () => {
+      const batch = new GroupBatch(this.database);
+      const tree = await this.#engine.history.stageFlush();
+      batch.tree(tree.write);
+      await this.#prepareMediaSecrets();
+      const deliveries = this.#stageDeliveries(batch);
+      batch.updateGroup({ state: serializeClientState(this.state) });
+      const wrappers = this.#stageWrappers(batch);
+      await batch.commit();
+      tree.finish();
+      await deliveries.finish();
+      this.#unstageWrappers(wrappers);
+      return true;
+    });
+    if (!committed || this.#destroyed || this.#disposed) return;
     if (writtenVersion === this.#stateVersion) this.#dirty = false;
     this.#onStateSaved?.();
+  }
+
+  /**
+   * Stages delivery and message rows: new deliveries (with re-adoption
+   * evidence unless `keep` excludes their state), locally sent messages, and
+   * invalidated deliveries. A rumor's message row is removed in the same
+   * transaction once no delivery supports it. Call `finish` after the commit.
+   */
+  #stageDeliveries(
+    batch: GroupBatch,
+    keep?: ReadonlySet<string>,
+  ): {
+    invalidated: InvalidatedDelivery<NostrEvent>[];
+    finish: (options?: {
+      acknowledge?: boolean;
+      notify?: boolean;
+    }) => Promise<void>;
+    notify: () => Promise<void>;
+  } {
+    const engineInvalidated = this.#engine.exportInvalidatedPayloads();
+    const reported = [...this.#pendingInvalidations];
+    const locals = [...this.#pendingMessages];
+    const current = this.#engine.exportDeliveredPayloads();
+    const now = Math.floor(Date.now() / 1000);
+    const changed = new Map<string, PersistedDelivery>();
+    const pinned = new Map<
+      DeliveredAppPayload<NostrEvent>,
+      bigint | undefined
+    >();
+    const deleted = new Set<string>();
+    const witnesses = new Set<string>();
+    for (const entry of this.#engine.exportDeliveryWitnesses()) {
+      if (
+        !entry.rumorId ||
+        !entry.transportId ||
+        (keep && !keep.has(entry.stateTag))
+      )
+        continue;
+      const id = `${entry.stateTag}:${entry.transportId}`;
+      witnesses.add(id);
+      if (this.#witnesses.has(id)) continue;
+      const row: DeliveryRow = {
+        id,
+        stateTag: entry.stateTag,
+        epoch: entry.epoch,
+        rumorId: entry.rumorId,
+        transportId: entry.transportId,
+        createdAt: now,
+        witness: entry.envelope,
+      };
+      batch.then(async (tx) => {
+        await pinProjection(tx, row.rumorId, entry.expiration);
+        await tx.deliveries.put(row);
+      });
+    }
+    const discardedWitnesses = [...this.#witnesses].filter(
+      (id) => !witnesses.has(id),
+    );
+    for (const id of discardedWitnesses) batch.deleteDelivery(id);
+    let messagesChanged = false;
+
+    const stageMessage = (
+      payload: Uint8Array,
+      expiration?: bigint,
+      media?: MediaSecretSource,
+    ) => {
+      let row: ReturnType<typeof messageRow>;
+      try {
+        row = messageRow(deserializeApplicationData(payload));
+      } catch {
+        return; // Invalid payloads have no rumor.
+      }
+      // The session may zero its cached secrets before the batch commits.
+      if (media) media = { ...media, secret: media.secret.slice() };
+      batch.then(async (tx) => {
+        const deadline = await pinProjection(tx, row.id, expiration);
+        if (expirationIsDue(deadline) || expirationIsDue(expiration)) return;
+        row.expiresAt = deadline?.toString();
+        const stored = await tx.messages.get(row.id);
+        if (!stored) {
+          await tx.messages.put(row);
+          messagesChanged = true;
+        }
+        // Each delivery state holds its own reference to the message's media.
+        if (media) await referenceMessageMedia(tx, stored ?? row, media);
+      });
+    };
+
+    for (const { payload, expiration, media } of locals)
+      stageMessage(payload, expiration, media);
+    const live = new Set<string>();
+    for (const entry of current) {
+      const id = deliveryId(entry);
+      if (!id) continue;
+      live.add(id);
+      const evidence = !keep || keep.has(entry.stateTag);
+      const known = this.#deliveries.get(id);
+      if (known && known.evidence === evidence) continue;
+      const record: PersistedDelivery = {
+        rumorId: entry.rumorId!,
+        stateTag: entry.stateTag,
+        transportId: entry.transportId!,
+        epoch: entry.epoch,
+        createdAt: known?.createdAt ?? now,
+        evidence,
+        expiresAt: entry.expiration?.toString(),
+      };
+      const row = toDeliveryRow(entry, {
+        createdAt: record.createdAt,
+        evidence,
+      });
+      batch.then(async (tx) => {
+        const projection = await pinProjection(
+          tx,
+          row.rumorId,
+          entry.expiration,
+        );
+        const deadline = earlierDeadline(projection, entry.expiration);
+        pinned.set(entry, deadline);
+        record.expiresAt = row.expiresAt = deadline?.toString();
+        if (!expirationIsDue(deadline)) await tx.deliveries.put(row);
+        else if (evidence) {
+          const {
+            evidence: _plaintext,
+            expiresAt: _deadline,
+            ...attribution
+          } = row;
+          await tx.deliveries.put({ ...attribution, witness: entry.envelope });
+          witnesses.add(id);
+        }
+      });
+      changed.set(id, record);
+      if (!known)
+        stageMessage(
+          entry.payload,
+          entry.expiration,
+          this.#cachedMediaSecret(entry),
+        );
+    }
+    // Retention: evidence leaves the window even when the engine no longer
+    // holds the entry; the row itself stays to count the rumor's support.
+    if (keep)
+      for (const [id, known] of this.#deliveries)
+        if (known.evidence && !keep.has(known.stateTag) && !changed.has(id)) {
+          const record = { ...known, evidence: false };
+          batch.putDelivery({
+            id,
+            rumorId: record.rumorId,
+            stateTag: record.stateTag,
+            epoch: record.epoch,
+            transportId: record.transportId,
+            createdAt: record.createdAt,
+            expiresAt: record.expiresAt,
+          });
+          changed.set(id, record);
+        }
+    for (const entry of [
+      ...engineInvalidated,
+      ...reported.map(([, entry]) => entry),
+    ]) {
+      const id = deliveryId(entry);
+      if (!id) continue;
+      const rumorId = entry.rumorId!;
+      const stateTag = entry.stateTag;
+      batch.deleteDelivery(id);
+      deleted.add(id);
+      batch.then(async (tx) => {
+        const supports = (await tx.deliveries.byRumor(rumorId)).filter(
+          (row) => !row.witness,
+        );
+        if (supports.length > 0) {
+          // The rumor stays, but no longer on this state.
+          if (!supports.some((row) => row.stateTag === stateTag))
+            await releaseMessageMedia(tx, rumorId, stateTag);
+          return;
+        }
+        if (!(await tx.messages.get(rumorId))) return;
+        await deleteMessageRow(tx, rumorId);
+        messagesChanged = true;
+      });
+    }
+
+    const notify = async () => {
+      if (!messagesChanged) return;
+      this.#onHistoryChanged?.();
+    };
+
+    return {
+      invalidated: engineInvalidated,
+      notify,
+      // Retention defers acknowledgement and notification until the engine
+      // lease is released.
+      finish: async ({ acknowledge = true, notify: announce = true } = {}) => {
+        for (const id of witnesses) this.#witnesses.add(id);
+        for (const id of discardedWitnesses) this.#witnesses.delete(id);
+        for (const [entry, deadline] of pinned) entry.expiration = deadline;
+        this.#engine.expireDeliveredPayloads(
+          BigInt(Math.floor(Date.now() / 1000)),
+        );
+        for (const [id, record] of changed) {
+          if (witnesses.has(id)) this.#deliveries.delete(id);
+          else this.#deliveries.set(id, record);
+        }
+        for (const id of deleted) this.#deliveries.delete(id);
+        // Settled rows the engine has pruned need no further bookkeeping.
+        for (const [id, record] of this.#deliveries)
+          if (!record.evidence && !live.has(id)) this.#deliveries.delete(id);
+        for (const [id, entry] of reported)
+          if (this.#pendingInvalidations.get(id) === entry)
+            this.#pendingInvalidations.delete(id);
+        for (const local of locals) this.#pendingMessages.delete(local);
+        for (const { expiration } of locals) this.#scheduleExpiry(expiration);
+        for (const record of changed.values())
+          if (record.expiresAt !== undefined)
+            this.#scheduleExpiry(BigInt(record.expiresAt));
+        if (acknowledge)
+          this.#engine.acknowledgeInvalidatedPayloads(engineInvalidated);
+        if (announce) await notify();
+      },
+    };
+  }
+
+  /**
+   * The media secret of one state, exported once and kept while the state is
+   * current or still has new deliveries to stage.
+   */
+  async #mediaSecretFor(state: ClientState): Promise<MediaSecretSource> {
+    const stateTag = bytesToHex(state.confirmationTag);
+    const cached = this.#mediaSecrets.get(stateTag);
+    if (cached) return cached;
+    const source = {
+      stateTag,
+      epoch: Number(state.groupContext.epoch),
+      secret: await exportMediaSecret(state, this.ciphersuite),
+    };
+    this.#mediaSecrets.set(stateTag, source);
+    return source;
+  }
+
+  /**
+   * Resolves the state a delivery decrypted against, only when the message
+   * was framed in that state's own epoch (the attachment source epoch).
+   */
+  async #deliveryState(
+    entry: Pick<
+      DeliveredAppPayload<NostrEvent>,
+      "stateTag" | "epoch" | "message"
+    >,
+  ): Promise<ClientState | undefined> {
+    if (framedEpoch(entry.message) !== BigInt(entry.epoch)) return undefined;
+    const matches = (state: ClientState | undefined) =>
+      state !== undefined &&
+      state.groupContext.epoch === BigInt(entry.epoch) &&
+      bytesToHex(state.confirmationTag) === entry.stateTag;
+    const retained = [this.state, ...this.retainedStates()].find(matches);
+    if (retained) return retained;
+    const stored = await this.historyTree.stateAt(entry.stateTag);
+    return matches(stored) ? stored : undefined;
+  }
+
+  /**
+   * Exports, before a staging transaction opens, the media secrets of the
+   * current state and of every new delivery's state. Secrets of states no
+   * longer needed are zeroed and dropped.
+   */
+  async #prepareMediaSecrets(): Promise<void> {
+    // Retained states stay cached, so a concurrent prepare never drops a
+    // secret another staging pass is about to use.
+    const needed = new Set(
+      [this.state, ...this.retainedStates()].map((state) =>
+        bytesToHex(state.confirmationTag),
+      ),
+    );
+    await this.#mediaSecretFor(this.state);
+    for (const local of this.#pendingMessages)
+      if (local.media) needed.add(local.media.stateTag);
+    for (const entry of this.#engine.exportDeliveredPayloads()) {
+      const id = deliveryId(entry);
+      if (!id || this.#deliveries.has(id)) continue;
+      needed.add(entry.stateTag);
+      if (this.#mediaSecrets.has(entry.stateTag)) continue;
+      const state = await this.#deliveryState(entry);
+      if (state) await this.#mediaSecretFor(state);
+    }
+    for (const [tag, source] of this.#mediaSecrets)
+      if (!needed.has(tag)) {
+        source.secret.fill(0);
+        this.#mediaSecrets.delete(tag);
+      }
+  }
+
+  /** The prepared media secret for a delivery, if its source state is known. */
+  #cachedMediaSecret(
+    entry: Pick<
+      DeliveredAppPayload<NostrEvent>,
+      "stateTag" | "epoch" | "message"
+    >,
+  ): MediaSecretSource | undefined {
+    const source = this.#mediaSecrets.get(entry.stateTag);
+    return source &&
+      source.epoch === entry.epoch &&
+      framedEpoch(entry.message) === BigInt(entry.epoch)
+      ? source
+      : undefined;
+  }
+
+  #forgetMediaSecrets(): void {
+    for (const source of this.#mediaSecrets.values()) source.secret.fill(0);
+    this.#mediaSecrets.clear();
+  }
+
+  /**
+   * References the media of stored messages whose delivery state is still
+   * retained: all of them (the one-time upgrade pass), or one rumor's (a
+   * download of a message that was stored without a reference). Returns the
+   * number of references added.
+   */
+  async #referenceRetainedMedia(rumorId?: string): Promise<number> {
+    const candidates: {
+      rumorId: string;
+      entry: DeliveredAppPayload<NostrEvent>;
+    }[] = [];
+    for (const entry of this.#engine.exportDeliveredPayloads()) {
+      if (!entry.rumorId || (rumorId && entry.rumorId !== rumorId)) continue;
+      if (!carriesMedia(entry.payload)) continue;
+      candidates.push({ rumorId: entry.rumorId, entry });
+    }
+    const sources: { rumorId: string; source: MediaSecretSource }[] = [];
+    const exported: Uint8Array[] = [];
+    for (const { rumorId, entry } of candidates) {
+      const state = await this.#deliveryState(entry);
+      if (!state) continue;
+      const secret = await exportMediaSecret(state, this.ciphersuite);
+      exported.push(secret);
+      sources.push({
+        rumorId,
+        source: { stateTag: entry.stateTag, epoch: entry.epoch, secret },
+      });
+    }
+    try {
+      if (this.#destroyed || this.#disposed) return 0;
+      return await this.database.transaction(async (tx) => {
+        let added = 0;
+        for (const { rumorId, source } of sources) {
+          const row = await tx.messages.get(rumorId);
+          if (!row || isExpired(row)) continue;
+          const existing = await tx.mediaSecretRefs.byRumor(rumorId);
+          if (existing.some((ref) => ref.stateTag === source.stateTag))
+            continue;
+          added += await referenceMessageMedia(tx, row, source);
+        }
+        if (rumorId === undefined)
+          await tx.updateGroup({ mediaSecretsBackfilled: true });
+        return added;
+      });
+    } finally {
+      for (const secret of exported) secret.fill(0);
+    }
+  }
+
+  /**
+   * Whether {@link referenceMediaForRumor} would find a delivery state for
+   * the rumor's media: the read-only check `client.media.list()` uses, so it
+   * agrees with `download()`, including for removed and disbanded groups.
+   */
+  async canReferenceMediaForRumor(rumorId: string): Promise<boolean> {
+    await this.#deliveredHydrated;
+    if (this.#destroyed || this.#disposed) return false;
+    for (const entry of this.#engine.exportDeliveredPayloads()) {
+      if (entry.rumorId !== rumorId || !carriesMedia(entry.payload)) continue;
+      if (await this.#deliveryState(entry)) return true;
+    }
+    return false;
+  }
+
+  /**
+   * References a stored message's attachments to its delivery state when the
+   * state is still retained, so a message stored without a reference (before
+   * media secrets were kept) becomes downloadable for its whole lifetime.
+   * Returns whether a reference was added.
+   */
+  async referenceMediaForRumor(rumorId: string): Promise<boolean> {
+    await this.#deliveredHydrated;
+    const added = await this.#write(() =>
+      this.#referenceRetainedMedia(rumorId),
+    );
+    return (added ?? 0) > 0;
+  }
+
+  #stageWrappers(batch: GroupBatch): Map<string, StagedWrapper> {
+    const staged = new Map(this.#stagedWrappers);
+    for (const [eventId, record] of staged)
+      this.#wrapperLedger.stage(
+        batch,
+        eventId,
+        record.outcome,
+        record.epoch,
+        record.created_at,
+      );
+    return staged;
+  }
+
+  #unstageWrappers(staged: Map<string, StagedWrapper>): void {
+    for (const [eventId, record] of staged)
+      if (this.#stagedWrappers.get(eventId) === record)
+        this.#stagedWrappers.delete(eventId);
   }
 
   async #pruneSettledRetention(): Promise<boolean> {
@@ -794,9 +1295,6 @@ export class GroupSession<
   }
 
   async #retainSettled(): Promise<boolean> {
-    // Await only adapter history writes, never the enclosing local operation:
-    // a send/recovery can itself be waiting for this save.
-    await Promise.all([...this.#historyWrites]);
     if (this.#destroyed || this.#disposed) return false;
     const pins: HistoryRetentionPin[] = [];
     // Removal authority owns the exact pristine parent and every selected
@@ -824,20 +1322,10 @@ export class GroupSession<
     const publications = [...this.#pendingPublications.values()];
     for (const publication of publications)
       pins.push({ stateTag: publication.stateTag, reason: "publication" });
-    const invalidated = this.#engine.exportInvalidatedPayloads();
-    for (const entry of invalidated)
-      if (entry.rumorId && entry.transportId)
-        this.#pendingRetractions.set(entry.transportId, entry);
-    const deliveries = this.#engine.exportDeliveredPayloads();
-    for (const entry of this.#pendingRetractions.values()) {
-      pins.push({ stateTag: entry.stateTag, reason: "retraction" });
-      for (const support of deliveries)
-        if (support.rumorId === entry.rumorId)
-          pins.push({ stateTag: support.stateTag, reason: "retraction" });
-    }
-    const effects = (await this.#effectLedger?.pending()) ?? [];
-    let unresolvedEffect =
-      (await this.#effectLedger?.hasOpaqueDependency()) ?? false;
+    let retentionInvalidated: InvalidatedDelivery<NostrEvent>[] = [];
+    let retentionNotify: (() => Promise<void>) | undefined;
+    const effects = await this.#effectLedger.pending();
+    let unresolvedEffect = await this.#effectLedger.hasOpaqueDependency();
     for (const effect of effects) {
       const notifications =
         effect.kind === "stateInvalidated"
@@ -861,8 +1349,6 @@ export class GroupSession<
           pins.push({ stateTag, reason: "recovery" });
       }
     }
-    const unfinishedWrappers =
-      (await this.#wrapperLedger?.hasUnfinished()) ?? false;
     const result = await this.#engine.retainSettled(
       async (capture, publish) => {
         // Capture the live ratchet projection once while the engine lease owns revision.
@@ -881,36 +1367,35 @@ export class GroupSession<
         ).snapshot;
         const plan = await this.historyTree.prepareRetention(capture);
         const keep = new Set(plan.retainedTags);
-        const evidence = encodeDeliveredEvidence({
-          entries: deliveries.filter(
-            (entry) => !!entry.rumorId && keep.has(entry.stateTag),
-          ),
-          pending: [...this.#pendingRetractions.values()],
-        });
-        if (this.rewindStore) await this.#write(() => this.historyTree.flush());
-        await this.#write(() =>
-          this.store.setItem(bytesToHex(this.id), stateBytes),
-        );
-        await this.#write(() =>
-          this.ingestStateStore?.setItem(this.#deliveredKey(), evidence),
-        );
         const digests = new Set(
           plan.retainedTags.flatMap((tag) => {
             const digest = this.historyTree.node(tag)?.edge?.commitDigest;
             return digest ? [bytesToHex(digest)] : [];
           }),
         );
-        await this.#write(() =>
-          this.#wrapperLedger?.compactRetained(
+        // Tree nodes, the projected state, evidence, staged wrappers and
+        // ledger compaction commit together.
+        await this.#write(async () => {
+          const batch = new GroupBatch(this.database);
+          const tree = await this.historyTree.stageFlush();
+          batch.tree(tree.write);
+          batch.updateGroup({ state: stateBytes });
+          await this.#prepareMediaSecrets();
+          const deliveries = this.#stageDeliveries(batch, keep);
+          const wrappers = this.#stageWrappers(batch);
+          this.#wrapperLedger.stageCompaction(
+            batch,
             plan.floorEpoch,
-            plan.tipEpoch,
-            new Set([
-              ...this.#pendingRetractions.keys(),
-              ...this.#pendingPublications.keys(),
-            ]),
-          ),
-        );
-        await this.#write(() => this.#effectLedger?.compactRetained(digests));
+            new Set([...this.#pendingPublications.keys(), ...wrappers.keys()]),
+          );
+          this.#effectLedger.stageCompaction(batch, digests);
+          await batch.commit();
+          tree.finish();
+          await deliveries.finish({ acknowledge: false, notify: false });
+          retentionInvalidated = deliveries.invalidated;
+          retentionNotify = deliveries.notify;
+          this.#unstageWrappers(wrappers);
+        });
         if (this.#destroyed || this.#disposed)
           throw new Error("Group closed during retention");
         await publish(plan);
@@ -920,19 +1405,16 @@ export class GroupSession<
         pins,
         contentIds: publications.map((publication) => publication.contentId),
         unresolvedDependency:
-          unresolvedRemoval ||
-          !!this.#terminalIntent ||
-          unfinishedWrappers ||
-          unresolvedEffect,
+          unresolvedRemoval || !!this.#terminalIntent || unresolvedEffect,
       },
     );
     if (result.kind === "committed") {
-      this.#engine.acknowledgeInvalidatedPayloads(invalidated);
+      this.#engine.acknowledgeInvalidatedPayloads(retentionInvalidated);
+      await retentionNotify?.();
       for (const [id, record] of this.#sentEventIds)
         if (
           record.sourceEpoch < result.floorEpoch &&
-          !this.#pendingPublications.has(id) &&
-          !this.#pendingRetractions.has(id)
+          !this.#pendingPublications.has(id)
         )
           this.#sentEventIds.delete(id);
     }
@@ -956,29 +1438,23 @@ export class GroupSession<
     await this.#removalHydrated;
     await this.#deliveredHydrated;
     if (this.#destroyed) return [];
+    this.assertOpen();
     if (this.#terminalTombstone) return this.#resumeTerminalWork();
     if (this.removalBlocked || this.#removalEvidence) {
       await this.finishRemovalRecovery();
       return [];
     }
-    await this.#retryRetractions();
     const results: DispositionedIngestResult[] = [];
     for (const result of await this.#engine.reconvergeFromHistory())
       results.push(...(await this.#reconcile(mapEngineIngestResult(result))));
     await this.save();
-    return results;
+    return Promise.all(results.map((result) => this.#visibleResult(result)));
   }
 
   /** Recoverable ordering over existing adapters; each interrupted prefix is restartable. */
   async #finishRemovalRecovery(): Promise<void> {
     let evidence = this.#removalEvidence;
-    if (
-      !evidence ||
-      !this.lifecycleStore ||
-      !this.#removedMarkerStore ||
-      !this.rewindStore
-    )
-      return;
+    if (!evidence) return;
     this.#removalFenced = true;
     this.#onChanged?.();
     if (this.state.groupActiveState.kind === "removedFromGroup") {
@@ -1004,7 +1480,7 @@ export class GroupSession<
       !(await this.#engine.validateRemovalRecovery(evidence, authority))
     )
       return;
-    const bytes = await this.store.getItem(bytesToHex(this.id));
+    const bytes = (await this.database.group()).state;
     if (!bytes) return;
     let durable: ClientState;
     try {
@@ -1022,10 +1498,7 @@ export class GroupSession<
       return;
     // Keep notification identity and selection authority until the marker write settles.
     await this.#write(() =>
-      this.#removedMarkerStore!.removeItem(`${bytesToHex(this.id)}/removed`),
-    );
-    await this.#write(() =>
-      this.lifecycleStore!.removeItem(removalEvidenceKey(bytesToHex(this.id))),
+      this.records.update({ removed: null, removal: null }),
     );
     this.#removalEvidence = undefined;
     this.#removalFenced = false;
@@ -1064,11 +1537,12 @@ export class GroupSession<
   async driveConvergence(): Promise<DispositionedIngestResult[]> {
     await this.#terminalHydrated;
     await this.#removalHydrated;
+    if (this.#destroyed) return [];
+    this.assertOpen();
     if (this.removalBlocked || this.#removalEvidence) return this.reconverge();
     await this.#deliveredHydrated;
     if (this.#destroyed) return [];
     if (this.#terminalTombstone) return this.#resumeTerminalWork();
-    await this.#retryRetractions();
     const results: DispositionedIngestResult[] = [];
     for (const result of await this.#engine.driveConvergence())
       results.push(...(await this.#reconcile(mapEngineIngestResult(result))));
@@ -1076,25 +1550,31 @@ export class GroupSession<
       this.#engine.selectedDisbandEvidence,
     );
     await this.save();
-    return results;
+    return Promise.all(results.map((result) => this.#visibleResult(result)));
   }
 
   /** Close admission synchronously, before asynchronous media/store cleanup. */
   beginDestroy(): void {
     this.#destroyed = true;
+    this.#clearExpiryTimer();
     this.#clearPublications();
     this.#engine.dispose();
     // A captured retention revision owns engine mutation until its adapter
     // finishes. Destruction fences admission now and wipes after that barrier.
     if (!this.#retentionInFlight) this.#engine.destroyDeliveredPayloads();
-    this.#pendingRetractions.clear();
+    this.#pendingInvalidations.clear();
+    this.#pendingMessages.clear();
   }
 
   /** Track local writes so destruction waits for any already admitted I/O. */
   async #write<T>(operation: () => Promise<T> | T): Promise<T | undefined> {
     if (this.#destroyed || this.#disposed) return undefined;
+    this.#assertAdmission?.();
     const write = Promise.resolve().then(() => {
-      if (!this.#destroyed && !this.#disposed) return operation();
+      if (!this.#destroyed && !this.#disposed) {
+        this.#assertAdmission?.();
+        return operation();
+      }
       return undefined;
     });
     this.#localWrites.add(write);
@@ -1105,28 +1585,21 @@ export class GroupSession<
     }
   }
 
-  async #writeHistory<T>(
-    operation: () => Promise<T> | T,
-    ordinary = true,
-  ): Promise<T | undefined> {
-    await this.#retentionInFlight;
-    // The tombstone is installed synchronously by selection/hydration. Check
-    // again inside the queued write so admitted work that has not started
-    // cannot open an adapter save after terminal selection.
-    if (ordinary && this.#terminalTombstone) return undefined;
-    const write = this.#write(() => {
-      if (ordinary && this.#terminalTombstone) return undefined;
-      return operation();
+  /**
+   * Deletes this group's local state. Repeat calls share one cleanup; a
+   * failed cleanup can be retried.
+   */
+  destroyLocalState(): Promise<void> {
+    this.#destroyingLocal ??= this.#destroyLocalState().catch((error) => {
+      this.#destroyingLocal = undefined;
+      throw error;
     });
-    this.#historyWrites.add(write);
-    try {
-      return await write;
-    } finally {
-      this.#historyWrites.delete(write);
-    }
+    return this.#destroyingLocal;
   }
 
-  async destroyLocalState(): Promise<void> {
+  #destroyingLocal?: Promise<void>;
+
+  async #destroyLocalState(): Promise<void> {
     this.beginDestroy();
     // Hydration may already be reading the plaintext ledger. Let reads finish
     // before purge, and settle writes admitted before the destruction fence.
@@ -1134,23 +1607,49 @@ export class GroupSession<
     await Promise.allSettled([this.#retentionInFlight, this.#saveInFlight]);
     await Promise.allSettled([...this.#localWrites]);
     this.#engine.destroyDeliveredPayloads();
-    this.#pendingRetractions.clear();
-    await this.history?.purgeMessages();
-    const idHex = bytesToHex(this.id);
-    await this.#removedMarkerStore?.removeItem(`${idHex}/removed`);
-    await this.store.removeItem(idHex);
-    if (this.rewindStore) {
-      await GroupHistoryTree.purge(this.rewindStore, idHex);
-      await this.rewindStore.removeItem(pendingPublicationKey(idHex));
+    this.#forgetMediaSecrets();
+    // Publish committed removals to the rumor store before dropping the database.
+    await this.#purgeMessages();
+    if (this.#dropDatabase) {
+      // Every group record lives in this database: nothing can be left behind.
+      await this.#dropDatabase();
+      return;
     }
-    if (this.ingestStateStore)
-      for (const key of await this.ingestStateStore.keys())
-        if (key.startsWith(`${idHex}/`))
-          await this.ingestStateStore.removeItem(key);
-    if (this.lifecycleStore && this.lifecycleStore !== this.ingestStateStore)
-      for (const key of await this.lifecycleStore.keys())
-        if (key.startsWith(`${idHex}/`))
-          await this.lifecycleStore.removeItem(key);
+    await this.#clearDatabase();
+  }
+
+  /** Deletes every record this session knows about (no database drop available). */
+  async #clearDatabase(): Promise<void> {
+    const tree = await GroupHistoryTree.stagePurge(
+      groupTreeStore(this.database),
+    );
+    const clearRecord: Required<GroupRecordUpdate> = {
+      state: null,
+      registryState: null,
+      adoptionIds: null,
+      removed: null,
+      removal: null,
+      disbandRequest: null,
+      disbandConvergence: null,
+      disbandTombstone: null,
+      historyRoot: null,
+      mediaSecretsRetiredThroughEpoch: null,
+      mediaSecretsBackfilled: null,
+    };
+    await this.database.transaction(async (tx) => {
+      await applyTreeWrite(tx, tree);
+      await tx.disbandCandidates.clear();
+      await tx.setPublication(null);
+      await tx.wrappers.deleteBelow(Number.MAX_SAFE_INTEGER);
+      await ConvergenceEffectLedger.clear(tx);
+      await tx.messageRetention.clear();
+      for (const row of await tx.deliveries.allForCleanup())
+        await tx.deliveries.delete(row.id);
+      await retireAllMediaSecrets(tx);
+      for (const row of await tx.messages.allForCleanup())
+        await deleteMessageRow(tx, row.id);
+      await tx.updateGroup(clearRecord);
+    });
   }
 
   /** Returns authoritative terminal evidence, failing closed on corrupt bytes. */
@@ -1192,16 +1691,15 @@ export class GroupSession<
     this.assertOpen();
     const current = this.#terminalTombstone;
     if (!current || current.notificationState === "delivered") return undefined;
-    if (this.lifecycleStore && !this.#terminalProjectionComplete)
+    if (!this.#terminalProjectionComplete)
       await this.#finishDisbandProjection();
     const delivered: DisbandTombstone = {
       ...current,
       notificationState: "delivered",
     };
-    await this.lifecycleStore?.setItem(
-      disbandTombstoneKey(bytesToHex(current.groupId)),
-      encodeDisbandTombstone(delivered),
-    );
+    await this.records.update({
+      disbandTombstone: toStoredDisbandTombstone(delivered),
+    });
     this.assertOpen();
     this.#terminalTombstone = delivered;
     return delivered;
@@ -1214,8 +1712,6 @@ export class GroupSession<
       await this.#removalHydrated;
       await this.#deliveredHydrated;
       if (this.#destroyed) return;
-      await this.#retryRetractions();
-      if (this.#destroyed) return;
       await this.#engine.disbandRequest();
     });
   }
@@ -1224,7 +1720,7 @@ export class GroupSession<
    * WR-02: the guarded, best-effort form of {@link persistSelectedDisband}
    * that every internal caller uses.
    *
-   * `persistSelectedDisband` THROWS without a `lifecycleStore`, and that store
+   * `persistSelectedDisband` historically THREW without a lifecycle store, and that store
    * is optional in both `GroupSessionOptions` and `MarmotGroupOptions` — while
    * `#selectedDisbandEvidence` is set by the engine for any inbound disband
    * commit that wins selection, store or no store. Calling it unguarded at the
@@ -1242,7 +1738,7 @@ export class GroupSession<
     await this.#terminalHydrated;
     if (this.#destroyed) return;
     this.#fenceDisband(evidence, this.state);
-    if (this.#terminalProjectionComplete || !this.lifecycleStore) return;
+    if (this.#terminalProjectionComplete) return;
     try {
       await this.persistSelectedDisband(evidence);
     } catch (error) {
@@ -1266,8 +1762,6 @@ export class GroupSession<
   ): Promise<DisbandTombstone> {
     await this.#terminalHydrated;
     this.assertOpen();
-    if (!this.lifecycleStore)
-      throw new Error("Selected disband requires a lifecycle store");
     this.#fenceDisband(evidence, this.state);
     if (!this.#terminalProjectionComplete)
       await this.#finishDisbandProjection();
@@ -1310,57 +1804,44 @@ export class GroupSession<
   }
 
   async #writeDisbandProjection(): Promise<void> {
-    if (!this.lifecycleStore || !this.#terminalIntent) return;
-    const idHex = bytesToHex(this.id);
+    if (!this.#terminalIntent) return;
     const intent = this.#terminalIntent;
-    // Every adapter may throw after forwarding; repeat all writes on retry.
-    await this.lifecycleStore.setItem(
-      disbandTerminalIntentKey(idHex),
-      encodeDisbandTerminalIntent(intent),
-    );
+    // Terminal authority (tombstone + scrubbed registry shell) commits in one
+    // record update; cleanup below is repeatable.
+    await this.records.update({
+      disbandTombstone: toStoredDisbandTombstone(this.#terminalTombstone!),
+      registryState: intent.registryState,
+    });
     this.assertOpen();
-    await this.lifecycleStore.setItem(
-      disbandTombstoneKey(idHex),
-      encodeDisbandTombstone(this.#terminalTombstone!),
-    );
-    this.assertOpen();
-    await this.lifecycleStore.setItem(
-      disbandRegistryStateKey(idHex),
-      intent.registryState,
-    );
-    this.assertOpen();
-    await this.#cleanupAfterDisband(idHex);
+    await this.#cleanupAfterDisband();
     this.#terminalProjectionComplete = true;
   }
 
   async #hydrateDisbandTombstone(): Promise<void> {
-    if (!this.lifecycleStore) return;
     const idHex = bytesToHex(this.id);
-    const intentBytes = await this.lifecycleStore.getItem(
-      disbandTerminalIntentKey(idHex),
+    const stored = await this.database.group();
+    if (!stored.disbandTombstone || this.#destroyed || this.#disposed) return;
+    // The tombstone and registry shell are written together: they are the
+    // terminal authority. The group id is implicit in the group database.
+    const tombstone = fromStoredDisbandTombstone(
+      stored.disbandTombstone,
+      this.id,
     );
-    const bytes = await this.lifecycleStore.getItem(disbandTombstoneKey(idHex));
-    if ((!bytes && !intentBytes) || this.#destroyed || this.#disposed) return;
-    const intent = intentBytes
-      ? decodeDisbandTerminalIntent(intentBytes)
-      : undefined;
-    const tombstone = bytes ? decodeDisbandTombstone(bytes) : intent!.tombstone;
-    if (
-      intent &&
-      (bytesToHex(intent.tombstone.groupId) !== idHex ||
-        bytesToHex(intent.tombstone.commitDigest) !==
-          bytesToHex(tombstone.commitDigest))
-    )
-      throw new Error("Invalid disband terminal intent identity");
-    if (bytesToHex(tombstone.groupId) !== idHex)
-      throw new Error("Invalid disband tombstone group id");
-    if (
-      intent &&
-      bytesToHex(
-        deserializeClientState(intent.registryState).groupContext.groupId,
-      ) !== idHex
-    )
-      throw new Error("Invalid disband terminal intent shell group id");
+    let intent: DisbandTerminalIntent | undefined;
+    if (stored.registryState !== undefined) {
+      if (
+        !(stored.registryState instanceof Uint8Array) ||
+        !stored.registryState.length
+      )
+        throw new Error("Invalid disband terminal intent");
+      if (
+        bytesToHex(
+          deserializeClientState(stored.registryState).groupContext.groupId,
+        ) !== idHex
+      )
+        throw new Error("Invalid disband terminal intent shell group id");
+      intent = { tombstone, registryState: stored.registryState };
+    }
     this.#terminalTombstone = tombstone;
     this.#terminalIntent = intent ?? {
       tombstone,
@@ -1372,61 +1853,77 @@ export class GroupSession<
     await this.#write(() => this.#finishDisbandProjection());
   }
 
-  async #cleanupAfterDisband(idHex: string): Promise<void> {
+  async #cleanupAfterDisband(): Promise<void> {
+    this.#clearExpiryTimer();
     this.#engine.dispose();
     await this.#deliveredHydrated;
     // Retraction decoding still depends on the abandoned branch's nodes.
-    if (this.rewindStore) await this.#engine.history.flush();
+    await this.#engine.history.flush();
     await this.#persistDelivered();
-    await this.lifecycleStore?.removeItem(disbandRequestKey(idHex));
-    await this.lifecycleStore?.removeItem(disbandConvergenceKey(idHex));
-    await this.#removedMarkerStore?.removeItem(`${idHex}/removed`);
-    await this.store.removeItem(idHex);
-    await this.#wrapperLedger?.cleanupCompleted();
-    await this.#cleanupCompletedRetractions(idHex);
+    await this.records.update({
+      disbandRequest: null,
+      disbandConvergence: null,
+      removed: null,
+      state: null,
+    });
+    await this.#wrapperLedger.clear();
+    await this.#cleanupTerminalHistory();
     this.#dirty = false;
   }
 
-  async #cleanupCompletedRetractions(idHex: string): Promise<void> {
-    // Ordinary admission is already closed. An adapter save may have started
-    // before selection and still forward after its await; purge only after it
-    // settles. Waiting on #localWrites would include this terminal projection
-    // (and a send waiting on lifecycle hydration), causing a deadlock.
-    await Promise.allSettled([...this.#historyWrites]);
-    if (this.#pendingRetractions.size) return;
-    await this.history?.purgeMessages();
-    // The decoder requires the tree; retire evidence before its provenance.
-    await this.ingestStateStore?.removeItem(this.#deliveredKey());
-    if (this.rewindStore) {
-      await GroupHistoryTree.purge(this.rewindStore, idHex);
-      await this.rewindStore.removeItem(pendingPublicationKey(idHex));
-    }
+  /**
+   * Deletes the protocol history of a disbanded group. Delivered messages stay
+   * readable, as for a removed member, and still expire on their deadlines.
+   */
+  async #cleanupTerminalHistory(): Promise<void> {
+    // Plaintext delivery evidence goes before the tree it is attributed to.
+    const treeStore = groupTreeStore(this.database);
+    const tree = await GroupHistoryTree.stagePurge(treeStore);
+    await this.database.transaction(async (tx) => {
+      for (const row of await tx.deliveries.allForCleanup())
+        await tx.deliveries.delete(row.id);
+      await applyTreeWrite(tx, tree);
+      await tx.disbandCandidates.clear();
+      await tx.setPublication(null);
+    });
+    this.#deliveries.clear();
+    this.#witnesses.clear();
+    this.#pendingMessages.clear();
+    this.#pendingInvalidations.clear();
+    this.#engine.destroyDeliveredPayloads();
+    await this.#sweepExpiry();
   }
 
   async #resumeTerminalWork(): Promise<DispositionedIngestResult[]> {
-    if (this.lifecycleStore && !this.#terminalProjectionComplete) {
+    if (!this.#terminalProjectionComplete) {
       try {
         await this.#write(() => this.#finishDisbandProjection());
       } catch (error) {
         this.#onHistoryError?.(error as Error);
       }
     }
-    await this.#retryRetractions();
     if (this.#terminalProjectionComplete)
-      await this.#write(() =>
-        this.#cleanupCompletedRetractions(bytesToHex(this.id)),
-      );
-    return ((await this.#effectLedger?.pending()) ?? []).map((pending) => ({
+      await this.#write(() => this.#cleanupTerminalHistory());
+    return (await this.#effectLedger.pending()).map((pending) => ({
       ...pending,
       disposition: ingestResultDisposition(pending),
     }));
   }
 
-  /** Releases engine resources (the settle-check timer); call on teardown (B5). */
+  /** Release the group's settle and expiry timers and unloaded plaintext. */
   dispose(): void {
     this.#disposed = true;
+    this.#forgetMediaSecrets();
+    this.#clearExpiryTimer();
     this.#clearPublications();
     this.#engine.dispose();
+    this.#pendingMessages.clear();
+    this.#pendingInvalidations.clear();
+    if (this.#retentionInFlight) {
+      void this.#retentionInFlight
+        .finally(() => this.#engine.destroyDeliveredPayloads())
+        .catch(() => {});
+    } else this.#engine.destroyDeliveredPayloads();
   }
 
   /** @internal Keep recovery writes inside the owner's destruction and retention barriers. */
@@ -1584,6 +2081,9 @@ export class GroupSession<
           intent.expectedParent !== this.parentToken
         )
           throw new StaleMediaPreparationError();
+        // The message is encrypted in the current state: its media secret
+        // is the one attachments were encrypted under (remember on send).
+        const sourceState = this.state;
         const sendResult = await this.#engine.send({
           kind: "applicationMessage",
           payload: intent.payload,
@@ -1596,7 +2096,27 @@ export class GroupSession<
             "Expected applicationMessage result from applicationMessage send",
           );
         }
-        await this.#saveHistory(intent.payload);
+        const expiration = await this.#applyKnownPin(
+          sendResult.envelope.id,
+          sendResult.expiration,
+        );
+        this.assertOpen();
+        if (!expirationIsDue(expiration)) {
+          // A copy: the shared cache may zero its own entry meanwhile.
+          const cached = carriesMedia(intent.payload)
+            ? await this.#mediaSecretFor(sourceState)
+            : undefined;
+          const media = cached && {
+            ...cached,
+            secret: cached.secret.slice(),
+          };
+          this.assertOpen();
+          this.#pendingMessages.add({
+            payload: intent.payload,
+            expiration,
+            ...(media && { media }),
+          });
+        }
         await this.save(true);
         this.assertOpen();
         return {
@@ -1647,9 +2167,14 @@ export class GroupSession<
 
       case "commit": {
         const expectedParent = intent.expectedParent;
+        // At most one KeyPackage per device (foundation/key-packages.md).
+        assertOneKeyPackagePerSlot(
+          intent.welcomeRecipients?.map((r) => r.keyPackageEvent) ?? [],
+        );
         const assertPreparation = (proposals: readonly Proposal[]) => {
           this.assertOpen();
           intent.signal?.throwIfAborted();
+          assertOneAddPerClient(proposals);
           if (
             expectedParent !== undefined &&
             expectedParent !== this.parentToken
@@ -1754,9 +2279,16 @@ export class GroupSession<
     };
   }
 
-  /** Returns the hydrated durable disband request, if one exists. */
+  /**
+   * Returns the hydrated durable disband request, if one exists. A selected
+   * disband settles every request, so a disbanded group has none.
+   */
   async disbandRequest(): Promise<DisbandRequest | undefined> {
-    return this.#whileOpen(() => this.#engine.disbandRequest());
+    return this.#whileOpen(async () => {
+      await this.#terminalHydrated;
+      if (this.#terminalTombstone) return undefined;
+      return this.#engine.disbandRequest();
+    });
   }
 
   /** Builds the atomic active+required lifecycle enablement commit. */
@@ -1856,6 +2388,7 @@ export class GroupSession<
     await this.#removalHydrated;
     await this.#deliveredHydrated;
     if (this.#destroyed) return;
+    this.assertOpen();
     if (
       this.#removalFenced &&
       this.state.groupActiveState.kind !== "removedFromGroup"
@@ -1899,26 +2432,21 @@ export class GroupSession<
       }
       return;
     }
-    await this.#retryRetractions();
-    for (const pending of (await this.#effectLedger?.pending()) ?? [])
+    for (const pending of await this.#effectLedger.pending())
       yield { ...pending, disposition: ingestResultDisposition(pending) };
     const selfEcho: Array<{ event: NostrEvent; stateTag: string }> = [];
     const rest: NostrEvent[] = [];
-    const stateHash = bytesToHex(sha256(serializeClientState(this.state)));
 
     for (const event of events) {
       if (this.#destroyed) return;
-      if (await this.#wrapperLedger?.get(event.id, stateHash)) continue;
+      // Terminal wrapper records commit atomically with the state they
+      // produced, so a durable record always means "already applied".
+      if (await this.#wrapperLedger.get(event.id)) continue;
       const sent = this.#sentEventIds.get(event.id);
       if (sent) {
         this.#sentEventIds.delete(event.id);
         selfEcho.push({ event, stateTag: sent.stateTag });
-      } else {
-        await this.#write(() =>
-          this.#wrapperLedger?.begin(event.id, stateHash),
-        );
-        rest.push(event);
-      }
+      } else rest.push(event);
     }
 
     for (const { event, stateTag } of selfEcho) {
@@ -1938,10 +2466,11 @@ export class GroupSession<
         };
         const disposition = ingestResultDisposition(skipped);
         await this.#write(() =>
-          this.#wrapperLedger?.record(
+          this.#wrapperLedger.record(
             event.id,
             "stale",
-            this.#wrapperCoordinate(message),
+            this.#wrapperEpoch(message),
+            event.created_at,
           ),
         );
         if (this.#destroyed) return;
@@ -1962,12 +2491,6 @@ export class GroupSession<
       if (mapped.kind === "processed")
         await this.#persistSelectedDisbandIfPossible(mapped.selectedTerminal);
 
-      if (
-        mapped.kind === "processed" &&
-        mapped.result.kind === "applicationMessage"
-      ) {
-        await this.#saveHistory(mapped.result.message);
-      }
       if (this.#destroyed) return;
 
       const reconciledResults = await this.#reconcile(mapped);
@@ -1989,34 +2512,28 @@ export class GroupSession<
             : mapped.disposition.kind === "invalidated"
               ? "invalidated"
               : "stale";
-        await this.#write(() =>
-          this.#wrapperLedger?.stageApplied(
-            mapped.event.id,
-            stateHash,
-            bytesToHex(sha256(serializeClientState(this.state))),
-            outcome,
+        // The terminal record commits in the same batch as the state and
+        // fork material it describes.
+        this.#stagedWrappers.set(mapped.event.id, {
+          created_at: mapped.event.created_at,
+          outcome,
+          epoch: this.#wrapperEpoch(
+            "message" in mapped ? mapped.message : undefined,
           ),
-        );
-        // Canonical state and fork material must be durable before terminal
-        // wrapper evidence can suppress replay after a crash.
+        });
         await this.save(true);
-        await this.#write(() =>
-          this.#wrapperLedger?.record(
-            mapped.event.id,
-            outcome,
-            this.#wrapperCoordinate(
-              "message" in mapped ? mapped.message : undefined,
-            ),
-          ),
-        );
       }
       if (this.#destroyed) return;
-      if (
-        mapped.kind === "processed" &&
-        mapped.result.kind === "applicationMessage"
-      )
-        this.#onApplicationMessage?.(mapped.result.message);
-      for (const reconciled of reconciledResults) yield reconciled;
+      for (const reconciled of reconciledResults) {
+        const visible = await this.#visibleResult(reconciled);
+        if (this.#destroyed || this.#disposed) return;
+        if (
+          visible.kind === "processed" &&
+          visible.result.kind === "applicationMessage"
+        )
+          this.#onApplicationMessage?.(visible.result.message);
+        yield visible;
+      }
     }
 
     // WR-01: a pool-replay rewind can select disband evidence with no
@@ -2029,40 +2546,83 @@ export class GroupSession<
     await this.save();
   }
 
+  /** Bound live evidence before any save that could block or fail. */
+  async #applyKnownPin(
+    transportId: string,
+    source: bigint | undefined,
+  ): Promise<bigint | undefined> {
+    this.#scheduleExpiry(source);
+    const entry = this.#engine
+      .exportDeliveredPayloads()
+      .find((item) => item.transportId === transportId);
+    if (!entry?.rumorId) return source;
+    const pin = await this.database.messageRetention.get(entry.rumorId);
+    this.assertOpen();
+    const expiration = earlierDeadline(source, pin ? BigInt(pin) : undefined);
+    entry.expiration = expiration;
+    this.#scheduleExpiry(expiration);
+    return expiration;
+  }
+
+  async #visibleResult(
+    result: DispositionedIngestResult,
+  ): Promise<DispositionedIngestResult> {
+    let rumorId: string | undefined;
+    if (result.kind === "invalidated") rumorId = result.rumorId;
+    else if (
+      result.kind === "processed" &&
+      result.result.kind === "applicationMessage"
+    )
+      rumorId = deserializeApplicationData(result.result.message).id;
+    else return result;
+    if (!rumorId) return redactExpiredResult(result);
+    const pin = await this.database.messageRetention.get(rumorId);
+    this.assertOpen();
+    return redactExpiredResult({
+      ...result,
+      expiration: earlierDeadline(
+        pin ? BigInt(pin) : undefined,
+        result.expiration,
+      ),
+    });
+  }
+
   async #reconcile(
     result: DispositionedIngestResult,
   ): Promise<DispositionedIngestResult[]> {
     if (this.#destroyed) return [];
+    if (
+      result.kind === "processed" &&
+      result.result.kind === "applicationMessage"
+    )
+      result.expiration = await this.#applyKnownPin(
+        result.event.id,
+        result.expiration,
+      );
     if (result.kind === "invalidated") {
       try {
-        if (!result.payload || result.epoch === undefined || !result.tag)
+        if (result.epoch === undefined || !result.tag)
           throw new Error("Invalidation lacks delivered payload evidence");
-        const rumorId = deserializeApplicationData(
-          result.payload,
-        ).id.toLowerCase();
+        const rumorId = result.payload
+          ? deserializeApplicationData(result.payload).id.toLowerCase()
+          : expirationIsDue(result.expiration) && result.rumorId;
+        if (!rumorId) throw new Error("Invalidation lacks a rumor identity");
         if (result.rumorId !== undefined && result.rumorId !== rumorId)
           throw new Error("Invalidation rumor identity mismatch");
         const entry = {
-          epoch: result.epoch,
           stateTag: result.tag,
-          envelope: result.event,
-          message: result.message,
-          payload: result.payload,
           rumorId,
           transportId: result.event.id,
-          commitDigest: result.commitDigest,
         };
-        this.#pendingRetractions.set(result.event.id, entry);
+        this.#pendingInvalidations.set(result.event.id, entry);
         await this.#persistDelivered();
-        await this.#retryRetractions();
       } catch (error) {
         this.#onHistoryError?.(error as Error);
       }
     }
-    if (!this.#effectLedger) return [result];
     if (result.kind === "stateInvalidated") {
       return (await this.#write(() =>
-        this.#effectLedger!.prepareWithdrawal(
+        this.#effectLedger.prepareWithdrawal(
           result.commitDigest,
           result.forkEpoch,
           result.withdrawn,
@@ -2087,7 +2647,7 @@ export class GroupSession<
       const digest = group[0]!.commitDigest;
       if (
         await this.#write(() =>
-          this.#effectLedger!.prepareAdoption(digest, group),
+          this.#effectLedger.prepareAdoption(digest, group),
         )
       )
         output.push({
@@ -2110,7 +2670,7 @@ export class GroupSession<
   ): Promise<void> {
     await this.#retentionInFlight;
     await this.#write(() =>
-      this.#effectLedger?.acknowledge(
+      this.#effectLedger.acknowledge(
         result.commitDigest,
         result.kind === "stateInvalidated" ? "withdrawal" : "adoption",
       ),
@@ -2118,106 +2678,306 @@ export class GroupSession<
     this.#markRetentionPending();
   }
 
-  #deliveredKey(): string {
-    return `${bytesToHex(this.id)}/delivered-payloads/v1`;
-  }
-
-  #wrapperCoordinate(message?: import("ts-mls").MlsMessage) {
+  /** The source epoch of a wrapper's message, else the epoch it completed at. */
+  #wrapperEpoch(message?: import("ts-mls").MlsMessage): number {
     const epoch = message && framedEpoch(message);
     if (
       epoch !== undefined &&
       Number.isSafeInteger(Number(epoch)) &&
       epoch >= 0n
     )
-      return { sourceEpoch: Number(epoch) };
-    return { completedAtEpoch: Number(this.state.groupContext.epoch) };
+      return Number(epoch);
+    return Number(this.state.groupContext.epoch);
   }
 
   async #hydrateDelivered(): Promise<void> {
-    // Without persisted fork nodes there is no restart rewind authority to
-    // validate historical branch provenance against. Keep session-only evidence.
-    if (!this.rewindStore) return;
-    const bytes = await this.ingestStateStore?.getItem(this.#deliveredKey());
+    await this.#sweepExpiry();
+    const rows = await this.database.deliveries.withEvidence();
     if (this.#destroyed || this.#disposed) return;
-    if (!bytes) return; // Older clients have no attributable pre-migration deliveries.
-    const evidence = decodeDeliveredEvidence(bytes, this.#engine.history);
-    this.#engine.importDeliveredPayloads(evidence.entries);
-    for (const entry of evidence.pending)
-      this.#pendingRetractions.set(entry.transportId!, entry);
-  }
-
-  async #retryRetractions(): Promise<void> {
-    await this.#retentionInFlight;
-    if (this.#destroyed) return;
-    // Restoring a failed acknowledgement must wait for the next retry pass;
-    // a live Map iterator would revisit reinserted entries indefinitely.
-    for (const [id, entry] of [...this.#pendingRetractions]) {
-      try {
-        // Transport deliveries can share one inner rumor. A losing envelope
-        // withdraws only its own support; retain (or restore) the history row
-        // while any surviving delivery still supports that canonical identity.
-        const surviving = this.#engine
-          .exportDeliveredPayloads()
-          .find((delivery) => delivery.rumorId === entry.rumorId);
-        if (surviving)
-          await this.#writeHistory(
-            () => this.history?.saveMessage(surviving.payload),
-            false,
+    const entries = rows.map((row) =>
+      fromDeliveryRow(row, this.#engine.history),
+    );
+    const witnessRows = await this.database.deliveries.withWitness();
+    if (this.#destroyed || this.#disposed) return;
+    for (const row of witnessRows) {
+      const envelope = deliveryWitness(row, this.historyTree);
+      this.#engine.importDeliveryWitness(
+        row.stateTag,
+        row.epoch,
+        envelope,
+        row.transportId,
+        row.rumorId,
+      );
+      this.#witnesses.add(row.id);
+    }
+    // Older databases did not persist expiry. Only authenticated source
+    // context retained for this delivery's branch can establish a deadline.
+    const legacy = new Map<string, DeliveryRow[]>();
+    let previousTag: string | undefined;
+    let source: ClientState | undefined;
+    for (let i = 0; i < rows.length; i++) {
+      const row = rows[i]!;
+      const entry = entries[i]!;
+      if (
+        row.expiresAt !== undefined ||
+        (await this.database.messageRetention.get(row.rumorId)) !== undefined
+      )
+        continue;
+      if (previousTag !== row.stateTag) {
+        previousTag = row.stateTag;
+        source = await this.historyTree.stateAt(row.stateTag);
+      }
+      if (!source) continue;
+      entry.expiration = messageExpiration(
+        entry.payload,
+        source,
+        framedEpoch(entry.message),
+      );
+      row.expiresAt = entry.expiration?.toString();
+      const candidates = legacy.get(row.rumorId) ?? [];
+      candidates.push(row);
+      legacy.set(row.rumorId, candidates);
+    }
+    if (this.#destroyed || this.#disposed) return;
+    if (legacy.size)
+      await this.database.transaction(async (tx) => {
+        if (this.#destroyed || this.#disposed) return;
+        for (const [rumorId, rows] of legacy) {
+          const supports = (await tx.deliveries.byRumor(rumorId)).filter(
+            (row) => !row.witness,
           );
-        else
-          await this.#writeHistory(
-            () => this.history?.removeMessage(entry.rumorId!),
-            false,
+          const earliest = supports.reduce(
+            (first, row) => Math.min(first, row.createdAt),
+            Infinity,
           );
-        if (this.#destroyed) return;
-        this.#pendingRetractions.delete(id);
-        this.#markRetentionPending();
-        try {
-          await this.#persistDelivered();
-        } catch (error) {
-          if (!this.#destroyed) this.#pendingRetractions.set(id, entry);
-          throw error;
+          const decisions = new Set(
+            supports
+              .filter((row) => row.createdAt === earliest)
+              .map(
+                (first) => rows.find((row) => row.id === first.id)?.expiresAt,
+              ),
+          );
+          // Legacy timestamps have second resolution. Never guess the first
+          // pin from conflicting ties or when its evidence was already pruned.
+          const first =
+            decisions.size === 1 ? decisions.values().next().value : undefined;
+          const projection = await pinProjection(
+            tx,
+            rumorId,
+            first === undefined ? undefined : BigInt(first),
+          );
+          for (const row of rows) {
+            const deadline = earlierDeadline(
+              projection,
+              row.expiresAt === undefined ? undefined : BigInt(row.expiresAt),
+            );
+            if (deadline === undefined) continue;
+            row.expiresAt = deadline.toString();
+            await tx.deliveries.put(row);
+          }
         }
-        this.#onHistoryChanged?.();
+      });
+    if (this.#destroyed || this.#disposed) return;
+    for (let i = 0; i < entries.length; i++)
+      if (rows[i]!.expiresAt !== undefined)
+        entries[i]!.expiration = BigInt(rows[i]!.expiresAt!);
+    this.#engine.importDeliveredPayloads(entries);
+    rows.forEach((row, index) =>
+      this.#deliveries.set(row.id, {
+        rumorId: row.rumorId,
+        stateTag: entries[index]!.stateTag,
+        transportId: entries[index]!.transportId!,
+        epoch: row.epoch,
+        createdAt: row.createdAt,
+        expiresAt: row.expiresAt,
+        evidence: true,
+      }),
+    );
+    if (legacy.size) await this.#sweepExpiry();
+    if (this.#destroyed || this.#disposed) return;
+    if (!(await this.database.group()).mediaSecretsBackfilled)
+      try {
+        await this.#referenceRetainedMedia();
       } catch (error) {
+        // Not fatal: downloads retry per message.
         this.#onHistoryError?.(error as Error);
       }
+  }
+
+  /** Complete startup cleanup; re-check the active database after adoption. */
+  async readyForHistory(): Promise<void> {
+    await this.#deliveredHydrated;
+    try {
+      await this.#sweepExpiry();
+    } catch (error) {
+      this.#scheduleExpiry(BigInt(Math.floor(Date.now() / 1000)) + 2n);
+      throw error;
     }
   }
 
+  #clearExpiryTimer(): void {
+    clearTimeout(this.#expiryTimer);
+    this.#expiryTimer = undefined;
+    this.#scheduledExpiry = undefined;
+  }
+
+  #scheduleExpiry(expiry: bigint | undefined): void {
+    if (expiry === undefined || this.#disposed || this.#destroyed) return;
+    if (this.#scheduledExpiry !== undefined && this.#scheduledExpiry <= expiry)
+      return;
+    this.#clearExpiryTimer();
+    this.#scheduledExpiry = expiry;
+    const remaining = expiry * 1000n - BigInt(Date.now());
+    // Hosts clamp overflowing timeouts to 1ms. Wake in bounded segments.
+    const delay = Math.max(
+      0,
+      Number(remaining > 2147483647n ? 2147483647n : remaining),
+    );
+    this.#expiryTimer = setTimeout(() => {
+      this.#clearExpiryTimer();
+      void this.#write(() => this.#sweepExpiry()).catch((error) => {
+        this.#scheduleExpiry(BigInt(Math.floor(Date.now() / 1000)) + 2n);
+        this.#onHistoryError?.(error as Error);
+      });
+    }, delay);
+    this.#expiryTimer.unref?.();
+  }
+
+  async #sweepExpiry(): Promise<void> {
+    if (this.#disposed || this.#destroyed) return;
+    this.#clearExpiryTimer();
+    const removed: DeliveryRow[] = [];
+    let historyChanged = false;
+    const now = BigInt(Math.floor(Date.now() / 1000));
+    this.#engine.expireDeliveredPayloads(now);
+    for (const local of this.#pendingMessages) {
+      if (expirationIsDue(local.expiration))
+        this.#pendingMessages.delete(local);
+      else this.#scheduleExpiry(local.expiration);
+    }
+    for (const entry of this.#engine.exportDeliveredPayloads())
+      this.#scheduleExpiry(entry.expiration);
+    const next = await Promise.all([
+      this.database.messages.nextExpiry(),
+      this.database.deliveries.nextExpiry(),
+    ]);
+    if (this.#destroyed || this.#disposed) return;
+    if (
+      !next.some(
+        (deadline) =>
+          deadline !== undefined && expirationIsDue(BigInt(deadline)),
+      )
+    ) {
+      for (const deadline of next)
+        if (deadline !== undefined) this.#scheduleExpiry(BigInt(deadline));
+      return;
+    }
+    const deadlines = await this.database.transaction(async (tx) => {
+      if (this.#destroyed || this.#disposed) return [];
+      const cutoff = Math.floor(Date.now() / 1000).toString();
+      for (const row of await tx.deliveries.due(cutoff)) {
+        if (row.evidence) {
+          const { evidence, expiresAt: _deadline, ...attribution } = row;
+          await tx.deliveries.put({
+            ...attribution,
+            witness: evidence.envelope,
+          });
+        } else await tx.deliveries.delete(row.id);
+        removed.push(row);
+      }
+      for (const row of await tx.messages.due(cutoff)) {
+        await pinProjection(tx, row.id, BigInt(row.expiresAt!));
+        await deleteMessageRow(tx, row.id);
+        historyChanged = true;
+      }
+      return Promise.all([
+        tx.messages.nextExpiry(),
+        tx.deliveries.nextExpiry(),
+      ]);
+    });
+    for (const row of removed) {
+      this.#deliveries.delete(row.id);
+      if (row.evidence) this.#witnesses.add(row.id);
+    }
+    this.#engine.expireDeliveredPayloads(BigInt(Math.floor(Date.now() / 1000)));
+    for (const deadline of deadlines)
+      if (deadline !== undefined) this.#scheduleExpiry(BigInt(deadline));
+    if (historyChanged) this.#onHistoryChanged?.();
+  }
+
+  /** Purges persisted rumors through the observable transaction boundary. */
+  async #purgeMessages(): Promise<void> {
+    await this.database.transaction(async (tx) => {
+      await retireAllMediaSecrets(tx);
+      for (const row of await tx.messages.allForCleanup())
+        await deleteMessageRow(tx, row.id);
+    });
+  }
+
+  /** Commits delivery bookkeeping that changed without a state save. */
   async #persistDelivered(): Promise<void> {
     await this.#retentionInFlight;
     if (this.#destroyed) return;
-    // Rewinds remove the entire batch before yielding individual results. Move
-    // every obligation to the durable outbox before any canonical state save
-    // or history removal can discard the abandoned delivery evidence.
-    const invalidated = this.#engine.exportInvalidatedPayloads();
-    for (const entry of invalidated)
-      if (entry.rumorId && entry.transportId)
-        this.#pendingRetractions.set(entry.transportId, entry);
-    await this.#write(() =>
-      this.ingestStateStore?.setItem(
-        this.#deliveredKey(),
-        encodeDeliveredEvidence({
-          entries: this.#engine
-            .exportDeliveredPayloads()
-            .filter((entry) => !!entry.rumorId),
-          pending: [...this.#pendingRetractions.values()],
-        }),
-      ),
-    );
-    this.#engine.acknowledgeInvalidatedPayloads(invalidated);
-  }
-
-  async #saveHistory(message: Uint8Array): Promise<void> {
-    if (!this.history || this.#destroyed) return;
-    try {
-      await this.#writeHistory(() => this.history!.saveMessage(message));
-    } catch (err) {
-      this.#onHistoryError?.(err as Error);
-    }
+    await this.#write(async () => {
+      const batch = new GroupBatch(this.database);
+      await this.#prepareMediaSecrets();
+      const deliveries = this.#stageDeliveries(batch);
+      await batch.commit();
+      await deliveries.finish();
+    });
   }
 }
+
+/** The first projection owns the deadline even after invalidation or expiry. */
+async function pinProjection(
+  tx: GroupTransaction,
+  id: string,
+  expiration: bigint | undefined,
+): Promise<bigint | undefined> {
+  const pinned = await tx.messageRetention.get(id);
+  if (pinned !== undefined) return pinned === null ? undefined : BigInt(pinned);
+  const existing = await tx.messages.get(id);
+  if (existing?.expiresAt !== undefined)
+    expiration = BigInt(existing.expiresAt);
+  if (existing && expiration !== undefined) {
+    if (expirationIsDue(expiration)) await deleteMessageRow(tx, id);
+    else if (existing.expiresAt === undefined)
+      await tx.messages.put({ ...existing, expiresAt: expiration.toString() });
+  }
+  await tx.messageRetention.put(id, expiration?.toString() ?? null);
+  return expiration;
+}
+
+/** Whether an application payload is a rumor with valid media attachments. */
+function carriesMedia(payload: Uint8Array): boolean {
+  try {
+    return (
+      mediaReferencesOf(deserializeApplicationData(payload).tags).length > 0
+    );
+  } catch {
+    return false;
+  }
+}
+
+function earlierDeadline(
+  a: bigint | undefined,
+  b: bigint | undefined,
+): bigint | undefined {
+  if (a === undefined) return b;
+  if (b === undefined) return a;
+  return a < b ? a : b;
+}
+
+type PersistedDelivery = {
+  rumorId: string;
+  stateTag: string;
+  transportId: string;
+  epoch: number;
+  createdAt: number;
+  expiresAt?: string;
+  /** Whether the row still holds re-adoption evidence. */
+  evidence: boolean;
+};
 
 function scrubTerminalRegistryState(state: ClientState): ClientState {
   const copy = structuredClone(state);

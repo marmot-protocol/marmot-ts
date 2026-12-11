@@ -3,7 +3,8 @@ let
   # Both publishing jobs run on x86_64-linux. Use the static archive from
   # ngit's v3.3.0 installer manifest so publication needs no Rust toolchain.
   ngitArchive = pkgs.fetchurl {
-    url = "https://relay.ngit.dev/9d55e462ba757667dc8390cc1d3e26842be0a05a2235b964100c0a3b75667fd5";
+    urls = map (server: "https://${server}/9d55e462ba757667dc8390cc1d3e26842be0a05a2235b964100c0a3b75667fd5")
+      [ "relay.ngit.dev" "blossom.primal.net" ];
     hash = "sha256-nVXkYrp1dmfcg5DMHT4mhCvgoFoiNblkEAwKO3Vmf9U=";
   };
   publisher = pkgs.runCommand "ngit-3.3.0" {} ''

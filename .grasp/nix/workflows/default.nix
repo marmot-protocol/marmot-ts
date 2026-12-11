@@ -1,16 +1,31 @@
-{ pkgs, publisher }:
+{ pkgs }:
 let
+  # Both publishing jobs run on x86_64-linux. Use the static archive from
+  # ngit's v3.3.0 installer manifest so publication needs no Rust toolchain.
+  ngitArchive = pkgs.fetchurl {
+    url = "https://relay.ngit.dev/9d55e462ba757667dc8390cc1d3e26842be0a05a2235b964100c0a3b75667fd5";
+    hash = "sha256-nVXkYrp1dmfcg5DMHT4mhCvgoFoiNblkEAwKO3Vmf9U=";
+  };
+  publisher = pkgs.runCommand "ngit-3.3.0" {} ''
+    tar xf ${ngitArchive}
+    install -Dm755 "$(find . -type f -name ngit)" "$out/bin/ngit"
+    "$out/bin/ngit" --version
+  '';
   command = name: runtimeInputs: text: pkgs.writeShellApplication {
     inherit name runtimeInputs text;
   };
-  workspace = name: tools: text: command name
+  workspace = name: tools: text: let script = command name
     (with pkgs; [ nodejs_24 git coreutils gnused gnutar gzip bash ] ++ tools) ''
       git submodule update --init --recursive
       tools=$(mktemp -d)
       export PATH="$tools/bin:$PATH"
       npm install --prefix "$tools" --global --no-audit --no-fund pnpm@10
       ${text}
-    '';
+    ''; in if pkgs.stdenv.isLinux then pkgs.buildFHSEnv {
+      inherit name;
+      targetPkgs = p: [ p.stdenv.cc.cc.lib p.openssl p.zlib ];
+      runScript = "${script}/bin/${name}";
+    } else script;
   install = "pnpm install --frozen-lockfile";
   nodeTests = version: workspace "node-${version}" [] ''
     npm install --prefix "$tools" --global --no-audit --no-fund node@${version}

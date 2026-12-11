@@ -41,6 +41,6 @@ edit=()
 if "${ngit[@]}" release view "$app@$version" --json >/dev/null; then
   edit=(--edit)
 fi
-"${ngit[@]}" release publish "$version" --commit "$NGIT_CI_COMMIT_SHA" \
+"${ngit[@]}" release publish "$version" --commit "$NGIT_CI_COMMIT_SHA" --add-application-platforms \
   --manifest "$work/manifest.yaml" --notes-file "$work/notes.md" \
   "${assets[@]}" --platform-agnostic-file "$work/SHA256SUMS" "${edit[@]}" --json

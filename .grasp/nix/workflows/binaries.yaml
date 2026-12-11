@@ -33,6 +33,10 @@ jobs:
     artifacts:
       tarballs: { path: packed, storage: archive }
   publish:
+    requirements:
+      environment:
+        # Input materialization counts both the archives and extracted files.
+        /configuration/artifacts/max-input-total-bytes: { gte: 3221225472 }
     needs: [linux-x64, linux-arm64, darwin-x64, darwin-arm64, packages]
     if:
       all:

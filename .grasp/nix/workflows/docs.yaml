@@ -1,0 +1,18 @@
+version: 1
+name: Documentation
+system: x86_64-linux
+reuse: never
+on:
+  push:
+    branches: [master]
+jobs:
+  build:
+    run: build-docs
+    artifacts:
+      docs: { path: site, storage: archive }
+  deploy:
+    needs: [build]
+    concurrency:
+      group: marmot-ts-docs
+      cancel-in-progress: false
+    secrets: [NOSTR_NBUNKSEC]

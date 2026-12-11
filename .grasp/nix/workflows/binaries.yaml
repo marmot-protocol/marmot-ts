@@ -1,0 +1,46 @@
+version: 1
+name: Standalone binaries
+system: x86_64-linux
+reuse: never
+on:
+  push:
+    branches: [master]
+    tags: ["v*", "marmots-cli-v*", "marmots-tui-v*"]
+jobs:
+  linux-x64:
+    run: binaries
+    artifacts:
+      binaries: { path: bin, storage: archive }
+    public-outputs:
+      release: release.txt
+  linux-arm64:
+    system: aarch64-linux
+    run: binaries
+    artifacts:
+      binaries: { path: bin, storage: archive }
+  darwin-x64:
+    system: x86_64-darwin
+    run: binaries
+    artifacts:
+      binaries: { path: bin, storage: archive }
+  darwin-arm64:
+    system: aarch64-darwin
+    run: binaries
+    artifacts:
+      binaries: { path: bin, storage: archive }
+  packages:
+    run: release-packages
+    artifacts:
+      tarballs: { path: packed, storage: archive }
+  publish:
+    needs: [linux-x64, linux-arm64, darwin-x64, darwin-arm64, packages]
+    if:
+      all:
+        - { output: { job: linux-x64, name: release }, equals: "yes" }
+        - { result: linux-x64, in: [success] }
+        - { result: linux-arm64, in: [success] }
+        - { result: darwin-x64, in: [success] }
+        - { result: darwin-arm64, in: [success] }
+        - { result: packages, in: [success] }
+    inputs: [linux-x64, linux-arm64, darwin-x64, darwin-arm64, packages]
+    secrets: [NOSTR_NBUNKSEC]

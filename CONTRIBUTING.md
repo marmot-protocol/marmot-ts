@@ -125,10 +125,10 @@ To release the library, which also releases the apps:
 6. Approve each staged package on npmjs.com (package → Staged Packages → Approve) or
    with `npm stage approve <stage-id>`; either asks for 2FA. A version is not live
    on npm until it is approved.
-7. Mark the release on Nostr with `ngit release publish <version> --tag v<version>`.
-   The manifest at `.ngit/release.yaml` holds the application identity, reads the
-   notes for the version from `CHANGELOG.md`, and links the version's npm tarball
-   as a platform-agnostic URL asset (nothing is uploaded to Blossom).
+7. Push the same tag to the Nostr remote to run its independent binary release
+   workflow. It publishes the changelog notes, checked package tarballs, native
+   binaries and binary checksums through ngit and Blossom; npm approval is
+   not a prerequisite. The same applies to app-only tags.
 
 To release a patch of one app without a library release, bump its `package.json`
 version within the library's major, add a `## <version>` section to its changelog,
@@ -142,6 +142,22 @@ Every push to `master` builds the binaries as workflow artifacts kept for a day,
 so changes without a release version can be tried. They report the package version
 with a `-dev+<sha>` suffix and skip the version lock-step check. To build another
 ref, run the Release binaries workflow by hand with no tag.
+
+### Nostr CI
+
+The native workflows in `.grasp/nix/workflows/` require an ngit-ci coordinator
+serving the Nostr repository. Branch pushes and PRs run the build, package and
+runtime checks on x86-64 Linux. Master and tag builds need x86-64 and ARM64
+Linux and macOS providers for native binary smoke tests. Windows builds remain
+on GitHub Actions. Nostr artifact retention is set by the provider.
+
+The master docs deploy uses the existing `.nsite/config.json`. Configure the
+coordinator secret `NOSTR_NBUNKSEC` for the deploy and release jobs with a
+signer authorized for that nsite and the release applications (`marmot-ts`,
+`marmots-cli`, `marmots-tui`). Link the application identifiers to this repo
+and configure the signer's Blossom server list before the first release.
+Use `ngit ci service status --json` to check service and `ngit ci status
+<commit> --json` for a specific run.
 
 `pnpm release` publishes the root library package locally; it does not publish
 workspace packages. `pnpm release-next` continues to publish temporary prereleases

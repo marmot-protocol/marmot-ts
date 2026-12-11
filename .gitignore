@@ -1,6 +1,7 @@
 node_modules
 package-lock.json
 deno.lock
+!/.grasp/nix/workflows/deno/deno.lock
 dist
 *.tsbuildinfo
 .vscode

@@ -42,7 +42,23 @@ let
     ${install}
     bun run vitest run
   '';
-  pack = ''bash .grasp/nix/workflows/pack.sh'';
+  pack = ''bash ${./pack.sh}'';
+  # Only these runner inputs enter its source hash. Product dependencies and
+  # test sources are supplied by the pnpm workspace at the trigger commit.
+  denoDeps = pkgs.mkDenoDeps {
+    pname = "marmot-deno-vitest";
+    version = "3.2.6";
+    src = pkgs.lib.fileset.toSource {
+      root = ./deno;
+      fileset = pkgs.lib.fileset.unions [
+        ./deno/deno.json
+        ./deno/deno.lock
+        ./deno/vitest.ts
+      ];
+    };
+    entrypoint = "vitest.ts";
+    hash = "sha256-ZbFoxzOlLM1qS9zw1GjpR4C0lJfNw6fPL/RUAdZk22Y=";
+  };
 in {
   node-20 = nodeTests "20";
   node-22 = nodeTests "22";
@@ -52,7 +68,9 @@ in {
   deno-2 = workspace "deno-tests" [pkgs.deno] ''
     deno --version
     ${install}
-    deno run -A --node-modules-dir=auto npm:vitest@3.2.6 run
+    # Manual resolution also honors the pnpm links in the checkout under test.
+    deno run -A --cached-only --no-config --node-modules-dir=manual \
+      ${denoDeps}/node_modules/.bin/vitest run
   '';
   packages-and-demos = workspace "build" [] ''
     ${bun "latest"}
@@ -95,6 +113,6 @@ in {
     ${pack} "$NGIT_CI_OUTPUT_DIR/packed"
   '';
   publish = command "publish" (with pkgs; [ publisher bash nodejs_24 coreutils gnused ]) ''
-    bash .grasp/nix/workflows/publish.sh
+    bash ${./publish.sh}
   '';
 }

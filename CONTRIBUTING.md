@@ -151,6 +151,14 @@ runtime checks on x86-64 Linux. Master and tag builds need x86-64 and ARM64
 Linux and macOS providers for native binary smoke tests. Windows builds remain
 on GitHub Actions. Nostr artifact retention is set by the provider.
 
+CI commands run against the triggering checkout. Their Nix inputs include
+only the helper scripts they use. For Deno, `hzrd149/deno2nix` builds Vitest
+from the three files explicitly listed in `.grasp/nix/workflows/default.nix`:
+the runner entrypoint, Deno config, and Deno lockfile. When upgrading the
+runner, regenerate that lockfile, set `mkDenoDeps.hash` to `pkgs.lib.fakeHash`,
+and build `.#ngit-ci.commands.x86_64-linux.deno-2` to obtain the replacement
+hash. Verify it with `nix run .#ngit-ci.commands.x86_64-linux.deno-2`.
+
 The master docs deploy uses the existing `.nsite/config.json`. Configure the
 coordinator secret `NOSTR_NBUNKSEC` for the deploy and release jobs with a
 signer authorized for that nsite and the release applications (`marmot-ts`,

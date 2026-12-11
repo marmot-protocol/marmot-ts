@@ -1,0 +1,5 @@
+{
+  "imports": {
+    "vitest-cli": "npm:vitest@3.2.6/vitest.mjs"
+  }
+}

@@ -148,7 +148,9 @@ describe("fileSystemMediaCache", () => {
     await writeFile(join(root, ".key-salt"), "salt");
     await writeFile(join(root, G, "notes.txt"), "x");
     await mkdir(join(root, "not-a-group"));
-    await mkdir(join(root, G, H2.toUpperCase()));
+    // Uppercase hex is not a valid entry name. Keep it distinct from H2 even
+    // when compared case-insensitively, as on macOS (APFS) and Windows.
+    await mkdir(join(root, G, "0F".repeat(32)));
     if (posix) {
       await symlink(outside, join(root, G, H2));
       await writeFile(

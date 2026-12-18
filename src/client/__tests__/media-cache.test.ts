@@ -17,6 +17,7 @@ async function tamper(cache: MediaCacheBackend, groupId: string, hash: string) {
 
 afterEach(() => {
   vi.restoreAllMocks();
+  vi.useRealTimers();
 });
 
 describe("client.media cache", () => {
@@ -370,6 +371,9 @@ describe("client.media cache", () => {
     expect((await f.cacheB.list(groupId)).map((e) => e.hash).sort()).toEqual(
       [hashes[1]!, hashes[3]!].sort(),
     );
+    // A read can land in the same millisecond as the eviction, and `<` then
+    // keeps it. Move the clock past every read before evicting by age.
+    vi.useFakeTimers({ toFake: ["Date"], now: Date.now() + 1000 });
     expect(await f.b.media.evict({ olderThan: 0 })).toEqual({
       removed: 1,
       bytes: 3,
